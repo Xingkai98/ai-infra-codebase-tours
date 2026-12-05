@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TextGenerationService</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 1: TextGenerationService</h1>
+<p>想象这样一个瞬间：你在网页聊天框里敲下&quot;讲个笑话&quot;，回车。接下来发生的事里藏着一个特别典型的分布式难题——<strong>说自然语言的是一头（Rust 写的路由/HTTP 服务），跑模型推理的是另一头（Python + PyTorch + CUDA）</strong>。两边用不同的语言、不同的进程、可能不同的机器，甚至连内存都不共享。</p>
+<p>它们怎么把&quot;这句话要模型补全 100 个 token&quot;这个意图准确地传达给另一边？又怎么把&quot;这是第 1 个 token 的 logprob、这是第 100 个 token 该结束了&quot;这些碎片结果原样带回来？</p>
+<p>答案是：<strong>一份标准化的点菜单</strong>。</p>
+<p>在 text-generation-inference（TGI）里，这张菜单的官方文本就是 <code>proto/v3/generate.proto:5</code>。整套系统对外宣称的核心接口，都写在那个 <code>service TextGenerationService { ... }</code> 块里。这一章我们就是来看这张菜单上有几道菜、每道菜参数指向什么、为什么非得这么设计。</p>
+<h2>餐厅类比：前台、后厨、点菜单</h2>
+<p>把整个 TGI 部署想成一家餐厅：</p>
+<ul>
+<li><strong>前台</strong>（Rust router）：接待客人（HTTP 请求），校验他想吃什么、给他排个号、告诉他&quot;您的菜 3 分钟后到&quot;。具体逻辑在 <a href="03_infer.html">Infer</a> 和 <a href="02_backend.html">Backend</a> 两章讲。</li>
+<li><strong>后厨</strong>（Python 模型服务）：真正做菜的地方，一帮厨师（GPU）在这里炒菜（跑前向）。实现在 <code>server/text_generation_server/server.py:50</code> 附近的 <code>TextGenerationService</code> 类里。</li>
+<li><strong>点菜单</strong>：两边共用的单据格式。<strong>前台不关心后厨用什么锅</strong>，后厨不关心客人怎么点单——只要单子按标准格式填完，谁来做都行。</li>
+</ul>
+<p>TGI 把点菜单写死在 <code>.proto</code> 文件里，两边都根据它自动生成 stub 和序列化代码。所以只要菜单不变，任何一边换实现（Rust 换版本、Python 换模型、甚至切到别的推理后端）都不会影响另一边。这就是 gRPC + protobuf 的核心价值：<strong>契约先行，实现自由</strong>。</p>
+<h2>菜单上都有什么：8 个 RPC</h2>
+<p>打开 <code>proto/v3/generate.proto:5</code>，你会看到 8 个 <code>rpc</code> 方法。我按用途把它们分成三组。</p>
+<p><strong>① 元信息类</strong>（不涉及推理，只问&quot;你是谁、你行不行&quot;）</p>
+<ul>
+<li><code>Info</code>：模型自我描述——token 上限、需不需要 padding、dtype 是 fp16 还是 bf16、支不支持 chunking、有没有启用 prefix caching。返回的 <code>InfoResponse</code> 里还有 <code>block_size</code>、<code>attention_impl</code> 两个字段，直接决定了 Rust 端 <code>Queue</code> 和 <code>BlockAllocator</code> 怎么建（见 <code>backends/v3/src/backend.rs:34</code> 附近 <code>BackendV3::new</code>）。</li>
+<li><code>ServiceDiscovery</code>：多卡时告诉外面&quot;还有其它 shard 在哪些 socket 上&quot;。在 <code>server.py:83</code> 附近只返回 <code>server_urls</code>。</li>
+<li><code>Health</code>：健康检查。<code>server.py:73</code> 里的实现非常朴素——分配两个 <code>2x2</code> 的 CUDA 张量，只要不炸就返回成功。这是&quot;能碰 GPU、还没 OOM&quot;的最小探针。</li>
+</ul>
+<p><strong>② 生命周期类</strong></p>
+<ul>
+<li><code>Warmup</code>：启动时&quot;试菜&quot;。让模型先跑一个小 batch，探出它到底能撑多大 context，顺便触发 CUDA graph、Exllama buffer、flashinfer handle 这类懒初始化。返回 <code>max_supported_total_tokens</code>、<code>max_input_tokens</code>、<code>max_total_tokens</code>——这三个数字会写回 Rust 端的启动配置。代码在 <code>server/text_generation_server/server.py:96</code>。</li>
+<li><code>ClearCache</code> / <code>FilterBatch</code>：批管理。清空某个 batch 的 KV cache，或者在某个 batch 里剔除已经停了的请求。这俩 API 看起来不起眼，但是<strong>显存不泄漏的关键</strong>——后文会展开。</li>
+</ul>
+<p><strong>③ 推理类</strong>（重头戏）</p>
+<ul>
+<li><code>Prefill</code>：把一整段 prompt 灌进去，跑第一遍前向，吐出&quot;第一个生成的 token + 下一个 cached batch 的句柄&quot;。实现在 <code>server.py:140</code> 附近。</li>
+<li><code>Decode</code>：拿着 cached batch 的句柄，每次前进一步，生成一个 token。这是整个 TGI 里被调用最频繁的 RPC——每个 batch 每生成一个 token 就调一次。</li>
+</ul>
+<p>这 8 个接口的<strong>输入输出</strong>就是本章剩下的全部内容。而在它们背后，真正支撑起来的抽象是 <code>Request</code>、<code>Batch</code>、<code>CachedBatch</code> 三层消息。</p>
+<h2>核心消息：从 Request 到 CachedBatch</h2>
+<p>推理类接口的参数不是裸字符串，而是三层嵌套。最外层是&quot;篮子&quot;：</p>
+<pre><code class="language-protobuf">message Batch {
+  uint64 id = 1;
+  repeated Request requests = 2;
+  uint32 size = 3;
+  uint32 max_tokens = 4;
+  uint32 max_blocks = 5;
+}
+</code></pre>
+<p>一次 prefill/decode 通常不是处理一个请求，而是一堆（为什么？参见 <a href="05_batch.html">Batch</a> 那一章）。<code>id</code> 是这家餐厅给这一桌菜编的号，<code>max_tokens</code> 是预算——后厨拿这个数字提前把 KV cache 张量准备好，避免运行到一半才发现爆显存。这些字段的具体计算在 <a href="04_queue.html">Queue</a> 里会讲透。</p>
+<p>往下一层是 <code>Request</code>（<code>proto/v3/generate.proto</code> 里定义），关键字段：</p>
+<ul>
+<li><code>input_chunks</code>：既可以是文本也可以是图片，多模态模型直接用这个字段兼容</li>
+<li><code>parameters</code>：<code>NextTokenChooserParameters</code>，把 temperature、top_k、top_p、seed、repetition_penalty 一次性打包</li>
+<li><code>stopping_parameters</code>：max_new_tokens、stop_sequences</li>
+<li><code>blocks</code> / <code>slots</code>：<strong>答案就在字段名里</strong>——这是 PagedAttention 的物理落盘位置，后端不需要重复分配</li>
+<li><code>cache_len</code> / <code>chunk_len</code>：prefix caching 和 prefill chunking 时表示&quot;多少 token 可以从 KV cache 里直接复用&quot;</li>
+</ul>
+<p>而 <code>CachedBatch</code> 是&quot;简化的 Batch 句柄&quot;。真正的 KV cache 留在 Python 端的 <code>Cache</code> 对象里（<code>server.py:50</code> 附近构造 <code>Cache()</code> 后一路传递），Rust 只持有 <code>id</code>、<code>request_ids</code>、<code>size</code>、<code>max_tokens</code>。每次 decode，Rust 把这个句柄发回去，Python 从 cache 里 <code>pop</code> 出来继续跑——这样 <strong>Rust 端不需要持有 GPU 上的任何东西</strong>。这是跨进程解耦最有效的设计之一。</p>
+<h2>一次完整请求的旅程</h2>
+<p>具体到代码执行，一个请求会经过这些地方：</p>
+<ol>
+<li>Rust 端 client 收到请求，交给 <code>BackendV3::schedule()</code>（<code>backends/v3/src/backend.rs</code>）投进 <code>Queue</code>；</li>
+<li>后台的 <code>batching_task</code> 循环通过 <code>queue.next_batch(...)</code>（<code>backends/v3/src/queue.rs:97</code>）拼出一个 <code>Request</code> 列表，包成 <code>Batch</code>；</li>
+<li>调 <code>ShardedClient::prefill(batch, cached_batch)</code>，在 gRPC 层被序列化成 <code>PrefillRequest</code>，发到 Python；</li>
+<li>Python 的 <code>TextGenerationService.Prefill</code>（<code>server/text_generation_server/server.py:140</code>）拿到 <code>PrefillRequest</code>，反序列化成内部 <code>Batch</code>，调 <code>model.generate_token(batch)</code>；</li>
+<li>得到 <code>(generations, next_batch)</code>，把 <code>next_batch</code> 塞进本地 <code>Cache</code>，把 generations 和 next_batch 的<strong>句柄</strong>打包返回；</li>
+<li>Rust 端收到后，把 <code>generations</code> 里的 token 通过 <code>filter_send_generations</code> 发给上层 stream，<code>next_batch</code> 留着做下一次 decode；</li>
+<li>如果这几个请求还没跑完，进入下一次 <code>decode</code> 循环；</li>
+<li>任何一个请求命中 stopping criteria，就把它从 entries 里摘掉；如果整个 batch 都空了，break，回到 3 等下一个 batch。</li>
+</ol>
+<p>用 mermaid 串起来大概是这个样子：</p>
+<pre class="mermaid">sequenceDiagram
+    participant R as Rust Router
+    participant B as Backend Queue
+    participant C as gRPC Client
+    participant P as Python Model
+
+    R->>B: Submit generation request
+    B->>B: Batch requests together
+    B->>C: Request prefill batch
+    C->>P: gRPC Prefill call
+    P->>P: Run prefill forward pass
+    P-->>C: Return generations and next batch
+    C-->>B: Prefill generations
+    B->>C: Request decode token
+    C->>P: gRPC Decode call
+    P->>P: Run decode forward pass
+    P-->>C: Return next token
+    C-->>B: Token generations
+    B->>R: Stream tokens back
+</pre>
+<p>注意这里有个<strong>关键设计</strong>：<code>Prefill</code> 和 <code>Decode</code> 是<strong>两次独立的 RPC</strong>，不是一次长连接。为什么？因为两次之间 batch 可能变——可能合并、可能拆分、可能有请求被取消。<strong>&quot;两次分离&quot;给了调度器在每个边界上重新决策的机会</strong>，代价是每个 token 都要跑一次完整的 gRPC 往返（几十微秒——对几十毫秒的模型前向来说不算负担）。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 gRPC + protobuf，而不是 JSON/HTTP 或共享内存？</strong></p>
+<ul>
+<li>HTTP/JSON 的文本开销太大。一个 decode 请求里包含整批 request 的参数，每次都要序列化一遍，反序列化对 Python 的 CPU 是实打实的成本。protobuf 二进制、字段编号、可选字段，序列化通常快一个数量级。</li>
+<li>共享内存理论上最快，但要求两个进程在同一台机器上、需要自己做同步；gRPC 天然支持 UDS / TCP、多 shard 联邦、健康检查。</li>
+<li><strong>代价</strong>：编译期生成 stub，<code>generate.proto</code> 一改就要重新编译 Rust 和 Python 两边，破坏向后兼容；调试时得用 <code>grpcurl</code> 或自写工具，不能像 curl 那样直接打。</li>
+</ul>
+<p><strong>为什么 <code>Prefill</code> 返回的是 <code>CachedBatch</code> 句柄而不是完整的 KV cache？</strong></p>
+<ul>
+<li>KV cache 可能几百 MB 到几 GB，绝对不可能走 gRPC。句柄 + 本地 Python cache 是最经济的方案。</li>
+<li><strong>代价</strong>：Rust 端必须精确管理句柄的生命周期——一旦 Rust 说&quot;我不需要这个 batch 了&quot;却没通知 Python，Python 端的 cache 就漏了。这正是 <code>ClearCache</code> / <code>FilterBatch</code> 存在的原因。</li>
+</ul>
+<p><strong>为什么 <code>CachedBatch</code> 只有 <code>request_ids</code> 却没有完整的 <code>Request</code> 列表？</strong></p>
+<ul>
+<li>因为 decode 阶段不需要重新发 prompt 和参数。一次 decode 只要知道&quot;哪几个 request 还在跑&quot;和&quot;这批的 KV 在哪&quot;就够了。</li>
+<li><strong>代价</strong>：如果有 request 中途被取消，Python 需要用 <code>FilterBatch</code> 重新对齐。<code>backends/v3/src/backend.rs</code> 的 <code>filter_batch</code> 就是干这个的。</li>
+</ul>
+<p><strong>过载时会发生什么？</strong></p>
+<p>当客户并发猛涨，<code>max_batch_total_tokens</code> 提前耗尽，<code>Queue::next_batch</code> 会不断把队首 entry 推回队尾（<code>backends/v3/src/queue.rs</code> 里&quot;Over budget&quot;分支）。这时候 gRPC 层看到的是<strong>请求数没变但每个 batch 变小了</strong>——GPU 利用率会下降，<code>tgi_batch_inference_count</code> 涨得比 tokens 快。这就是为什么 <code>InfoResponse</code> 必须把 <code>block_size</code> 报给 Rust 端：Rust 要靠它把 prefill_token_budget 向上取整到 block 的整数倍，否则最后一块 block 就浪费了。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：为什么 TGI 的 Rust-Python 通信要用 gRPC，而不是 HTTP？</strong></p>
+<p>A：核心原因是<strong>低开销 + 强类型 schema</strong>。gRPC 用 protobuf 二进制序列化，比 JSON 快好几倍；而且 <code>.proto</code> 文件天然是 Rust 和 Python 的契约，任何一方改字段都会被编译期/加载期发现。HTTP + JSON 适合对外 API（人可读、工具链丰富），但内部服务间调用更看重延迟和带宽。边界：如果你的部署里两边都在同一进程内（比如单 Python 进程的 vLLM），gRPC 反而变成负担，直接用函数调用更快。</p>
+<p><strong>Q2：<code>Prefill</code> 和 <code>Decode</code> 为什么拆成两个 RPC，而不是合并成一个？</strong></p>
+<p>A：因为在 prefill 和 decode 之间 batch 是可能变化的——可能合并、可能拆分、可能有请求被取消。拆开让每个阶段都有机会重新决策，调度器可以&quot;prefill 快结束了，看看能不能再凑一批一起 decode&quot;。而且 prompt 长度差异很大，prefill 的 batch size 和 decode 的完全不同（prefill 是计算 bound，decode 是访存 bound），拆开才能各自优化。边界：如果 batch 极小（比如单用户），两次 RPC 的固定开销占比会变大。</p>
+<p><strong>Q3：<code>InfoResponse</code> 里的 <code>block_size</code> 为什么必须由后厨决定，而不是前台写死？</strong></p>
+<p>A：因为物理 page 大小（通常是 16）取决于硬件和 attention 实现，Python 端知道 <code>SYSTEM</code> 是 cuda 还是 rocm、有没有 fp8 KV cache、attention_impl 是 flashinfer 还是 flashdecoding。前台如果写死 16，换到 rocm 或换到 fp8 就可能对不齐。这是&quot;能力自描述&quot;（capability discovery）的典型例子——<strong>前端只做策略，后端报告自己的约束</strong>。边界：如果前台缓存了 <code>InfoResponse</code> 却从不刷新（比如后端重启后 GPU 变了），就会出诡异 bug。</p>
+<p><strong>Q4：为什么需要 <code>Warmup</code> 这个 API？生产环境不 warmup 会怎样？</strong></p>
+<p>A：warmup 有两个目的：一是把 lazy 初始化的东西（CUDA graph、Exllama 的 kernel buffer、flashinfer 的 handle）跑热；二是<strong>探测模型的最大 context 到底能开多大</strong>——<code>max_supported_total_tokens</code> 是显存上限和 config 的结合。不做 warmup 直接上流量，第一个请求的延迟会突然飙高 100 倍以上，而且在多卡场景下可能因为 rank 0 和 rank 1 warmup 时间不同而出现超时。边界：如果模型有 dynamic shape（比如某些带 CUDA graph 的变体），warmup 只能覆盖一部分 shape，剩下的要 fallback。</p>
+<p><strong>Q5：<code>ClearCache</code> / <code>FilterBatch</code> 的调用时机错了会怎样？</strong></p>
+<p>A：<code>ClearCache</code> 用于&quot;整个 batch 都不要了&quot;（所有请求都被取消、或者出错重试），<code>FilterBatch</code> 用于&quot;只剔除几个&quot;。如果 Rust 端在 batch 已经空的情况下没触发 clear，Python 端的 <code>Cache</code> 就一直持有这块 KV，显存泄漏；反过来，如果 filter 传了错误的 request_ids 顺序，Python 端拼接 batch 时会错位，导致生成的 token 落到错的请求上——这种错误极难 debug，因为日志上看不出问题。边界：在多 shard 场景下，clear/filter 必须广播到所有 shard，否则某一个 shard 会残留。</p>
+<hr />
+<p>现在你已经看清这份&quot;点菜单&quot;长什么样、为什么这么设计。但菜单本身不会做饭——真正决定&quot;什么时候下单、下多少、什么时候催菜&quot;的是 Rust 端那套后台调度逻辑。下一章我们进入 <a href="02_backend.html">Backend</a>，看看 <code>sharded</code> 客户端如何把这份契约变成真正的请求流。</p>
+<nav class="bottom"><span></span><span><a href="02_backend.html">Backend →</a></span></nav>
+</body>
+</html>

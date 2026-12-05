@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>后端 — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>后端 — vLLM</h1>
+<p><em>核心端点：<code>POST /v1/chat/completions</code></em></p>
+<p>vllm 是一个与 OpenAI 兼容的推理服务器，其核心是 <code>POST /v1/chat/completions</code>；该代码库揭示了一条请求路径：路由层很薄，集中在中间件和处理器中，并由异常庞大的数据库/模型面支撑。层计数——路由 0、中间件 7、处理器 6、服务 0、数据库 1,473、响应 6——表明请求塑形和持久化，而非传统服务抽象，承载了大部分实现。</p>
+<h2>管道</h2>
+<pre class="mermaid">flowchart LR
+    Route[Route<br/>0 files<br/>no route helper] --> Middleware[Middleware<br/>7 files<br/>AuthenticationMiddleware]
+    Middleware --> Handler[Handler<br/>6 files<br/>exception_handler]
+    Handler --> Service[Service<br/>0 files<br/>no service helper]
+    Service --> Database[Database<br/>1473 files<br/>AutoWeightsLoader]
+    Database --> Response[Response<br/>6 files<br/>ResponseParser]
+    Response -.->|on_commit| OnCommit[stream logging after body]
+</pre>
+<h3>第 1 层 — Route：本次爬取中有 0 个路由文件，没有突出的路由辅助程序</h3>
+<p>爬虫选中了零个路由文件，因此这里没有可供遍历的 URL 到函数映射；唯一形似路由的代码片段被归在 Database 下。三个最大的项是路由注册、路径匹配和端点绑定，而这三项在本层都不存在。这意味着第一跳是地图上的空白点，并不能证明应用没有路由。Shell 技巧：<code>grep -RInE &quot;APIRouter|router\.|@app\.&quot; . | wc -l</code>。</p>
+<h3>第 2 层 — Middleware：7 个中间件文件，突出项是 AuthenticationMiddleware</h3>
+<p>接下来，中间件添加在处理器看到请求之前运行的共享检查。层计数显示 7 个文件，而可见片段显示 6 个，因此有一个中间件文件不在本摘录中。团队选择了身份验证、CORS 注册、请求 ID、扩缩容暂停、响应日志记录，以及一个 torch-compile 装饰器。三个突出的可见项是 AuthenticationMiddleware、init_entrypoints_middleware 和 log_response。Shell 技巧：<code>grep -RInE &quot;add_middleware|@app.middleware|class .*Middleware&quot; . | wc -l</code>。</p>
+<h3>第 3 层 — Handler：6 个处理器文件，突出项是 exception_handler</h3>
+<p>在共享检查之后，Handler 增加单请求验证和错误整形。计数显示 6 个文件，而可见片段显示 5 个，因此有一个 Handler 文件不在本摘录中。团队选择了用于通用、HTTP、验证和 vLLM 特定故障的 FastAPI 异常处理器，外加一个落在此处的多模态模型文件。三个突出的可见项是 exception_handler、validation_exception_handler 和 vllm_error_handler。Shell 技巧：<code>grep -RInE &quot;exception_handler|RequestValidationError|HTTPException&quot; . | wc -l</code>。</p>
+<h3>第 4 层 — Service：0 个服务文件，没有突出的服务辅助程序</h3>
+<p>现在 Service 本应添加业务规则和编排，但本次爬取有零个服务文件。三个最大的项是业务规则、编排和策略检查，而它们在这里都没有作为服务文件出现。逻辑很可能存在于处理器、引擎代码或此快照中的 Database 分类中。Shell 技巧：<code>grep -RInE &quot;class .*Service|def .*service|business&quot; . | wc -l</code>。</p>
+<h3>第 5 层 — Database：1473 个数据库文件，突出项是 AutoWeightsLoader</h3>
+<p>在 Service 之后，Database 本应添加存储或模型状态相关工作，但本次爬取的 Database 分类中充满了模型代码。计数显示 1,473 个文件，可见示例包括 fusers、API 模型路由、模型服务、适配器、AfMoE、AIMv2，以及一个 MiniMax 内核。三个突出的可见项是 AutoWeightsLoader、AfmoeForCausalLM，以及 MiniMax post-attention 内核。Shell 技巧：<code>grep -RInE &quot;class .*Model|load_weights|nn\.Module&quot; . | wc -l</code>。</p>
+<h3>第 6 层 — Response：6 个响应文件，突出项是 ResponseParser</h3>
+<p>最后，Response 为用户最终拿到的内容添加封装和解析。团队选择了一个流式响应解析器、模板验证、语法生成，以及轻量的推理和工具解析器包装器。三个突出的可见项是 ResponseParser、load_response_template 和 tool_call_structural_tag。Shell 技巧：<code>grep -RInE &quot;class .*ResponseParser|ResponseTemplate|response_template&quot; . | wc -l</code>。</p>
+<h2>代码</h2>
+<h3>第 1 层 — 路由：标准</h3>
+<p>此处没有爬取任何路由文件，因此没有需要仔细阅读的自定义路由惯用法。</p>
+<h3>第 2 层 — 中间件：新颖</h3>
+<p>接下来，中间件是这个仓库不再像教科书式 FastAPI 应用的地方：HTTP 中间件文件是普通的 ASGI 可调用对象，但 <code>vllm/compilation/decorators.py</code> 将类装饰器用作围绕模型 <code>__call__</code> 的一种推理时中间件。令人惊讶的部分是，<code>@support_torch_compile</code> 会在导入/装饰时重写被装饰的类：它把 <code>TorchCompileWithNoGuardsWrapper</code> 追加到 <code>cls.__bases__</code>，保存旧的 <code>__init__</code>，随后安装一个 <code>__call__</code>，该 <code>__call__</code> 要么从磁盘加载 AOT 编译后的函数，要么标记动态输入并编译。这不是按 HTTP 请求进行的；而是按模型类进行的，并且它有意对方法解析顺序进行猴子补丁。</p>
+<pre><code class="language-python">    if TorchCompileWithNoGuardsWrapper in cls.__bases__:
+        # support decorating multiple times
+        return cls
+
+    # take care of method resolution order
+    # make sure super().__init__ is called on the base class
+    #  other than TorchCompileWithNoGuardsWrapper
+    cls.__bases__ = cls.__bases__ + (TorchCompileWithNoGuardsWrapper,)
+
+    old_init = cls.__init__
+
+    setattr(cls, IGNORE_COMPILE_KEY, False)
+
+    def __init__(
+        self: _T,
+        *args,
+        vllm_config: VllmConfig | None = None,
+        prefix: str = &quot;&quot;,
+        **kwargs: Any,
+    ) -&gt; None:
+        sig = inspect.signature(old_init)
+        if vllm_config is None:
+            if &quot;vllm_config&quot; in sig.parameters:
+                vllm_config = get_current_vllm_config()
+</code></pre>
+<p><code>@support_torch_compile</code> 惯用法在诸如 <code>vllm/model_executor/models/afmoe.py</code> 的模型类上反复出现，而普通 ASGI 风格则出现在 <code>authenticate.py</code>、<code>x_request_id.py</code> 和 <code>log_response.py</code> 中。</p>
+<h3>第 3 层 — 处理器：标准</h3>
+<p>处理器层遵循标准的 FastAPI 异常处理器模式——函数调用 <code>create_error_response</code> 并返回 <code>JSONResponse</code>，仅有消息清理作为局部润色。</p>
+<h3>第 4 层 — 服务：标准</h3>
+<p>此处没有任何服务文件，因此没有可检查的自定义服务层惯用法。</p>
+<h3>第 5 层 — 数据库：标准</h3>
+<p>尽管层名叫作数据库，这些文件并不是 ORM/仓储层——它们是 vLLM 模型执行器和模型注册表代码，因此不要在这里寻找持久化约定。</p>
+<h3>第 6 层 — 响应：新颖</h3>
+<p>最后，响应层确实是自定义的：vLLM 不是把 dict 交给框架的 JSON 编码器，而是根据检查点提供的 <code>response_template</code> 解析模型文本。<code>load_response_template</code> 会预先验证并编译字面量/正则锚点，然后 <code>ResponseParser</code> 使用 <code>regex</code> 部分匹配扫描传入文本，暂留可能的分隔符前缀，并发出 <code>region_open</code>、<code>region_chunk</code>、<code>region_close</code> 或 <code>region_malformed</code> 事件。<code>finalize()</code> 会把累积的区域转换为最终消息，因此流式和非流式使用同一个解析器。</p>
+<pre><code class="language-python">    def _process(self, events: list[dict], eos: bool) -&gt; None:
+        while True:
+            watch = self._watchlist()
+            best, hold_start = self._scan(watch, eos)
+
+            if best is not None:
+                kind, field, m = best
+                if m.start() &gt; self._pos:
+                    self._accumulate(events, self._buffer[self._pos : m.start()])
+                self._pos = m.end()
+                if kind == &quot;open&quot;:
+                    self._close_current(events, m.start(), m.start())
+                    self._open_explicit(events, field, m)
+                else:  # &quot;close&quot; (always the implicit region's close here,
+                    #   since explicit regions only expose their own close)
+                    had_content = self._opened
+                    self._close_current(events, m.start(), m.end())
+                    # Zero-width close on an already-empty region would just
+                    # re-fire next iteration -- bail out to make progress.
+                    if not had_content and m.start() == m.end():
+                        break
+                continue
+
+            # No committable match in the current buffer.
+            if eos:
+                if self._pos &lt; len(self._buffer):
+                    self._accumulate(events, self._buffer[self._pos :])
+                    self._pos = len(self._buffer)
+                self._close_current(events, self._pos, self._pos)
+                break
+</code></pre>
+<p>同样的模板驱动解析模式在 <code>vllm/parser/chat_parsing/response_templates.py</code>、<code>vllm/parser/response_template.py</code>、<code>vllm/parser/response_template_grammar.py</code>、<code>vllm/reasoning/response_template_reasoning_parser.py</code> 和 <code>vllm/tool_parsers/response_template_tool_parser.py</code> 中反复出现。</p>
+<h2>跟踪</h2>
+<p><strong>端点：</strong> <code>POST /v1/chat/completions</code></p>
+<p><strong>动作：</strong> 用户提交一段聊天对话以及采样参数；服务器运行模型，并以 Server-Sent Events 形式将生成的 token 流式返回。</p>
+<h3>跟踪</h3>
+<pre class="mermaid">flowchart LR
+    Route --> Middleware --> Handler --> Service --> Database --> Response
+    Response -.-> Logging
+</pre>
+<ul>
+<li>
+<p><strong>第 1 层 — 路由</strong> <em>在 FastAPI 应用上挂载 OpenAI completions 路由器</em> — 此应用中的每个路由（包括这个 POST）都由 <code>init_entrypoints_middleware</code>（<code>vllm/entrypoints/serve/middleware/register.py:16</code>）中装配的中间件栈包裹。路由模块本身不在抓取集合中，但它共享的栈在。</p>
+</li>
+<li>
+<p><strong>第 2 层 — 中间件</strong> <em>读取请求头和进程内标志，不触碰任何持久状态</em>：<code>AuthenticationMiddleware.__call__</code> 对 Bearer token 做哈希并以常量时间比较，拒绝没有 token 的非 <code>/v1</code> 路由（<code>vllm/entrypoints/serve/middleware/authenticate.py:53</code>）；<code>ScalingMiddleware.__call__</code> 除非路径是 <code>/health</code> 或 <code>/is_scaling_elastic_ep</code>，否则返回 503（<code>vllm/entrypoints/serve/elastic_ep/middleware.py:51</code>）；<code>XRequestIdMiddleware.__call__</code> 读取或生成一个 <code>X-Request-Id</code>（<code>vllm/entrypoints/serve/middleware/x_request_id.py:22</code>）。仅调试用的 <code>log_response</code>（<code>vllm/entrypoints/serve/middleware/log_response.py:139</code>）稍后会重新缓冲 SSE 响应体。</p>
+</li>
+<li>
+<p><strong>第 3 层 — 处理器</strong> <em>校验请求体并将错误分派给集中式处理器</em> — 格式错误的 <code>stop</code>、错误的联合字段或过大的请求体会被 <code>validation_exception_handler</code> 捕获，它将错误限制为 10 条、每个输入 200 字符，以阻止 ~5,300× 的 Pydantic 放大（<code>vllm/entrypoints/serve/exception_handling/handlers/validation.py:172</code>）。成功的处理器（不在抓取集合中）驱动响应解析器；任何引擎侧异常都会经由 <code>vllm_error_handler</code>（<code>vllm_error.py:17</code>）路由。</p>
+</li>
+<li>
+<p><strong>第 4 层 — 服务</strong> <em>将请求排队到异步引擎中，并与其他用户的请求一起批处理</em> — AsyncLLM 的 <code>generate</code> 路径不在抓取集合中，但其错误契约记录在 <code>engine_error_handler</code>（<code>vllm/entrypoints/serve/exception_handling/handlers/vllm_error.py:33</code>）中：<code>EngineGenerateError</code> 是按请求的且可恢复，<code>EngineDeadError</code> 是全局且致命的，而 200 之后的流式错误会作为下一个 chunk 发送，因为状态码已经在网络传输中。</p>
+</li>
+<li>
+<p><strong>第 5 层 — 数据库</strong> <em>运行模型前向并写入 KV 缓存</em> — 这里抓取到的“数据库”桶实际上是模型代码。<code>AfmoeModel.forward</code>（<code>vllm/model_executor/models/afmoe.py:383</code>）由 <code>@support_torch_compile</code> 包裹（<code>afmoe.py:342</code>；见 <code>vllm/compilation/decorators.py:107</code>），后者可以在磁盘上重放预计算的 AOT 图（<code>torch_aot_compile/{hash}/rank_*/model</code>），而不是重新编译。<em>第一个外部状态边界：</em> 前向传播产生第一个采样 token 的时刻，就是状态一旦离开进程便实际上不可逆的临界点。</p>
+</li>
+<li>
+<p><strong>第 6 层 — 响应</strong> <em>将原始 token 增量解析为 OpenAI 形状的 <code>DeltaMessage</code>，并以 SSE 流式发送</em> — <code>ResponseTemplateParser.parse_delta</code>（<code>vllm/parser/response_template.py:440</code>）使用 <code>_ResponseStream.feed</code>（<code>response_template.py:257</code>）驱动 <code>ResponseParser.feed</code>（<code>vllm/parser/chat_parsing/response_parser.py:244</code>）来拆分推理、内容和工具调用，<code>finalize</code> 在 EOS 时关闭各个区域（<code>response_parser.py:258</code>）。<strong>第二个外部状态边界：</strong> 一旦第一个 SSE <code>data:</code> 帧到达 socket，200 流就已经开始，客户端已经持有可据此行动的 token。200 之后，<code>log_response._log_streaming_response</code>（<code>log_response.py:92</code>）是唯一的异步工作——一个尽力而为的响应体记录器。</p>
+</li>
+</ul>
+<h3>这条跟踪揭示了什么</h3>
+<p>vLLM 的请求路径中任何地方都没有事务提交横幅；“提交”就是写入 SSE socket 的第一个字节，而中间件、校验或调度中没有任何东西持有你可以回滚的状态。第 2–4 层是纯读取和校验，所以如果请求在那里终止，它是干净的。200 只承诺“流已开始”，而不是“生成成功”——<code>engine_error_handler</code> 自己的 docstring 指出，流式引擎死亡会作为 SSE 错误 chunk 报告，因为 HTTP 状态码已经刷出。</p>
+<h3>变体 — 无效请求体</h3>
+<p>用户发送带有 <code>&quot;stop&quot;: {&quot;bad&quot;: &quot;shape&quot;}</code> 的 <code>POST /v1/chat/completions</code>。第 2 层认证正常通过并交给 pydantic，pydantic 抛出 <code>RequestValidationError</code>；第 3 层在 <code>validation_exception_handler</code>（<code>validation.py:172</code>）中捕获它，并返回一个 400，错误列表被限制。第 4–6 层完全保持黑暗，因为请求从未到达引擎或解析器。</p>
+<h3>变体 — 没有 API 密钥的服务器</h3>
+<p>如果 <code>--api-key</code> 和 <code>VLLM_API_KEY</code> 都未设置，<code>init_entrypoints_middleware</code> 完全不会添加 <code>AuthenticationMiddleware</code>（<code>register.py:35</code>），因此第 2 层的 Bearer 检查被完全跳过。<code>OPTIONS</code> 预检也会在中间件的 <code>__call__</code> 中于认证之前被短路（<code>authenticate.py:56</code>）。第 3–6 层正常运行——改变哪些层亮起的是用户状态，而不是请求形状。</p>
+<h3>变体 — 加载 LoRA 适配器</h3>
+<p>另一种请求类型 <code>POST /v1/load_lora_adapter</code> 经由 <code>OpenAIServingModels.load_lora_adapter</code>（<code>vllm/entrypoints/openai/models/serving.py:157</code>）路由。这是抓取中唯一会改变引擎状态的端点：它调用 <code>engine_client.add_lora(lora_request)</code>（<code>serving.py:181</code>）——一个<strong>外部状态边界</strong>，引擎的适配器集合在此被修改，并由按 lora 名称加锁的 <code>lora_resolver_lock</code> 保护。第 5 层和第 6 层（模型前向和响应解析）在这类调用中从不运行。</p>
+<h3>变体 — 引擎在流中途死亡</h3>
+<p>模型通常会生成 token，但 GPU worker 已经死亡。HTTP 200 和 <code>text/event-stream</code> 头已经发送，第一批 chunk 可能已经在网络传输中。<code>engine_error_handler</code>（<code>vllm_error.py:33</code>）在流式路径中触发，但无法更改状态码——它将失败转换为 SSE 流内部的错误 chunk，并调用 <code>terminate_if_errored</code>。第 6 层的响应缓冲区就是客户端得知生成实际失败的地方，而这时距离第 3 层说 200 已经过去很久。</p>
+<h3>变体 — 服务器正在扩缩容</h3>
+<p>在弹性 EP 扩容或缩容期间，<code>ScalingMiddleware.__call__</code>（<code>elastic_ep/middleware.py:51</code>）对任何不在 <code>{&quot;**/health**&quot;, &quot;**/is_scaling_elastic_ep**&quot;}</code> 中的请求返回 503，消息为 &quot;The model is currently scaling.&quot;。第 3 层的处理器和引擎永远不会到达——请求在最外层边界被拒绝，且在任何 token 预算被消耗之前。</p>
+
+</body>
+</html>

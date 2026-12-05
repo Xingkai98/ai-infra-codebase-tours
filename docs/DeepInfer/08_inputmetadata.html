@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InputMetadata</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: InputMetadata</h1>
+<p>凌晨三点，<code>ModelRunner</code> 站在 GPU 门口，手里攥着 8 张 C++ 的 <code>SequenceMetadata</code>。每张卡片写着一个请求：seq_id 是多少、block_table 排到哪、下一个 token 从哪开始、prompt 已经缓存了多少 token。可厨房里那口叫 GPU 的锅不认识 C++ 对象，它只认识一排按字节对齐、按固定 stride 排布的 <code>torch.Tensor</code>。它不问&quot;这个请求是谁&quot;，只问&quot;这一锅要下多少行、每一行从哪里开始看、能看到哪些历史 KV&quot;。</p>
+<p>把这一叠订单翻译成一张<strong>本步骤的食谱卡片</strong>，就是 <code>InputMetadata</code> 的全部工作。食谱卡片不会写着&quot;整本菜谱&quot;，它只写这一步要用的食材克数、下锅顺序、火候秒数。做完这一步它就作废，下一步再写一张新的。</p>
+<p>第 7 章我们已经看过 <a href="07_modelrunner.html">ModelRunner</a> 如何把前向包在&quot;禁止 CUDA 同步&quot;的笼子里；这一章我们拆开它递进去的那张卡片。</p>
+<hr />
+<h2>一、卡片上到底有什么</h2>
+<p><code>InputMetadata</code> 定义在 <code>deepinfer/model_executor/input_metadata/input_metadata.py:27</code>，是一个 dataclass。它有三个共享字段，可以理解为食谱卡片的三个横栏：</p>
+<pre><code class="language-python">is_prompt: bool
+input_ids: torch.Tensor
+positions: torch.Tensor
+</code></pre>
+<ul>
+<li><strong><code>is_prompt</code></strong>：这一步是 prefill 还是 decode？模型层里到处是 <code>if input_metadata.is_prompt</code>，它决定了后面所有索引字段是 varlen 布局还是 paged 布局。</li>
+<li><strong><code>input_ids</code></strong>：本步要喂进 embedding 的 token id。prefill 时是整段 prompt 拼成的一条长序列，decode 时是每条 seq 的最新一个 token。</li>
+<li><strong><code>positions</code></strong>：每个 token 在<strong>未压缩</strong>序列中的位置。RoPE 要用它，压缩 KV 的索引也要用它。</li>
+</ul>
+<p>除此之外基本都是<strong>索引</strong>：不是数据本身，而是告诉 kernel &quot;去哪读&quot;。</p>
+<p>prefill 专用字段里，<code>cu_seqlens_q</code> / <code>cu_seqlens_k</code> 是 varlen 的分段前缀和——第 i 条请求的 query 从 <code>cu_seqlens_q[i]</code> 开始，能看到的历史到 <code>cu_seqlens_k[i]</code> 为止。<code>kv_swa_full_index</code> 是滑窗注意力每一行可见的 key 位置，<code>load_segments_swa</code> 是从 kv cache 历史窗口搬进连续 buffer 的块级描述。</p>
+<p>decode 专用字段里，<code>block_tables</code> 是 varlen 的反面：每条 seq 一个 block id 列表，kernel 靠它做 paged 读取；<code>context_lens</code> 是当前位置；<code>kv_swa_index</code> 是每行可见的滑窗槽位；<code>kv_ca_index</code> 是压缩 KV 的可见位置。</p>
+<p>和第 3 章 <a href="03_sequence.html">Sequence</a> 的长久状态不同，这些字段<strong>一步一换</strong>。<code>Sequence</code> 关心的是&quot;这条请求走到哪了&quot;，<code>InputMetadata</code> 关心的是&quot;这一小步 GPU 要读哪里&quot;。</p>
+<hr />
+<h2>二、谁把卡片写出来</h2>
+<p>答案分两段：<strong>C++ 拼张量，Python 包一层皮</strong>。入口在 <code>ModelRunner._prepare_input_tensors</code>（<code>deepinfer/worker/model_runner.py</code>，行号待核）：</p>
+<pre><code class="language-python">input_metadata_dict = self.model.model_metadata.prepare_inputmetadata_dict(
+    self.block_size, seq_metadata_list, out_dict,
+    max_num_blocks=self.max_num_blocks,
+    window_size=self.window_size,
+    swa_block_size=self.swa_block_size,
+    metadata_zos=metadata_zos,
+)
+</code></pre>
+<p>为什么不在 Python 里拼？因为这一步每步都要跑，而且要遍历所有 <code>SequenceMetadata</code>：按压缩率分桶、算 slot mapping、拼 <code>load_segments</code>、为每条 seq 写 <code>positions_c</code>。Python 里每步几千次小循环，加锁加解释器开销，直接把 CPU 变成瓶颈。C++ 侧用一个公共参数包 <code>PrepareArgs</code>（<code>csrc/engine/input_metadata/prepare_tensor_input.hpp</code>，行号待核）把这些零散参数收拢起来，再分发给 <code>prepare_prompt_base</code> / <code>prepare_decode_base</code> / <code>prepare_prompt_v4</code> / <code>prepare_decode_v4</code>。</p>
+<p>C++ 返回的是一本 <code>dict</code>，Python 侧最后做一次纯字段赋值：</p>
+<pre><code class="language-python">return self.model.model_metadata.input_metadata_class(
+    is_prompt=is_prompt,
+    num_reqs=len(seq_metadata_list),
+    **input_metadata_dict,
+)
+</code></pre>
+<p><code>input_metadata_class</code> 是模型的元数据类属性——V4 模型返回 <code>InputMetadataV4</code>，VL 模型返回 <code>InputMetadataV4VL</code>。同一段构建代码，套不同 dataclass，这是&quot;工厂返回 dict、类自己决定字段&quot;的经典做法。</p>
+<p>这里有一层容易被忽略的边界：<code>is_prompt</code> 和 <code>num_reqs</code> 是 Python 侧补的，不在 dict 里。前者决定了解析路径，后者在上下文并行（CP）时是 follower rank 唯一能知道&quot;本批有多少条真实请求&quot;的渠道——<code>num_reqs</code> 注释里写得直白：<strong>excluding cudagraph padding, needed by non-driver CP ranks</strong>（<code>input_metadata.py:52</code>）。</p>
+<hr />
+<h2>三、为什么还要 <code>compute_attn_info</code></h2>
+<p>如果只看 C++ 返回的 dict，你会发现很多字段是&quot;矮&quot;的：<code>kv_ca_index_offset_len</code> 只存 <code>[start, count]</code> 两列，<code>kv_swa_full_index_pivots</code> 只存 4 个 pivot 位置。这是有意为之：<strong>紧凑字段省 CPU、省显存，展开等到 forward 再说</strong>。</p>
+<p>真正喂给 kernel 的稠密索引在 <code>compute_attn_info</code> 里展开（<code>input_metadata.py:76</code>）。prefill 时它把 pivot 展开成 <code>kv_swa_full_index</code>，decode 时它需要 <code>block_size</code> 才能把&quot;第几个压缩 token&quot;换算成&quot;物理块号 + 块内偏移&quot;：</p>
+<pre><code class="language-python">if self.kv_ca_index is None and block_size is not None:
+    width = (max_model_len // n + 127) // 128 * 128
+    self.kv_ca_index[ratio] = get_kv_ca_index_decode(
+        offset_len, width, block_size // n, self.block_tables)
+</code></pre>
+<p>仔细看 <code>width</code> 这一行：<code>+127 // 128 * 128</code> 是把可见范围向上对齐到 128。这个数字不是随意写的，稀疏注意力 kernel 要求每行索引向量对齐到 128，否则 kernel 侧要处理不规则行宽，性能直接塌掉。这是 InputMetadata 里很典型的&quot;看起来该是数据，其实是硬件约束&quot;的痕迹。</p>
+<p><code>compute_attn_info</code> 被调用的时机有两个：<strong>模型 forward 的第一行</strong>，和<strong>CUDA graph replay 清空字段之后</strong>。后一种情况引出了下一节。</p>
+<hr />
+<h2>四、CUDA graph 会把卡片擦干净</h2>
+<p>decode 走 CUDA graph。捕获时 <code>InputMetadata</code> 是一块固定在显存里的 buffer，replay 时只把新数据 <code>copy_</code> 进去，不重建对象。问题是：<strong>有些字段是上一步 forward 里算出来的</strong>，比如 <code>kv_ca_index</code>、<code>kv_swa_index</code>、<code>mlp_relu_schedule_metadata</code>、<code>flash_mla_sched_meta_dict</code>。如果 replay 前不清空，kernel 会读到上个 batch 的旧索引——形状对，内容错，答案会以最难 debug 的方式坏掉。</p>
+<p>所以基类提供了一张&quot;擦除清单&quot;：</p>
+<pre><code class="language-python">@staticmethod
+def get_clean_list() -&gt; list[str]:
+    &quot;&quot;&quot;Fields to clear (set to None) when reusing a cudagraph.&quot;&quot;&quot;
+    return []
+</code></pre>
+<p>子类 <code>InputMetadataV4</code> 在这个基础上加了自己的字段（<code>input_metadata.py:71</code> 附近）。replay 前按清单置 <code>None</code>，forward 开始时 <code>compute_attn_info</code> 重新填。<strong>捕获时和 replay 时的字段清单必须一致</strong>，否则 graph 里记录的 kernel 参数和实际 buffer 内容对不上。</p>
+<p>另一个后果是 ZOS（Zero Overhead Scheduling）路径。开启 ZOS 后，<code>_prepare_input</code> 传入 <code>out_dict</code>，C++ 直接把张量写进 GPU 的复用 buffer，<code>_prepare_input_tensors</code> 返回 <code>None</code>，<code>InputMetadata</code> 不再是每步 new 出来的对象，而是 <code>cuda_graph_used.input_metadata_device</code> 那个常驻对象。第 6 章 <a href="06_worker.html">Worker</a> 提到的&quot;CPU 不阻塞 GPU&quot;，代价就是卡片必须<strong>形状固定、按最大 batch 分配</strong>，多出来的槽位用 placeholder 填。</p>
+<hr />
+<h2>五、一次前向的卡片流转</h2>
+<pre class="mermaid">sequenceDiagram
+    participant MR as ModelRunner
+    participant CPP as PrepareCpp
+    participant IM as InputMetadata
+    participant MD as Model
+    participant SP as Sampler
+
+    MR->>CPP: hand over this step sequence metadata
+    CPP->>IM: fill token ids positions and mask indices
+    IM->>MD: forward with paged kv cache
+    MD->>SP: hidden states of selected rows
+    SP->>MR: sampled token ids
+</pre>
+<p>从图里能看出一条边界：<code>Sampler</code> <strong>不读</strong> <code>InputMetadata</code> 的索引字段，它读的是另一份 <code>SamplerInputs</code>——<code>selected_token_indices</code>、<code>selected_prompt_indices</code>、MTP 的首 token 位置都在那里。两份东西分开，是因为采样只关心&quot;hidden state 的哪几行要算 logits&quot;，而前向关心&quot;每一行看哪些 KV&quot;。硬塞在一起会让两个本来独立的子系统互相绑死。</p>
+<p><code>InputMetadata</code> 仍然保留了 <code>num_reqs</code>，是因为 CP &gt; 1 时 follower rank 没有 <code>SamplerInputs</code>，但模型前向需要知道本批有多少条真实请求（不算 padding）。</p>
+<hr />
+<h2>六、子类与 mixin：一份卡片，多种模型</h2>
+<p>这个代码库支持的模型谱系很杂：V4 dense、VL 多模态、YoCo 截断、DFlash 投机。如果为每种模型复制一份 <code>InputMetadata</code>，字段会指数爆炸。实际做法是<strong>基类 + 子类 + mixin</strong>：</p>
+<ul>
+<li><code>InputMetadata</code>（<code>input_metadata.py:27</code>）：跨模型共享的前向字段。</li>
+<li><code>InputMetadataV4</code>：加 MLA / 压缩 KV 相关的 <code>positions_c</code>、<code>slot_mapping_store_swa</code>、<code>kv_ca_index</code>、<code>block_tables</code>。</li>
+<li><code>InputMetadataVL</code>：加多模态的 <code>images_raw</code>、<code>cu_seqlens_vit</code>、<code>mm_token_type</code>。</li>
+<li><code>InputMetadataV4VL</code>：同时继承 VL 和 V4，MRO 自动合并字段，<code>get_clean_list</code> 也不用重写——沿继承链自然落到 V4 的版本。</li>
+<li><code>YocoMetadataMixin</code> / <code>DFlashMetadataMixin</code>：按功能切的横切字段，谁用谁继承，不污染主 dataclass。</li>
+</ul>
+<p>这套结构的代价是字段数量膨胀。V4 版本的 <code>InputMetadata</code> 加上 mixin，实际字段接近 40 个，<code>kv_ca_index</code> 之类还是 <code>dict[str, Tensor]</code> 按压缩率分桶。新模型开发者第一次读会晕：<strong>哪些字段是必填、哪些是某个 mixin 才用、哪些只在 prefill 有效</strong>，代码里没有强制约束，全靠注释和命名约定。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>1. 为什么 InputMetadata 是每步重建，而不是挂在 Sequence 上？</strong>
+<code>Sequence</code> 是跨步持久状态，会被排队、抢占、重算；<code>InputMetadata</code> 是这一刻 batch 形状的视图。混在一起，一次批量重排就要把请求状态也跟着改，抢占逻辑会变得极难写。分开的代价是每步都要重新拼一遍张量——这正是 C++ 构建路径存在的理由。</p>
+<p><strong>2. 为什么用 <code>torch.Tensor</code> 而不是 numpy？</strong>
+要上 GPU、要能进 CUDA graph、要支持 <code>pin_memory</code> 和异步 H2D。numpy 在这三件事上都不行。代价是字段类型更重，replay 时要显式 <code>copy_</code> 而不是直接换引用。</p>
+<p><strong>3. 为什么&quot;紧凑字段 + 惰性展开&quot;？</strong>
+展开后的索引比紧凑字段大一个数量级：prefill 的 <code>kv_swa_full_index</code> 是 <code>[total_q, window_size]</code>，decode 的 <code>kv_ca_index</code> 是 <code>[total_q, pad128(max_model_len/ratio)]</code>。如果 C++ 一次算完，每步的 CPU 时间和显存都翻倍。惰性展开把成本挪到 forward 开始，而且只在对应 attention 层真正要读时才展开。代价是字段生命周期变成&quot;两段式&quot;：构造时是紧凑的，forward 前才变成稠密的，谁忘了调 <code>compute_attn_info</code> 就会拿到 <code>None</code> 字段。</p>
+<p><strong>4. C++ 拼装的代价</strong>
+调试体验比纯 Python 差一截：字段名和 Python dataclass 靠字符串对齐，改一个名字要同步改 pybind 导出、CUDA graph 捕获、模型 forward 三处。行号容易漂移，出问题只能靠 <code>SPRINT_VARS</code> 式的变量打印去对。</p>
+<p><strong>5. 负载下的脆弱点</strong></p>
+<ul>
+<li><strong>block_tables 的宽度</strong>：<code>[total_q, max_num_blocks]</code>，<code>max_num_blocks</code> 按 <code>runtime_max_model_len</code> 算。请求一旦接近上限，这张表几乎铺满，显存占用不小。</li>
+<li><strong>每条 seq 的 load_segments 上限</strong>：代码里假设&quot;最多三条&quot;（<code>total_k_swa = num_seqs * window_size</code> 的注释提到），超过要回退到更慢的 gather 路径。</li>
+<li><strong>CUDA graph 的 padding</strong>：ZOS 下 InputMetadata 必须按最大 batch 分配，空闲槽位填 placeholder（<code>ModelRunner._placeholder_seq_metadata</code>）。padding 太多会稀释有效算力，padding 太少会反复重建 graph。</li>
+</ul>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：InputMetadata 和 SequenceMetadata 有什么区别？</strong>
+<code>SequenceMetadata</code> 是这一步被调度到的请求的 C++ 视图，带请求级状态（seq_id、block_table、sampling 参数、MTP 槽位）。<code>InputMetadata</code> 是从这些请求拼出来的&quot;这一步 GPU 要的一组张量&quot;，只有本步有效。类比：前者是订单，后者是后厨看的单子。常见错误是以为 <code>InputMetadata</code> 存的是 prompt 原文——它主要存索引，<code>input_ids</code> 只是其中一小块。</p>
+<p><strong>Q2：为什么 prefill 用 <code>cu_seqlens</code>，decode 用 <code>block_tables</code>？</strong>
+prefill 把多条 prompt 拼成一条 varlen 长序列，每条请求的 query/key 边界靠 <code>cu_seqlens_q</code> / <code>cu_seqlens_k</code> 切分；decode 每 seq 只出一个 token，KV 在显存里离散成固定大小的 block，靠 <code>block_tables[seq][block_idx]</code> 做 paged 寻址。两套索引方式对应两种物理布局。常见错误是以为 prefill 也用 block_tables——prefill 确实会读 KV 历史（prefix cache），但读之前先按 <code>load_segments_swa</code> 搬进连续 buffer。</p>
+<p><strong>Q3：为什么要 <code>compute_attn_info</code> 两次？</strong>
+一次在模型 forward 开头，一次在 CUDA graph replay 清空字段之后。因为 graph 复用同一块显存，不会自动清字段；<code>get_clean_list</code> 把上一步生成的调度元数据置 <code>None</code>，forward 开始重算。prefill 不走 graph，所以只调一次。漏掉这一步的典型现象是：单步正确，走 graph 后采样结果变成上一条请求的 token。</p>
+<p><strong>Q4：ZOS 下 InputMetadata 有什么不同？</strong>
+<code>out_dict</code> 不为 <code>None</code>，C++ 直接写 GPU 复用 buffer，<code>_prepare_input_tensors</code> 返回 <code>None</code>，对象来自 <code>cuda_graph_used.input_metadata_device</code>，不是每步 new。好处是 CPU 不阻塞 GPU；代价是形状固定、按最大 batch 分配、多出来的槽位用 placeholder 填。</p>
+<p><strong>Q5：多模态字段为什么不塞进 Sequence？</strong>
+图像原始字节（<code>images_raw</code>）和 <code>cu_seqlens_vit</code> 只在 prefill 用一次，之后模型只关心压缩后的 token 和 KV。放进 <code>Sequence</code> 会让 decode 阶段一直背着这份大 buffer；放进 <code>InputMetadata</code> 可以按 batch 切片、prefill 结束后随 dataclass 一起释放。这也是为什么 <code>InputMetadataVL</code> 不继承 <code>InputMetadataV4</code>，而是二者再组合出 <code>InputMetadataV4VL</code>——多模态字段和 V4 字段的生命周期不同，组合关系比继承关系更贴切。</p>
+<hr />
+<p>八章下来，你跟着一条 prompt 走完了整条流水线：从 <a href="01_llm.html">LLM</a> 的字符串入口，到 <a href="02_llmengine.html">LLMEngine</a> 的 <code>step()</code>，到 <a href="03_sequence.html">Sequence</a> 这张订单，到 <a href="04_scheduler.html">Scheduler</a> 的排队、<a href="05_blockmanager.html">BlockManager</a> 的货架、<a href="06_worker.html">Worker</a> 的四个节拍、<a href="07_modelrunner.html">ModelRunner</a> 的备菜，最后停在这张每步作废的卡片上。下一次你在 <code>generate</code> 里按下回车，希望你能看见这八层如何在一秒内叠起来——卡片的寿命只有一个 step，但整个系统的吞吐，就是由这一个个 step 叠出来的。</p>
+<nav class="bottom"><span><a href="07_modelrunner.html">← ModelRunner</a></span><span></span></nav>
+</body>
+</html>

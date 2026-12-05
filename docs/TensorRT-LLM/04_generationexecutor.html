@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GenerationExecutor</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: GenerationExecutor</h1>
+<p>先看一个真实现场。</p>
+<p>你写了个脚本，把 300 条 prompt 一次性丢进 <code>llm.generate()</code>。前 136 条一切正常，第 137 条的时候引擎抛了一个异常：某个请求的 prompt 长度超过了 <code>max_seq_len</code>。这时候应该发生什么？</p>
+<ul>
+<li>整个进程崩掉，剩下 163 条陪葬？</li>
+<li>还是这一条报错，其他 299 条照常跑完？</li>
+</ul>
+<p>把场景换一下：不是 prompt 太长，而是 GPU 显存炸了（CUDA OOM）。答案还一样吗？</p>
+<p>这两个问题，就是 <code>GenerationExecutor</code> 存在的理由。它是整个框架的<strong>前台</strong>：顾客点单，它把订单交给后厨，持续回报进度，处理退单，并且在厨房真的着火时拉下卷帘门。第 3 章的 <a href="03_llm.html">LLM</a> 是整台机器按下「生成」按钮的那一下，这一章我们钻进按钮后面，看是谁在接单。</p>
+<h2>前台在哪儿</h2>
+<p>先定位。<code>GenerationExecutor</code> 定义在 <code>tensorrt_llm/executor/executor.py:78</code>，并在 <code>tensorrt_llm/executor/executor.py:52</code> 被明确导出：</p>
+<pre><code class="language-python">__all__ = [
+    &quot;GenerationExecutor&quot;,
+    &quot;CppExecutorError&quot;,
+]
+</code></pre>
+<p>注意它是个 <code>ABC</code>（抽象基类）。这不是实现细节，而是它的核心设计意图：<strong>它只规定前台要会做哪几件事，不规定前台是站在大厅里的真人，还是电话转接系统</strong>。</p>
+<p>你在 <code>tensorrt_llm/executor/executor.py:47</code> 能看到两种实现被 <code>TYPE_CHECKING</code> 引用：</p>
+<pre><code class="language-python">if TYPE_CHECKING:
+    from .._torch.disaggregation.kv_cache_transceiver import KvCacheTransceiver
+    from .proxy import GenerationExecutorProxy
+    from .worker import GenerationExecutorWorker
+</code></pre>
+<p><code>GenerationExecutorWorker</code> 是同进程里直接干活的前台；<code>GenerationExecutorProxy</code> 是把订单转给另一个进程的前台。上层调用方不用关心是哪一种——这正是抽象接口的价值。</p>
+<p>而 <a href="03_llm.html">LLM</a> 就是那个调用方。第 3 章我们看到 <code>llm.generate(...)</code> 最终返回 <code>RequestOutput</code>，中间那层「提交并等待」的胶水，就是本章的主角。</p>
+<h2>前台只会两件事</h2>
+<p>翻开类定义，你会发现一个反直觉的事实：这个抽象类的抽象方法只有两个（<code>tensorrt_llm/executor/executor.py:110</code> 与 <code>:114</code>）：</p>
+<pre><code class="language-python">@abstractmethod
+def submit(self, request: GenerationRequest) -&gt; GenerationResult:
+    pass
+
+@abstractmethod
+def abort_request(self, request_id: int) -&gt; None:
+    pass
+</code></pre>
+<p><strong>提交</strong>和<strong>取消</strong>。就这两个。</p>
+<p>生成呢？进度回报呢？生命周期管理呢？它们全都建立在这两个动词之上，用具体方法（非抽象）实现。这是一个非常克制的设计：不同的后端实现「怎么把订单送进厨房」的方式天差地别（同进程函数调用 vs 跨进程 IPC vs 网络），但「提交订单」和「退单」这两个语义是共通的。</p>
+<p>顾客点单之后不是站在厨房门口等，而是拿到一张取餐凭证。<code>submit</code> 返回的就是这张凭证：<code>GenerationResult</code>（定义在 <code>tensorrt_llm/executor/result.py</code>）。你可以拿它读流式 token，可以等最终结果，也可以把它丢掉——但丢掉之后这个请求仍然在后台跑。</p>
+<h2>装修前台的构造函数</h2>
+<p>再看构造函数。抛开 postprocess 相关的两个参数，它做的事情其实是一份「前台必备物件清单」（<code>tensorrt_llm/executor/executor.py:80</code> 起）：</p>
+<pre><code class="language-python">self._error_queue = Queue()
+self.doing_shutdown = False
+self._fatal_error: Optional[BaseException] = None
+self._last_client_id: int = 1
+self._is_llm_executor = is_llm_executor
+</code></pre>
+<p>四样东西，对应四件事：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>类比</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>_error_queue</code></td>
+<td>意见簿</td>
+<td>后厨出事时记一笔，前台下次翻到时再处理</td>
+</tr>
+<tr>
+<td><code>doing_shutdown</code></td>
+<td>卷帘门开关</td>
+<td>防止关门动作被递归触发</td>
+</tr>
+<tr>
+<td><code>_fatal_error</code></td>
+<td>事故记录</td>
+<td>记录第一个不可恢复的错误</td>
+</tr>
+<tr>
+<td><code>_last_client_id</code></td>
+<td>号码牌计数器</td>
+<td>给每个请求分配递增 ID</td>
+</tr>
+</tbody>
+</table>
+<p><code>_last_client_id</code> 的推进方式值得一提，见 <code>_get_next_client_id</code>（<code>tensorrt_llm/executor/executor.py:190</code> 附近「待核」）：</p>
+<pre><code class="language-python">self._last_client_id = (self._last_client_id + 1) &amp; ((1 &lt;&lt; 64) - 1)
+return self._last_client_id
+</code></pre>
+<p>用 <code>&amp; ((1 &lt;&lt; 64) - 1)</code> 而不是 <code>%</code>，是因为这是 64 位无符号回绕。服务跑得够久、请求够多，这个计数器真的会绕回来——不过那要 2 的 64 次方次请求，属于「物理上不会发生但代码必须正确」的那类细节。</p>
+<p>构造函数最后还注册了一个退出钩子（<code>tensorrt_llm/executor/executor.py:88</code>）：</p>
+<pre><code class="language-python">atexit.register(
+    lambda ref, finalizer=type(self).shutdown: finalizer(obj)
+    if (obj := ref()) is not None else None,
+    weakref.ref(self))
+</code></pre>
+<p>用 <code>weakref.ref</code> 而不是直接持有 <code>self</code>，是为了不阻止 GC 回收 executor。如果脚本中途就把 <code>llm</code> 变量删了，atexit 触发时 <code>ref()</code> 返回 <code>None</code>，于是什么也不做——既不泄漏，也不报错。</p>
+<h2>两个方便方法：给顾客的菜单</h2>
+<p>抽象方法只有两个，但调用方不该被迫手工拼 <code>GenerationRequest</code>。于是基类提供了两个具体方法，把「填单子」这件事包掉。</p>
+<p>第一个是 <code>generate_async</code>（<code>tensorrt_llm/executor/executor.py:118</code>「待核」）。它的参数列表长到有 20 个，但真正重要的只有三步：</p>
+<pre><code class="language-python">self._maybe_initialize_iteration_results()
+request = GenerationRequest(prompt_token_ids, sampling_params=sampling_params, ...)
+result = self.submit(request)
+</code></pre>
+<blockquote>
+<p>说明：第二行在原文件里跨了十几行，为了控制篇幅这里做了压缩，字段名是一致的。</p>
+</blockquote>
+<p>注意第 1 章 <a href="01_llmargs.html">LlmArgs</a> 和第 2 章 <a href="02_samplingparams.html">SamplingParams</a> 在这里会合：<code>LlmArgs</code> 早就在构造函数里被吃掉了，决定的是<strong>这家店多大</strong>；<code>SamplingParams</code> 则是此刻跟着这条请求走进来的那张点菜单，被原样塞进 <code>GenerationRequest</code>。</p>
+<p>压缩之后还有一行小细节（<code>tensorrt_llm/executor/executor.py:172</code> 附近「待核」）：</p>
+<pre><code class="language-python">result = self.submit(request)
+# release memory in time
+if hasattr(request, &quot;multimodal_params&quot;):
+    del request.multimodal_params
+return result
+</code></pre>
+<p>多模态参数可能是一大坨图像/视频的中间张量。<code>submit</code> 之后引擎已经拿到自己需要的东西了，这时候立刻 <code>del</code> 掉，是不让这份内存在调用方手里多活一秒。</p>
+<p>第二个是同步版 <code>generate</code>（<code>tensorrt_llm/executor/executor.py:205</code> 附近「待核」）。它处理两种输入：单条 prompt，或者一批 prompt。核心逻辑就是「拆开、逐个提交、然后逐个等」：</p>
+<pre><code class="language-python">unbatched = isinstance(prompt_token_ids[0], int)
+if unbatched:
+    prompt_token_ids = [prompt_token_ids]
+
+for i, p in enumerate(prompt_token_ids):
+    future = self.generate_async(p, sampling_params=sp, ...)
+    futures.append(future)
+
+for future in futures:
+    future.result()
+
+if unbatched:
+    futures = futures[0]
+return futures
+</code></pre>
+<p>这段代码值得读两遍。它<strong>先全部提交，再全部等待</strong>，而不是「提交一个等一个」。这在餐厅里就相当于：先把十桌的单一起下了，再去挨桌等菜——后厨因此可以合批，吞吐完全不一样。这个「先批量提交」的顺序，是同步 API 还能保持吞吐的关键。</p>
+<p>顺带一提 <code>_maybe_initialize_iteration_results</code>（<code>tensorrt_llm/executor/executor.py:262</code> 附近「待核」）：当 <code>_is_llm_executor</code> 为真时，每次提交都会把 <code>_iter_stats_result</code> 和 <code>_iter_kv_events_result</code> 这两个单例 <code>IterationResult</code> 标记为 <code>mark_undone()</code>。这样下一次读统计时就知道「你上次读完之后又有新数据了，等一下再读」。这就是「持续回报进度」的实现方式。</p>
+<h2>一个请求的完整旅程</h2>
+<p>把上面这些串起来，就是下面这张图。左边是调用方（你在 <a href="03_llm.html">LLM</a> 里按下的那一行），右边是引擎、错误队列。</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as LLM
+    participant E as Executor
+    participant W as Worker
+    participant Q as Error Queue
+    U->>E: generate async with prompt tokens
+    E->>W: submit a generation request
+    W-->>E: hand back a result handle
+    E-->>U: return the future right away
+    U->>W: block on result for the final text
+    W-->>Q: push any background failure
+    U->>E: poll for errors before next read
+    E->>Q: drain the error queue
+    Q-->>E: hand back the first failure
+    E-->>U: raise it in the calling thread
+</pre>
+<p>请注意箭头不再是「同步调用 → 返回结果」：<code>submit</code> 立刻返回，真正的等待发生在调用方读结果的时候。而错误是<strong>绕了一圈才回来的</strong>：后厨（Worker）出问题时没法直接把异常抛进调用方线程，只能放进 <code>Error Queue</code>，等调用方下次来翻。</p>
+<h2>错误的两种命运</h2>
+<p>前台最关键的能力，是把「一桌客人的问题」和「厨房着火」区分开。这段逻辑在 <code>_handle_background_error</code>（<code>tensorrt_llm/executor/executor.py:290</code> 附近「待核」）里，骨架如下：</p>
+<pre><code class="language-python">if isinstance(error, RequestError):
+    # 单请求错误，可以被捕获后忽略
+    ...
+elif isinstance(error, str):
+    error = RequestError(error)
+else:
+    self._set_fatal_error(error)
+    self.shutdown()
+raise error
+</code></pre>
+<p>三种输入，两种命运：</p>
+<ul>
+<li><strong><code>RequestError</code></strong>：这条请求自己的问题（prompt 太长、参数非法）。它被包裹后重新抛出，<code>_fatal_error</code> 不变，服务继续。</li>
+<li><strong>字符串</strong>：被当成 <code>RequestError</code> 处理，只是顺手打一行 debug 日志。这说明错误在生产链路上已经被转成文本了，信息量有损，但至少不会误杀服务。</li>
+<li><strong>其他任何 <code>BaseException</code></strong>：CUDA OOM、NCCL 超时、C++ 侧崩溃。走 <code>_set_fatal_error</code> + <code>shutdown()</code>。为什么这么狠？因为显存炸过之后，KV cache 里的块可能已经对不上了，CUDA context 也可能废了。继续接单只会返回垃圾，还不如拉闸。</li>
+</ul>
+<p>回到开头那两个场景：第 137 条 prompt 太长 → 只有它死，剩下 163 条照常跑完；GPU OOM → 整个 executor 关停，所有在飞的请求都失败。<strong>这个区别不是拍脑袋定的，是错误分类决定的。</strong></p>
+<p><code>_set_fatal_error</code> 自己只有几行（<code>tensorrt_llm/executor/executor.py:335</code> 附近「待核」）：</p>
+<pre><code class="language-python">if self._fatal_error is None:
+    self._fatal_error = error
+    logger.error(f&quot;Fatal engine error recorded: {repr(error)}&quot;)
+</code></pre>
+<p>只记第一个。代码注释里老实承认了一个 TOCTOU race：两个线程可能同时通过 <code>is None</code> 检查。但后果只是日志里换一个错误——反正两个都是致命的，两个都会触发 shutdown。</p>
+<h2>健康检查：不用读结果也能问「还活着吗」</h2>
+<p>上面那套机制有个空白：<strong>如果调用方从此不再读结果，错误就永远不会被发现</strong>。比如一个 OpenAI 兼容的服务，客户端断连了，服务端没人去 <code>result()</code>，那 OOM 之后这个实例会一直挂着装死。</p>
+<p>于是有了 <code>check_health()</code>（<code>tensorrt_llm/executor/executor.py:355</code> 附近「待核」）。它返回一个布尔值，判断三件事：</p>
+<pre><code class="language-python">if self.doing_shutdown or self._fatal_error is not None:
+    return False
+</code></pre>
+<p>外加把错误队列<strong>整个倒空</strong>。注释里特别说明了为什么不复用 <code>_handle_background_error</code>：后者是给主线程用的，会调 <code>shutdown()</code> 然后 <code>raise</code>；从事件循环线程或者健康检查线程里调它会重入。</p>
+<p>倒空也有讲究——必须<strong>全倒</strong>，不能只取一个。否则队列里如果「<code>RequestError</code> 在前、fatal error 在后」，第一次健康检查取到 <code>RequestError</code> 就停了，真正的致命错误要等到下一次才暴露。</p>
+<p><code>is_shutdown()</code>（<code>tensorrt_llm/executor/executor.py:350</code> 附近「待核」）则是更轻量的一问，只看两个标志位，不碰队列。</p>
+<h2>谁负责关门</h2>
+<p>最后一块是生命周期。<code>shutdown</code> 是 <code>staticmethod</code>（<code>type(self).shutdown</code> 出现在 atexit 的 lambda 里就是这个意思），意味着它不依赖实例状态——解释器退出时，即使对象已经被回收了一半，也能安全调用。</p>
+<p><code>doing_shutdown</code> 这个 flag 的存在理由写在注释里：后台线程抛错时会触发 <code>shutdown()</code>，而 <code>shutdown()</code> 过程中又可能触发新的错误。如果不设这个闸，就会递归关门，最后变成一个栈溢出。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么抽象方法只有两个？</strong></p>
+<p>如果换成「把所有逻辑都塞进基类」的模板方法模式，<code>GenerationExecutor</code> 会变成一个巨大的、牵一发动全身的类。现在的做法相当于定义了一个<strong>最小契约</strong>：后端只需要回答「怎么提交」和「怎么取消」，其余全部复用。代价是基类里那些具体方法必须写得足够通用——<code>generate_async</code> 那 20 个参数就是代价的一部分，其中不少后端可能根本不支持。</p>
+<p><strong>为什么用队列传错误，而不是让 Future 携带异常？</strong></p>
+<p>每个请求有自己的 <code>GenerationResult</code>，它可以携带自己那条请求的异常。但引擎级错误<strong>不属于任何请求</strong>——OOM 的时候可能有 200 个请求同时失败，也可能一个都没有。队列是广播语义，Future 是点对点语义。用队列的代价是：错误发现是延迟的，必须等到调用方下次轮询。</p>
+<p><strong>为什么区分 per-request 和 fatal？</strong></p>
+<p>因为两类错误的恢复成本差了几个数量级。一条请求参数不合法，重试改参数就行；一次 CUDA OOM，整个进程的显存状态都不可信了。粗暴地「一律 shutdown」会让一条坏 prompt 打挂整个服务；反过来「一律吞掉」会在引擎已经废了之后继续返回垃圾 token。分类靠 <code>isinstance</code> 判断，所以字符串错误会被<strong>当成 per-request 处理</strong>——这是一个有意的保守选择：宁可漏杀，不可误杀。</p>
+<p><strong>负载下会怎样？</strong></p>
+<p>三个薄弱点：</p>
+<ol>
+<li><code>_error_queue</code> 是无界的。如果每个请求都在报 <code>RequestError</code> 而调用方从不 drain（比如只做批量生成、从不检查健康状态），队列会一直涨。</li>
+<li><code>check_health</code> 的 drain 和正常读取会<strong>竞争</strong>同一个队列。健康检查消费掉的错误，正常读取就拿不到了。这在实践中通常没问题（健康检查只关心 true/false），但语义上确实有损。</li>
+<li><code>_set_fatal_error</code> 存在注释里承认的 TOCTOU race。后果可控（都是致命错误），但如果未来有人在这里加「根据错误类型决定恢复策略」的逻辑，这个 race 就会变成真 bug。</li>
+</ol>
+<h2>面试视角</h2>
+<p><strong>Q1：为什么 <code>submit</code> 返回的是 <code>GenerationResult</code> 句柄，而不是直接返回生成的文本？</strong></p>
+<p>答：生成是增量过程，一次提交可能产出成百上千个 token，流式场景下调用方需要边收边用。句柄把「提交」和「等待」解耦，调用方可以先提交一百条再去挨个等，让引擎有机会合批。代价是多了一层间接和一份必须被管理的资源——忘记读结果或忘记 <code>abort</code> 都会留下悬挂的请求。边界在于：同步 API 并没有绕过这套机制，<code>generate</code> 只是 <code>generate_async</code> 加 <code>result()</code> 的糖。</p>
+<p>常见错误答案：「因为要支持多线程。」单线程照样可以异步，异步的核心是「提交」和「完成」在时间上分离，跟线程数无关。</p>
+<p><strong>Q2：后台线程抛异常了，主线程怎么知道？</strong></p>
+<p>答：走 <code>_error_queue</code>（<code>tensorrt_llm/executor/executor.py:94</code>）。后台把异常对象塞进队列，主线程在下一次读结果时用 <code>get_nowait()</code> 取出来重新抛出。之所以不能直接 <code>raise</code>，是因为 Python 的异常无法跨线程传播。取舍是错误发现变成延迟的，所以额外提供了 <code>check_health()</code> 做主动探测。边界：如果调用方从此不再读任何结果，错误会永远躺在队列里——这正是健康检查存在的理由。</p>
+<p>常见错误答案：「用 <code>signal</code> 通知主线程。」信号只在主线程有效，而且 handler 里几乎不能做任何有意义的操作，根本不是这套场景的解法。</p>
+<p><strong>Q3：一个请求报错和引擎崩溃，处理方式有什么区别？为什么？</strong></p>
+<p>答：<code>RequestError</code> 和字符串被当作单请求错误，只重抛不关停；其他 <code>BaseException</code> 走 <code>_set_fatal_error</code> 加 <code>shutdown()</code>。理由是恢复成本不同：参数问题改一改就能重试，而 OOM 之后 KV cache 和 CUDA context 都可能已经损坏。边界在于分类是靠 <code>isinstance</code>，字符串会被保守地当成 per-request，这意味着某些本该致命的错误可能被漏掉。</p>
+<p>常见错误答案：「任何异常都 shutdown 最安全。」这会让一条坏 prompt 打挂整个服务。</p>
+<p><strong>Q4：<code>check_health</code> 为什么不直接调用 <code>_handle_background_error</code>？</strong></p>
+<p>答：因为 <code>_handle_background_error</code> 的契约是「只能从主线程调用，会 shutdown 并 raise」。从事件循环线程或监控线程调用它会造成重入——shutdown 过程中又触发新的健康检查，然后又 shutdown。<code>check_health</code> 只读加 drain、返回布尔值、不抛异常，因此可以安全地从任意线程调用。它还刻意<strong>全量倒空</strong>队列，防止一个 <code>RequestError</code> 挡住后面的 fatal error。</p>
+<p>常见错误答案：「因为 <code>check_health</code> 要求更快。」性能不是主要动机，正确性和可重入性才是。</p>
+<p><strong>Q5：<code>atexit</code> 为什么要用 <code>weakref.ref(self)</code> 而不是直接注册 <code>self.shutdown</code>？</strong></p>
+<p>答：直接注册等于在 atexit 的全局表里放了一个强引用，executor 就永远无法被 GC 回收——哪怕用户已经删掉了 <code>llm</code> 变量。用弱引用之后，atexit 触发时 <code>ref()</code> 返回 <code>None</code> 就跳过，既不泄漏也不报错。边界是：如果对象在脚本结束前就被回收了，GPU 资源必须已经在别的地方释放过，否则会泄漏显存。这也是为什么 <code>shutdown</code> 是 <code>staticmethod</code>：解释器退出阶段，实例状态可能已经被拆得七零八落。</p>
+<p>常见错误答案：「为了防止循环引用。」<code>weakref</code> 解决的是「全局表持有活对象」的问题，循环引用有 GC 管。</p>
+<h2>下一章</h2>
+<p>现在你知道前台长什么样，也知道它只有两个动作：提交和取消。</p>
+<p>但按下 <code>submit</code> 之后，请求并不会直接飞到 GPU 上。它先要<strong>排队</strong>——谁排在前面？新来的请求会不会插队？优先级高的请求能不能抢在低优先级前面？如果一次只能塞 8 条进 GPU，剩下的 292 条在哪儿等着？</p>
+<p>那是前台柜台下面那块排号屏幕的事。下一章 <a href="05_waitingqueue.html">WaitingQueue</a> 会告诉你这块屏幕是怎么实现的，以及为什么「先进先出」和「优先级队列」在数据结构上的差距，会直接变成延迟曲线上的差距。</p>
+<nav class="bottom"><span><a href="03_llm.html">← LLM</a></span><span><a href="05_waitingqueue.html">WaitingQueue →</a></span></nav>
+</body>
+</html>

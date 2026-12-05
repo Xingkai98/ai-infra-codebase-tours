@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Infer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: Infer</h1>
+<p>周五下午，一个网页上用户连点了两次“重新生成”，又新开了三个标签页；隔壁团队正在跑 200 条离线评测。GPU 只有一张，单批 token 预算只有 4096。那么问题来了：这 205 个请求里，<strong>哪些现在就被接受，哪些直接被拒</strong>？谁有这个权力？</p>
+<p>第 2 章的 <a href="02_backend.html">Backend</a> 回答不了这个问题——它只负责“怎么排队、怎么下发、怎么把流接回来”，它甚至不知道 HTTP 是谁。第 1 章的 <a href="01_textgenerationservice.html">TextGenerationService</a> 更回答不了，那只是一张菜单。</p>
+<p>这个决定权在 <strong>Infer</strong>。</p>
+<p>把 TGI 想成一家餐厅。后厨是 Python + GPU（真正做菜），调度台是 Backend（决定哪桌先做），而 <strong>Infer 是餐厅经理</strong>。经理不做菜，也不写菜单，他干四件事：</p>
+<ul>
+<li>站在门口<strong>数人头</strong>——同时接待多少客人是有上限的，满了就说“稍等，现在满座”；</li>
+<li><strong>看单子填得对不对</strong>——客人写“不要香菜但要香菜”这种自相矛盾的要求，得当场拦下来；</li>
+<li>把客人的自然语言<strong>翻译成后厨能懂的行话</strong>——这就是聊天模板；</li>
+<li>菜是分几批端上来的，经理负责<strong>拼成一整道菜</strong>再上桌。</li>
+</ul>
+<p>这一章我们就跟着经理走一遍。</p>
+<h2>经理的口袋里只有五样东西</h2>
+<p>先看 <code>Infer</code> 这个结构体长什么样。它在 <code>router/src/infer/mod.rs:49</code>：</p>
+<pre><code class="language-rust">pub struct Infer {
+    validation: Validation,                          // 校验 + 分词
+    backend: Arc&lt;dyn Backend + Send + Sync&gt;,         // 第 2 章那位调度台
+    pub(crate) chat_template: Option&lt;ChatTemplate&gt;,  // 聊天模板
+    limit_concurrent_requests: Arc&lt;Semaphore&gt;,       // 并发闸门
+    backend_health: Arc&lt;AtomicBool&gt;,                 // 后端健康快照
+}
+</code></pre>
+<p>有意思的地方在于<strong>它没有什么</strong>：没有队列，没有 GPU 句柄，没有模型状态，没有任何缓存。Infer 是纯编排层——它只持有“规则”和对别人的引用。</p>
+<p>这也解释了为什么 <code>Infer</code> 是 <code>Clone</code> 的：每个 HTTP 连接进来都会 clone 一份，而 clone 的代价只是几次 <code>Arc</code> 计数加一。</p>
+<h2>第一道闸门：不限流就会爆内存</h2>
+<p><code>generate_stream</code> 是整套逻辑的入口。它做的第一件事不是校验，而是抢座位（<code>router/src/infer/mod.rs:112</code>）：</p>
+<pre><code class="language-rust">let permit = self
+    .clone()
+    .limit_concurrent_requests
+    .try_acquire_owned()
+    .map_err(|err| {
+        metrics::counter!(&quot;tgi_request_failure&quot;, &quot;err&quot; =&gt; &quot;overloaded&quot;).increment(1);
+        tracing::error!(&quot;{err}&quot;);
+        err
+    })?;
+</code></pre>
+<p>注意是 <code>try_acquire_owned</code> 而不是 <code>acquire</code>。<strong>不等</strong>。坑位占满就立刻返回 <code>InferError::Overloaded</code>。</p>
+<p>为什么不等？因为 TGI 的背压策略是“拒绝”而不是“排队”。如果 router 里再排一层队，客户端看到的延迟会从“立刻失败”变成“30 秒后失败”，而 GPU 那边还在老老实实地算一个已经没人要的请求——用户早把标签页关了，token 却还在烧。宁可让客户端立刻收到 429 然后自己决定要不要重试。HTTP 接口文档在 <code>router/src/server.rs:253</code> 声明了 <code>429 Model is overloaded</code>；具体错误到响应码的映射实现待核。</p>
+<p>闸门的容量来自启动参数 <code>--max-concurrent-requests</code>。原文称默认 128，但该默认值不在当前源码片段中，待核。</p>
+<h3>permit 为什么不留在 Infer 手里？</h3>
+<p>看这个函数的返回值（<code>router/src/infer/mod.rs:199</code>）：</p>
+<pre><code class="language-rust">Ok((permit, input_length, final_stream))
+</code></pre>
+<p>permit 被<strong>交还给调用方</strong>了。这不是随手写的——因为在 Rust 里，<code>OwnedSemaphorePermit</code> 是不可 Clone 的，谁拿着它谁就占着一个坑位，drop 时自动归还。Infer 把 permit 和 stream 一起返回，等于在说：</p>
+<blockquote>
+<p>生成的时长 = 这个 stream 被消费的时长。你拿着 permit 多久，就占座多久。</p>
+</blockquote>
+<p>如果 Infer 自己把 permit 藏在 stream 的闭包里，调用方就无法控制“什么时候算完”；如果干脆不返回，限流就静默失效了。这是 Rust 里典型的用类型表达契约。</p>
+<h2>第二道闸门：校验与 seed 回写</h2>
+<p>拿到座位之后才轮到看单子。核心代码从 <code>router/src/infer/mod.rs:123</code> 开始：</p>
+<pre><code class="language-rust">let mut local_request = request.clone();
+let valid_request = self.validation.validate(request).await?;
+
+let seed = valid_request.parameters.seed;
+local_request.parameters.seed = Some(seed);
+let input_length = valid_request.input_length;
+let max_total_new_tokens = valid_request.stopping_parameters.max_total_new_tokens;
+let mut generation_stream = self.backend.schedule(valid_request)?;
+</code></pre>
+<p>三件事值得说：</p>
+<ol>
+<li><code>validate</code> 消费掉原始请求，返回 <code>ValidGenerateRequest</code>——一个“保证字段合法、已经分好词、input_length 已知”的类型。这就是 Infer 和 Backend 之间的合同：Backend 拿到的永远是干净的。</li>
+<li>校验失败会返回 <code>InferError::ValidationError</code>，同时打点 <code>tgi_request_failure{err=&quot;validation&quot;}</code>。</li>
+<li><code>local_request</code> 是一份 clone，<strong>而且 seed 被写回了</strong>。</li>
+</ol>
+<p>第 3 点看起来人畜无害，其实是下一节“续写”能用、能正确的关键。如果校验阶段给没有 seed 的请求补了一个随机 seed，而这个 seed 没写回 <code>local_request</code>，那么同一个逻辑请求第二次被调度时就会换一个 seed——用户会看到前半段一种风格、后半段另一种风格。</p>
+<p>紧接着把预算上限也记下来：<code>max_total_new_tokens</code> 用来判断“还要不要继续”。记住它。</p>
+<p>然后一行就把活儿派下去了（<code>router/src/infer/mod.rs:134</code>）：</p>
+<pre><code class="language-rust">let mut generation_stream = self.backend.schedule(valid_request)?;
+</code></pre>
+<p>Infer 不知道 batch、不知道 KV cache、不知道 paged attention，它只知道 <code>Backend::schedule</code> 会还回来一个 <code>Stream&lt;Item = Result&lt;InferStreamResponse, InferError&gt;&gt;</code>。这个流是整章的核心抽象——后厨不是一次端一整桌，而是一颗 token 一颗 token 往外蹦。</p>
+<h2>后厨端上来的是三种盘子</h2>
+<pre><code class="language-rust">pub enum InferStreamResponse {
+    Prefill(Vec&lt;PrefillToken&gt;),
+    Intermediate {
+        token: Token,
+        top_tokens: Vec&lt;Token&gt;,
+    },
+    End {
+        token: Token,
+        top_tokens: Vec&lt;Token&gt;,
+        generated_text: GeneratedText,
+        start: Instant,
+        queued: Instant,
+    },
+}
+</code></pre>
+<p>定义在 <code>router/src/infer/mod.rs:376</code>。</p>
+<ul>
+<li><code>Prefill</code> 是可选的，只有用户要 <code>decoder_input_details</code> 时才出现，装的是输入 prompt 每个 token 的 logprob；</li>
+<li><code>Intermediate</code> 就是普通的中间 token；</li>
+<li><code>End</code> 是最后一颗 token + 汇总文本 + 两个时间戳。<code>start</code> 是第一次真正进 batch 的时刻，<code>queued</code> 是第一次入队的时刻——两者之差就是纯排队延迟，会原样传进最终的 <code>InferResponse</code>，让客户端能把首 token 延迟拆成“排队”和“计算”两段。</li>
+</ul>
+<h2>一张图看完一次请求</h2>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant I as Infer
+    participant V as Validation
+    participant B as Backend
+
+    C->>I: Send generate request
+    I->>I: Try to acquire one concurrency permit
+    alt Permit pool is empty
+        I-->>C: Return overloaded error immediately
+    end
+    I->>V: Validate and tokenize the request
+    V-->>I: Valid request with resolved seed
+    I->>B: Schedule the validated request
+    B-->>I: Stream of generation events
+    loop Until the stream ends
+        B-->>I: Prefill tokens or a single token
+        I-->>C: Forward the chunk to the client
+    end
+    B-->>I: End event with finish reason and timings
+    alt Finish reason is length and token budget remains
+        I->>V: Validate the continued request
+        V-->>I: Valid request again
+        I->>B: Schedule the continuation
+    end
+    I-->>C: Final aggregated response
+</pre>
+<h2>经理最像人的地方：续写</h2>
+<p>这是整章最难，也最漂亮的一段。</p>
+<p>先摆出矛盾：batch 层有 <code>max_batch_total_tokens</code> 和 <code>max_batch_prefill_tokens</code> 这样的预算（<a href="04_queue.html">Queue</a> 会详细讲怎么算；原文称 <code>max_batch_total_tokens</code> 默认 4096，该默认值在当前片段中未覆盖，待核）。一个超长请求不可能一次塞进一批里。但用户可能明明白白写着 <code>max_new_tokens = 2000</code>。</p>
+<p>两个选择：(a) 拒绝超过预算的请求；(b) 把一次逻辑生成切成若干次 <code>schedule</code>，结果无缝拼起来。TGI 选 (b)。</p>
+<p>判据在这里（<code>router/src/infer/mod.rs:164</code>）：</p>
+<pre><code class="language-rust">if matches!(generated_text.finish_reason, FinishReason::Length)
+    &amp;&amp; total_generated_tokens &lt; max_total_new_tokens
+{
+    local_request.inputs.push_str(&amp;generated_text.text);
+    all_generated_text = all_generated_text.or(Some(generated_text));
+</code></pre>
+<p>翻译成人话：</p>
+<ol>
+<li>后端说“我停了，原因是 <code>Length</code>”——不是 EOS，不是命中 stop sequence，是撞到了<strong>本次调度</strong>的上限；</li>
+<li>而且全局计数器显示，离用户要的 <code>max_total_new_tokens</code> 还差得远；</li>
+<li>于是把这一轮产出的文本 <code>push_str</code> 进 <code>local_request.inputs</code>，把输入变成“原始 prompt + 已生成部分”，然后重新走一遍 <code>validate</code> → <code>schedule</code>。</li>
+</ol>
+<p>新一轮的 prefill 会把“原文 + 已生成”整体再喂一次——听起来血亏，但 <a href="04_queue.html">Queue</a> 里的 block allocator 做 prefix caching，绝大部分前缀会直接命中、不重算。</p>
+<p>对一个正在看 SSE 的用户来说，这一切完全透明：<code>Intermediate</code> 事件照常一颗一颗往外吐，只有 router 内部知道“这张单子被重新下了一遍”。</p>
+<p>还有两点细节：</p>
+<ul>
+<li><code>all_generated_text</code> 这个累加器在续写分支里会把 text 拼起来，并把 <code>generated_tokens</code> 用全局计数器覆盖、<code>finish_reason</code> 换成最新的。如果不刷新 <code>generated_tokens</code>，最终返回的用量会少报。</li>
+<li>续写时如果 <code>validate</code> 失败（比如拼起来的输入超过了 <code>max_input_tokens</code>），它不是报错，而是把已经拿到的内容当成正常结束 yield 出去，然后 <code>break</code>。这是<strong>优雅降级</strong>：用户拿到“部分结果 + finish_reason=length”，总比拿一个 500 好。</li>
+</ul>
+<h2>同一套逻辑，两种输出形态</h2>
+<p>Stream 是唯一真相。两个消费者吃它：</p>
+<ul>
+<li>SSE handler 把每个事件直接转发给浏览器；</li>
+<li><code>generate()</code> 则把它攒成一个完整的 <code>InferResponse</code>：</li>
+</ul>
+<pre><code class="language-rust">while let Some(response) = stream.next().await {
+    match response? {
+        InferStreamResponse::Prefill(t) =&gt; result_prefill = t,
+        InferStreamResponse::Intermediate { token, top_tokens } =&gt; {
+            result_tokens.push(token);
+            result_top_tokens.push(top_tokens);
+        }
+        InferStreamResponse::End { .. } =&gt; { /* 收尾 */ }
+    }
+}
+</code></pre>
+<p>循环结束后有个容易被忽略的检查：<strong>如果没收到过 <code>End</code>，直接返回 <code>InferError::IncompleteGeneration</code></strong>（<code>router/src/infer/mod.rs:295</code>），而不是返回一个半截的 <code>InferResponse</code>。理由很朴素：返回半截响应等于对客户端撒谎说“生成完了”。</p>
+<p>另一处小气但有意义的地方：<code>top_tokens</code> 只会在 <code>top_n_tokens &gt; 0</code> 时才保留，否则整条链路都丢弃——每颗 token 带着 top-n 候选是一笔不小的内存。</p>
+<h2>best_of：同一个问题问 N 遍</h2>
+<pre><code class="language-rust">let mut infer_responses: Vec&lt;InferResponse&gt; = try_join_all(
+    (0..best_of).map(|_| self.generate(request.clone()))
+).await?;
+</code></pre>
+<p>注意是 <code>try_join_all</code> 而不是 <code>for</code> 循环 <code>await</code>（<code>router/src/infer/mod.rs:331</code>）。N 个 clone 的请求<strong>并发</strong>跑——GPU 本来就是靠 batch 吞吐的，串行跑三次不如三次一起进队列被 <a href="04_queue.html">Queue</a> 合成一批。</p>
+<p>选优的指标是<strong>平均每 token logprob</strong>：</p>
+<pre><code class="language-rust">let sequence_logprob = response.tokens.iter()
+    .map(|token| token.logprob).sum::&lt;f32&gt;() / response.tokens.len() as f32;
+</code></pre>
+<p>为什么取平均而不是求和？因为 logprob 恒为负数：序列越长，求和越小。用求和的话，这个指标会系统性地偏向<strong>短序列</strong>，跟“哪个回答更可信”根本不是一回事。取平均把长度因素消掉了，比较的就变成纯粹的“每个 token 有多确信”。</p>
+<p><code>best_of</code> 有硬上限 <code>max_best_of</code>。原文称默认 2，但该默认值不在当前片段中，待核。超了会在 <code>validate_best_of</code> 阶段就被拒。原因很实际：每个 best_of 分支都占一个并发位。如果放开，一个用户就能用 <code>best_of=32</code> 把 128 个坑位吃掉四分之一。</p>
+<p>函数最后返回 <code>(best_response, rest)</code> 两个值——具体消费者在 <code>router/src/server.rs</code> 里，相关代码位置待核。</p>
+<h2>聊天模板：把对话翻译成模型方言</h2>
+<p>模型不是天生懂 <code>[{&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;你好&quot;}]</code> 这种 JSON 的。每个模型家族有自己的一套方言：<code>&lt;|user|&gt;...&lt;|assistant|&gt;</code>、<code>[INST]...[/INST]</code>、<code>&lt;start_of_turn&gt;</code>……</p>
+<p>翻译发生在启动时，只做一次（<code>router/src/infer/mod.rs:71</code>）：</p>
+<pre><code class="language-rust">let chat_template = tokenizer_config
+    .chat_template
+    .or(processor_config.chat_template)
+    .and_then(|t| match t {
+        ChatTemplateVersions::Single(template) =&gt; Some(template),
+        ChatTemplateVersions::Multiple(templates) =&gt; templates
+            .into_iter()
+            .find(|t| t.name == &quot;default&quot;)
+            .map(|t| t.template),
+    })
+    .map(|t| ChatTemplate::new(t, tokenizer_config.bos_token, tokenizer_config.eos_token));
+</code></pre>
+<p>三个取舍藏在里面：</p>
+<ul>
+<li>先看 <code>tokenizer_config</code>，没有再看 <code>processor_config</code>。VLM 常常把模板塞在 processor 里，这样两处都能覆盖。</li>
+<li>如果 <code>chat_template</code> 是个数组（一个模型带多套模板），只取 <code>name == &quot;default&quot;</code> 那个。硬编码 <code>&quot;default&quot;</code> 是个明确的取舍——支持“用户自选模板”需要一整套 API 参数，收益不划算。</li>
+<li>找不到模板时，<code>apply_chat_template</code> 返回 <code>InferError::TemplateError(TemplateNotFound)</code>，<strong>不静默回退</strong>成“把 messages 拼成字符串”。静默回退最坑：用户会拿到一个格式错误但看起来正常的 prompt，模型输出会变得莫名其妙，排查成本极高。渲染本身用的是 minijinja，实现在 <code>router/src/infer/chat_template.rs</code>。</li>
+</ul>
+<h2>health：一个会记忆的布尔值</h2>
+<pre><code class="language-rust">pub(crate) async fn health(&amp;self) -&gt; bool {
+    let health = self
+        .backend
+        .health(self.backend_health.load(Ordering::SeqCst))
+        .await;
+    self.backend_health.store(health, Ordering::SeqCst);
+    health
+}
+</code></pre>
+<p>这段在 <code>router/src/infer/mod.rs:357</code>。关键在参数：它把<strong>当前的健康状态</strong>传给后端。第 2 章讲过 Backend 的两级检查——健康时只做便宜的 <code>device_health</code>（能不能在显存上分配），不健康时做重的 <code>model_health</code>（尝试重新拉起来）。这个“记忆”就存在 Infer 的 <code>AtomicBool</code> 里。</p>
+<p>还有一处被动探测：生成过程中任何一次错误，立刻把健康标记打 false。不用等下一轮 health probe——真实请求失败本身就是最可靠的探测结果。这个设计让健康状态不是“定时猜”，而是“用真实流量记忆”。</p>
+<h2>设计取舍</h2>
+<p><strong>1. 限流放在进程内的信号量，而不是分布式限流。</strong>
+好处：零协调、O(1)、不需要 Redis。代价：多副本部署时全局并发 = 副本数 × 128，热点副本依然会超卖。真正保护 GPU 的其实不是这个信号量，而是 <a href="04_queue.html">Queue</a> 的 batch 预算；信号量保护的是 router 自己的内存（每个挂着的请求都对应一个 SSE 连接和一堆 buffer）。替代方案是 token bucket + 全局配额，但那会让“拒绝”变成“等待”，p99 更不可控。</p>
+<p><strong>2. 续写放在 router，不放在 Python。</strong>
+因为“这一批能塞多少 token”只有 router 侧知道：<code>max_batch_total_tokens</code>、<code>prefill_token_budget</code> 都是在 <code>backends/v3/src/backend.rs</code> 的 <code>batching_task</code> 里动态算出来的，Python 只负责“这一批算一次 forward”。把“请求太长”的处理放在知道预算的一侧，才能保证每一批都塞得满。代价是重复 prefill 和重新分词——靠 prefix caching 和 tokenizer 的稳定性摊销。</p>
+<p><strong>3. 限流满了就拒绝，不排队。</strong>
+代价是突发流量下成功率下降，客户端必须实现重试。但排队对于一个“用户随时可能关掉标签页”的系统是负资产：请求被取消了 GPU 还在算，除非显式 <code>clear_cache</code>。</p>
+<p><strong>4. permit 交给调用方持有。</strong>
+换来了 stream 可以被提前 drop、也可以被 SSE 慢慢消费的灵活性。代价是：如果哪天有人重构时忘了把 permit 传下去，限流会<strong>静默</strong>失效——没有编译错误，没有运行时告警，只是保护消失了。这是这类“资源守卫”设计的通病，缓解手段只有 code review 和压测。</p>
+<p><strong>5. best_of 并发而非串行。</strong>
+代价是单请求可能吃掉 N 个并发位，最坏情况 128 × 2 = 256 个逻辑请求抢 128 个坑，会有一半直接被 <code>Overloaded</code> 拒掉。这其实是有意的：超卖时优先保证<strong>已经接受</strong>的请求跑完，而不是让所有请求都变慢。</p>
+<p><strong>6. 续写失败时静默降级。</strong>
+用户拿到部分结果 + <code>finish_reason=length</code>，比 500 好。代价是监控上这种“降级结束”和正常的长度截断长得一模一样，只能靠日志区分——这是埋点上的债。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：TGI 的并发限流为什么用 <code>try_acquire</code> 而不是 <code>acquire</code>？</strong>
+答：信号量容量 = <code>max_concurrent_requests</code>，<code>try_acquire</code> 满了立刻返回 <code>Overloaded</code> 让客户端尽早退避；因为推理请求一旦排队，排队时间不可控，而客户端超时后 GPU 仍在算，形成幽灵请求；代价是突发流量下成功率下降，需要客户端重试；边界是单副本，多副本时全局并发是 N × 128。
+常见错误：说成“因为 async 里不能 await 信号量”或“<code>acquire</code> 会死锁”——都不是原因。</p>
+<p><strong>Q2：一个请求要 2000 个 token，但单批预算只有 512，TGI 怎么处理？</strong>
+答：Backend 返回 <code>finish_reason = Length</code>；Infer 检查 <code>total_generated_tokens &lt; max_total_new_tokens</code>，把这一轮生成的文本追加到 <code>local_request.inputs</code>，重新 <code>validate</code> 后再 <code>schedule</code>；对 SSE 用户透明，因为中间 token 照常流出；如果续写校验失败，则把已有结果作为 <code>End</code> yield 并 <code>break</code>，实现优雅降级；代价是重复 prefill，靠 prefix caching 摊销。</p>
+<p><strong>Q3：为什么 <code>generate_stream</code> 要把 permit 和 stream 一起返回？</strong>
+答：因为 <code>OwnedSemaphorePermit</code> 的归还时机应该由消费者决定：SSE handler 只要还在消费 stream，就应当占着并发位；stream 被 drop 或消费完，permit 才自动释放。把 permit 留在 Infer 内部会让“请求何时算结束”变得模糊，而不返回又会让限流静默失效，所以用返回类型把契约显式化。</p>
+<nav class="bottom"><span><a href="02_backend.html">← Backend</a></span><span><a href="04_queue.html">Queue →</a></span></nav>
+</body>
+</html>

@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — SGLang</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — SGLang</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（python/sglang/kernels/ops/attention/dsa/dequant_k_cache.py, python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py, python/sglang/kernels/ops/attention/mla_kv_pack_quantize_fp8.py, python/sglang/kernels/ops/attention/tlx_qk_norm_rope_kv_cache.py, python/sglang/kernels/ops/kvcache/msa_v1_compact_dequant.py, python/sglang/kernels/ops/kvcache/mxfp8_dequant_paged.py, python/sglang/kernels/ops/kvcache/mxfp8_quant_store_kv.py, python/sglang/srt/layers/quantization/modelslim/schemes/modelslim_kv_cache.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<p>对用户而言，这段代码决定推理时每个新 token 能多快读到历史上下文：它把压缩过的 <strong>KV cache</strong>（模型把过去 token 的 key/value 存下来的“便签本”）从原始字节解出来，按页/窗口/top-k 取回，做注意力，再把结果写回。它不是完整模型，而是推理引擎里 KV-cache 与 attention 的管道；训练好的权重像工具箱里的刀具，由 checkpoint 预装后作为 kernel 输入，不单独算一个阶段。</p>
+<p>代码里有多个模型/量化分支（DSA、DeepSeek-V4、MXFP8、NVFP4、beam、DFlash）。下表画共同骨架，括号里是变体。<code>T</code>=token 数，<code>H</code>=head 数，<code>D</code>=head 维度，<code>P</code>=page size。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>输入装载与索引</td>
+<td>packed KV bytes，例如 <code>(num_pages, bytes_per_page_padded) uint8</code> 或 <code>(num_tokens, dim_quant) fp8</code>；<code>page_table [T]</code>、<code>slot_mapping [T]</code>、已张量化的 <code>q/k/v</code> → 同一存储的 <code>buf_uint8/buf_fp8/buf_bf16</code> 视图；ragged <code>kv_indices [total] int32</code>、<code>kv_indptr [T+1] int32</code>；q/k/v 行</td>
+<td>GLUE</td>
+<td>同一块 cache 用多 dtype view 重解释，页/槽偏移在 GPU kernel 里现算，不先复制成规整 KV 张量。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>预处理：cache 解码、gather、Norm/RoPE、量化写回</td>
+<td>packed row：<code>[dim_nope FP8 | 4B scales | BF16 RoPE]</code>；或 <code>[pages, kv_heads, 128, 64] uint8</code> + scales；<code>q/k/v [T,H,D]</code>、<code>POS</code>、<code>COS_SIN</code>、<code>SLOT</code> → dequant BF16 <code>[num_tokens, 512]</code> 或 requant FP8 <code>[num_tokens+extra_rows, 1, 512]</code>；paged FP8 <code>KC/VC [num_blocks, page, HK, D]</code>；packed K/V <code>[s,h,qk_nope+qk_rope]</code> / <code>[s,h,v_head]</code></td>
+<td>GLUE</td>
+<td>把 dequant、gather、requant、RMSNorm+RoPE、FP8 scatter 融成少数 Triton/CUDA kernel，尽量不落中间 BF16 大缓冲。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>注意力核心（encoder/decoder 里的 attention）</td>
+<td><code>q [N,H,D]</code> + <code>unified_kv [total_pages,D]</code> 或 paged cache + <code>kv_indices/kv_indptr</code> + <code>attn_sink [H]</code> + <code>softmax_scale</code> → attention out <code>[N,H,D]</code>（同 q dtype）；split-KV partials <code>[rows,splits,D] FP32</code> + max/denom</td>
+<td>THE NEURAL NET</td>
+<td>分页/稀疏窗口/top-k 直接在 kernel 里 gather；online softmax 在 log2 域；split-KV 写 FP32 partials 再 merge；grid 只依赖 capture-time 形状，便于 CUDA graph。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>输出边界（不是完整 LM head）</td>
+<td>attention out / partials <code>[N,H,D]</code> / <code>[rows,splits,D]</code> + <code>row_indices</code> → final attention tensor <code>[N,H,D]</code> in q dtype；或新 K/V 写回 paged cache</td>
+<td>GLUE</td>
+<td>用 <code>row_indices</code>/stride 写回，split 结果单独 merge；本片段到 attention 输出就停，没有物化 logits。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>六阶段清单里缺什么</strong></p>
+<ul>
+<li><strong>完整 decoder / LM head（stage 4 的真正输出头）</strong>：缺。这里没有 vocab projection、logits、classifier/regression head；只到每 token 每 head 的 attention 向量。</li>
+<li><strong>Tokenizer / label map（stage 5）</strong>：缺。代码处理已经 token 化、张量化后的 activation；文本 token 与 id 的映射在上层。</li>
+<li><strong>Decoding strategy（stage 6）</strong>：缺。没有 greedy/beam/sampling 选 token 的循环；<code>beam_shared_context_split_kv</code> 只是 beam 场景下的注意力计算，不负责选词。</li>
+<li><strong>音频/图像/文本原始输入加载</strong>：不在这些文件；本片段从 KV cache bytes 和 activation 张量开始。</li>
+</ul>
+<h2>2. Open each stage and read the code inside it</h2>
+<p>你给的摘录没有行号；下面的指针用 <code>文件::函数/常量</code> 表示，等价于可复核的 <code>file:line</code> 定位，避免编造行号。这套源码不是端到端聊天机器人，而是 SGLang 推理栈里围绕 <strong>KV cache 读写 + 注意力</strong> 的一段底层管道。</p>
+<p><strong>Card 1（输入加载）：<code>python/sglang/kernels/ops/kvcache/mxfp8_dequant_paged.py</code> 把分页 KV cache 当输入，硬编码 <code>MXFP8_PAGE = 128</code>。</strong><br />
+用户侧传进来的不是原始文本，而是 token 位置、page table 和 KV 槽位；这一层负责把它们变成后续注意力能读的地址。<code>mxfp8_dequant_paged</code> 接收 <code>k_cache/v_cache [slots, heads, 128]</code> 的 <code>e4m3</code> 数据、<code>page_table [batch, pages]</code>、<code>seqlens [batch]</code>，输出同槽位的 BF16 <code>k_out/v_out</code>。<code>paged_decode_indices.py::write_v4_paged_decode_indices</code> 用 <code>positions</code>、<code>state_slot_per_seq</code> 写出 SWA/CSA/HCA 三套 int32 索引，形状是每 token 的 ragged 段。<code>kvcache.cpp::store_cache_cpu</code> 和 <code>copy_all_layer_kv_cache_cpu</code> 则证明 CPU 侧也按 <code>[batch_size, num_heads, head_size]</code>、<code>indices</code> 和 row stride 搬 KV。它接受 int32/int64 索引和特定 stride，拒绝 dtype、shape 或 stride 不对齐的输入；<code>msa_v1_compact_dequant.py</code> 还会对 <code>packed_k/v</code>、<code>scale_k/v</code>、<code>topk_qht</code> 做严格 shape 校验。硬常量包括 <code>MXFP8_PAGE=128</code>、<code>_HEAD_DIM=128</code>、MSA 的 <code>page_size=head_dim=128</code>。</p>
+<p><strong>Card 2（预处理）：<code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py</code> 把 V4 的 576 字节 packed 行拆成 448 FP8 NoPE + 64 BF16 RoPE，并用 8 字节 UE8M0 scale 反量化。</strong><br />
+输入地址簿就位后，下一步是把磁盘/缓存里的压缩字节变成注意力能读的张量；这是“把压缩包解开”的步骤。DSA 路径的 <code>quant_k_cache</code> 可能是 <code>[num_blocks, block_size, 1, dim_quant]</code> FP8，<code>_infer_dsa_dims</code> 从 <code>dim_quant</code> 反推 <code>dim_nope/dim_rope</code>：例如 512+64 的 packed row 是 <code>512 + 4*4 + 64*2 = 656</code> 字节，256+0 是 <code>256+8=264</code>。输出是 <code>[num_tokens, 1, dim_nope+dim_rope]</code> BF16；DSV4 的 V4 分支输出 <code>[num_tokens, 1, 512]</code> BF16。<code>dequantize_k_cache_paged_dsv4</code> 的硬常量是 <code>DIM_NOPE=448</code>、<code>DIM_ROPE=64</code>、<code>TILE_SIZE=64</code>、<code>NUM_SCALE_TILES=7</code>、<code>NOPE_ROPE_BYTES=576</code>、<code>PADDED_SCALE_PER_TOKEN=8</code>；<code>kv_layout.py::KVLayout</code> 再把 <code>V41/V41_FP4/UNIFORM_FP8</code> 映射到 <code>data_bytes/scale_bytes/tile_size/page_align</code>。反向的 <code>mla_kv_pack_quantize_fp8.py</code> 把 <code>cat(k_nope,k_pe)</code> 后乘 <code>k_scale_inv</code> 转 FP8，把 <code>v</code> 乘 <code>v_scale_inv</code> 转 FP8，输出 <code>[s,h,qk_nope+qk_rope]</code> 和 <code>[s,h,v_head]</code>；<code>mxfp8_quant_store_kv.py</code> 则把 BF16 K/V 量化成 MXFP8 并写入 paged cache，<code>D % 32 == 0</code>，scale 用 <code>ceil(log2(amax/448))+127</code> 夹到 0..254。<code>qk_norm_rope_kv_cache.py</code> 还在同一 token 内做 RMSNorm、RoPE、q 量化和 k/v 写 paged FP8，硬参数包括 <code>eps</code>、<code>q_scale</code>、<code>k_scale</code>、<code>v_scale</code>、<code>q_out_scale</code> 和 <code>rope_bf16</code>。</p>
+<p><strong>Card 3（编码器/注意力汇总）：<code>python/sglang/kernels/ops/attention/dsv4/unified_kv_kernels/paged_prefill.py</code> 用两路 KV 做稀疏 prefill 注意力，<code>attn_sink</code> 是每头可学习的虚拟 K。</strong><br />
+反量化之后，模型要把已有上下文和当前 chunk 汇总成注意力输出；这里的“encoder”不是单独一层 Transformer，而是 prefill 注意力的汇总函数。输入是 <code>q [T,H,D]</code>、<code>unified_kv [total_pages,D]</code>、<code>kv_indices_prefix/kv_indptr_prefix</code>（历史 paged KV），以及 <code>kv [total_tokens,D]</code> + <code>kv_indices_extend/kv_indptr_extend</code>（当前 chunk），输出 <code>out [T,H,D]</code>。它按 <code>BLOCK_K</code> 先扫 prefix 再扫 extend，共享 online softmax 的 <code>m_i/l_i/acc</code>；最后把 <code>attn_sink [H]</code> 当成 V=0 的虚拟 K 并入分母。<code>paged_prefill.py</code> 注释明确 <code>-1</code> 是跳过哨兵，<code>attn_sink</code> 是 V4 特有；<code>gfx1250</code> 走 <code>BLOCK_H=64, BLOCK_K=16, num_warps=4, num_stages=2</code>，其他走 <code>BLOCK_H=16</code>。<code>qk_norm_rope_kv_cache.py</code> 是它的输入准备：每 token 一次做 q/k RMSNorm 和 RoPE，RoPE 用 FP32 <code>(max_position, head_dim)</code> 表，<code>rope_bf16=True</code> 时每个乘积和加和都按 BF16 舍入。</p>
+<p><strong>Card 4（解码器/输出头）：<code>python/sglang/kernels/ops/attention/dsv4/unified_kv_kernels/paged_decode.py</code> 在 KV 长度很小时自动 split-KV，并在 HCA 流上把 <code>kv_splits</code> 覆盖成 4。</strong><br />
+编码器汇总完上下文，解码阶段每个 query token 只产生一个注意力输出；这里没有 LM head，输出是 <code>[N,H,D]</code> 的 attention hidden，后面才接模型自己的 lm_head（本切片没有）。输入是 <code>q [N,H,D]</code>、<code>unified_kv [total_pages,D]</code>（BF16/FP16，或 FP8 + <code>kv_scales</code>）、<code>kv_indices/kv_indptr</code>、<code>attn_sink [H]</code>；小 T 走 split kernel 输出 <code>(m,l,acc)</code> FP32 partial，再由 reduce 合成 <code>[N,H,D]</code>。<code>_kv_splits_heuristic</code> 只看 <code>T,H,block_h</code>，<code>_TARGET_WG_PER_CU=1.5/2.0</code>，<code>_MAX_KV_SPLITS=16/64</code>；HCA <code>compress_ratio==128</code> 时用 <code>SGLANG_MLA_HCA_KV_SPLITS</code> 覆盖，注释给出 bs=14 时 splits=4 比 1 快 41.8%–50.1%。<code>_FP8_GROUP_SIZE=64</code> 是 1x64 block-scale 的量化约定，<code>LOG2E=1.4426950408889634</code> 把 softmax 换成 <code>exp2</code>。<code>beam_shared_context_split_kv.py</code> 是宽 beam 变体：<code>_BLOCK_M=128</code>、<code>_BLOCK_N=64</code>、<code>_MAX_SPLITS=8</code>、<code>_MIN_WAVE_EFFICIENCY=0.8</code>，prompt 用 tensor-core tiles，decode token 用 CUDA-core dot，最后 merge；<code>dflash_block_splitkv.py</code> 是 DFlash draft block：q <code>[rows,8*kvh,128]</code>，prefix FP8 paged + block BF16 K/V，<code>splits=16</code>、<code>window_left=2048</code>、<code>block_m=16</code>、<code>block_n=128</code>。</p>
+<p><strong>Card 5（Tokenizer/标签映射）：本切片没有 tokenizer；唯一的“映射表”是 <code>python/sglang/kernels/ops/attention/dsv4/kv_layout.py</code> 的 <code>KVLayout</code>，它映射的是字节布局，不是词表。</strong><br />
+到这一层，输入已经是 token id、位置和 page table，源码里没有 byte→id 或 id→string 的转换。<code>KVLayout</code> 把 <code>V4/V41/V41_FP4/UNIFORM_FP8/V41_NEW/V41_FP4_NEW</code> 映射到 <code>data_bytes/scale_bytes/tile_size/page_align</code>：例如 <code>V4</code> 是 <code>576+8=584</code> 字节每 token、页对齐 576；<code>V41</code> 是 <code>512+16=528</code>、页对齐 512；<code>V41_FP4</code> 是 <code>256+32=288</code>、页对齐 256。<code>is_valid_kv_layout_pair</code> 只接受完全相同布局，或 V41 主缓存配同 interleaved 方式的 V41_FP4 额外缓存。<code>modelslim_kv_cache.py</code> 有 <code>SUPPORTED_KV_CACHE_DTYPES</code> 校验，但它校验的是 KV cache dtype，不是词表。因此 tokenizer/label map 阶段应标为缺失，不能从这些 kernel 里推断。</p>
+<p><strong>Card 6（检查点）：<code>python/sglang/srt/layers/quantization/modelslim/schemes/modelslim_kv_cache.py</code> 用 <code>weight_loader</code> 校验 dtype 并打 <code>modelslim_loaded</code> 标记，KV cache 的 layout/dtype 是检查点契约。</strong><br />
+用户加载模型时，这一层决定 KV cache 分配成什么形状、什么 dtype、每 token 多少字节；它是 checkpoint 与运行时缓存之间的合同。<code>ModelSlimKVCacheLayout</code> 存 <code>layout/key_head_dim/value_head_dim/local_kv_heads/key_dtype/value_dtype/scale_dtype</code>，<code>bytes_per_token</code> 按 head 数乘 K/V 元素字节数计算。<code>_create_parameter</code> 用 <code>torch.full(shape, default)</code> 建参数，<code>weight_loader</code> 如果 <code>loaded_weight.dtype</code> 不匹配就报错，成功后设 <code>param.modelslim_loaded=True</code>；这说明 checkpoint 里的 scale/weight 必须和 cache dtype 对齐。<code>__init__</code> 里用 <code>SUPPORTED_KV_CACHE_DTYPES</code> 拒绝不支持的 <code>kv_cache_dtype</code>。这个文件不含实际权重文件路径，权重路径由上层 loader 传入；本切片只能证明加载契约和 scale 生命周期。</p>
+<p><strong>Card 7（解码策略）：<code>python/sglang/kernels/ops/attention/dsv4/unified_kv_kernels/paged_decode.py</code> 的 <code>_kv_splits_heuristic</code> 是可靠性/性能层：按占用率选择 split-KV，而不是按实际 KV 长度。</strong><br />
+这里的 strategy 不是采样温度/top-p，而是注意力 kernel 的调度策略：何时 split、何时 merge、何时用 beam/shared context、何时用 topk page gather。<code>paged_decode.py</code> 用 <code>base_ctas = T * ceil(H/block_h)</code>，<code>target_wg = target_wg_per_cu * num_cu</code>，不足就 <code>prev_pow2(min(target_wg/base_ctas, max_splits))</code>；HCA 流用 <code>compress_ratio==128</code> 和 <code>SGLANG_MLA_HCA_KV_SPLITS</code> 覆盖。<code>msa_v1_compact_dequant.py</code> 是 topk page gather：输入 <code>packed_k/v uint8 [pages,kv_heads,128,64]</code>、<code>scale_k/v FP8 [pages,kv_heads,128,8]</code>、<code>topk_qht int32 [query_rows,kv_heads,16]</code>，输出 <code>[query_rows,kv_heads,16,128,128]</code> FP8，硬编码 <code>page_size=head_dim=128</code>、topk=16、仅 SM100/SM103。<code>dsa/hip_gfx950/loader.py</code> 的 <code>LOGITS_HIST_BITS=12</code>、<code>LOGITS_BLOCKS_PER_ROW=48</code>、<code>TOPK_G=64</code> 是 DSA indexer topk 的 JIT 构建契约。<code>grouped_verify_streams.py</code> 把 grouped target-verify 的 <code>[compressed tail][swa]</code> 索引流拼好，<code>_ALLOWED_BLOCK_Q=(1,2,4)</code> 限制 aiter v4 路由。硬常量还包括 <code>_MAX_KV_SPLITS</code>、<code>_TARGET_WG_PER_CU</code>、<code>_MIN_WAVE_EFFICIENCY</code>。</p>
+<p>缺失/不适用阶段：原始文本/图像输入加载、tokenizer 词表、LM head 和采样策略（temperature/top-p）不在本切片；这里只覆盖 KV cache 输入、量化/反量化、注意力 prefill/decode 与调度策略。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>这批源码是 LLM 推理服务里的 KV cache / attention 内核，不是训练分类器。这里最常见、也最有代表性的输入是 <strong>一个 token 的 packed KV cache 行</strong>：文本 prompt 在更上游已经被 tokenizer 变成 token，模型算出的 K/V 记忆会按页存进 FP8 cache；下面追踪其中一个 token 如何从原始字节变成调用者拿到的 BF16 行。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>步骤</th>
+<th>anatomy 阶段</th>
+<th>实际发生的事（形状/值）</th>
+<th>位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>拿到 packed KV cache 和 token 列表</td>
+<td>input</td>
+<td>调用者传入 <code>quant_k_cache</code>（按页存放的 uint8/byte 缓冲）和 <code>page_table_1_flattened</code>（<code>(num_tokens,)</code> 的 token 槽位列表）；一个 token 在 cache 里是一行 <code>448</code> 个 FP8 NoPE 值 + <code>64</code> 个 BF16 RoPE 值 + <code>8</code> 字节缩放，共 <code>584</code> 字节。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:28</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>把同一块显存重新看成三种字节视图</td>
+<td>preprocess</td>
+<td><code>quant_k_cache.view(torch.uint8)</code> 先变成纯字节；随后 <code>buf_fp8</code> 把 NoPE 字节看成 FP8，<code>buf_bf16</code> 把 RoPE 字节看成 BF16，<code>buf_uint8</code> 留给缩放字节。数据还是同一块内存，只是“读法”变了。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:59</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>准备输出缓冲</td>
+<td>preprocess</td>
+<td>分配 <code>out</code>，形状 <code>(num_tokens, 1, 512)</code>、dtype <code>bfloat16</code>；这就是调用者最终会拿到的解量化结果。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:69</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>启动解量化 kernel</td>
+<td>decoding</td>
+<td>以每 <code>4</code> 个 token 一个 program 启动 <code>_dequantize_k_cache_paged_kernel</code>，grid 是 <code>ceil(num_tokens / 4)</code>；每个 program 处理 <code>token_ids</code> 形状 <code>(4,)</code>。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:80</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>查页表，算出这个 token 在页内的字节地址</td>
+<td>decoding</td>
+<td>kernel 读 <code>page_table_ptr</code> 得到 <code>loc</code>（<code>(4,)</code>），再算 <code>page_idx = loc // PAGE_SIZE</code>、<code>in_page = loc % PAGE_SIZE</code>，得到 <code>token_data_base</code> 和 <code>token_scale_base</code>；这就像先查“第几页、页内第几行”。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:272</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>读 FP8 NoPE 和 UE8M0 缩放</td>
+<td>decoding</td>
+<td>每个 program 读 <code>fp8_vals</code> 形状 <code>(4, 8, 64)</code>（其中 <code>7</code> 个 tile 有效，第 <code>8</code> 个是 padding），再读 <code>scale_u8</code> 形状 <code>(4, 8)</code>；<code>scale_pow2 = 2 ** (scale_u8 - 127)</code>，每个缩放管 <code>64</code> 个 FP8 值。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:292</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>反量化 NoPE 并写回 BF16</td>
+<td>decoding</td>
+<td>执行 <code>fp8_vals * scale_pow2</code>，转成 BF16 后写入 <code>out</code> 的前 <code>448</code> 列；一个 token 的 NoPE 从 <code>448</code> 个 FP8 值变成 <code>448</code> 个 BF16 值。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:304</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>原样搬运 RoPE 尾巴并返回</td>
+<td>decoding</td>
+<td>读 <code>rope_data</code> 形状 <code>(4, 64)</code> 的 BF16 值，写到 <code>out</code> 的第 <code>448..511</code> 列；最终 <code>out</code> 是 <code>(num_tokens, 1, 512)</code> 的 BF16 张量，函数在 <code>return out</code> 处把它交给调用者。</td>
+<td><code>python/sglang/kernels/ops/attention/dsv4/dequant_k_cache.py:312</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 说明：ML serving 的“数据 pipeline”不一定每步都在改语义，很多时候是在改<strong>内存布局和数值编码</strong>。一个 token 在 cache 里只是 <code>584</code> 字节的 packed 行，经过页表寻址、typed view、按 <code>64</code> 个值一组乘缩放，最终变成 attention 能直接吃的 <code>512</code> 个 BF16 值；形状从“页 × 字节”缩小成“一个 token × 512 个特征”。同时，真正的模型计算被拆成很多小的、可融合的 kernel，存储格式、解量化格式和 attention 数学解耦，这样 decode 时才能既省显存又保持吞吐。</p>
+
+</body>
+</html>

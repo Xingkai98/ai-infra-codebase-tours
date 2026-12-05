@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — vLLM</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（vllm/model_executor/layers/quantization/kv_cache.py, vllm/model_executor/model_loader/weight_cache/<strong>init</strong>.py, vllm/model_executor/model_loader/weight_cache/artifact_store.py, vllm/model_executor/model_loader/weight_cache/daemon.py, vllm/model_executor/model_loader/weight_cache/ipc_backends/<strong>init</strong>.py, vllm/model_executor/model_loader/weight_cache/ipc_backends/base.py, vllm/model_executor/model_loader/weight_cache/ipc_backends/memfd_storage.py, vllm/model_executor/model_loader/weight_cache/ipc_backends/serial_utils.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<blockquote>
+<p>先定位：这组源码不是 <code>prompt → token</code> 的推理主链，而是 vLLM 的<strong>权重缓存/零拷贝加载支线</strong>。产品上的最终输出是生成的 token；但这里代码走到的“最终输出”是 engine 里一个已映射好权重、可被 <code>forward()</code> 调用的 <code>nn.Module</code>。真正的 encoder/decoder/head 前向不在这些文件里，所以下表全是 <code>GLUE</code>，没有 <code>THE NEURAL NET</code> 行。</p>
+</blockquote>
+<p><strong>侧边（不在流程里）</strong>：训练好的 checkpoint（<code>safetensors</code> 分片）是这条支线的原料。它被 daemon 读取、后处理、共享；它本身不是模型执行阶段。</p>
+<p><code>M</code> = 唯一 tensor storage 数；<code>K</code> = 导出后的共享 entry/FD 数，通常 <code>K ≤ M</code>，因为 <code>vmm_ipc</code> 会把多个 storage 打包进一个 VMM allocation。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>输入加载与指纹</td>
+<td><code>safetensors shard bytes → {name: Tensor[shape_i]} + WeightCacheKey</code></td>
+<td><code>GLUE</code></td>
+<td>用 safetensors header 内容 hash + 量化/RoPE/并行配置做 <code>WeightCacheKey</code>，而不是只按模型路径判断缓存能否复用。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>权重后处理（preprocessing）</td>
+<td><code>Tensor[shape_i] + q/k/v/prob_scale: Tensor[()] → Tensor[shape_i] + _k_scale_float: float + _k_scale_cpu: Tensor[()]</code></td>
+<td><code>GLUE</code></td>
+<td>在 daemon 里跑 <code>process_weights_after_loading</code>，把 fp8 KV-cache scale 等一次性算好；不是每个 engine 启动时再算。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>收集与清单</td>
+<td>`N names → M unique tensors + aliases: dict[str,str] + kinds: dict[str,&quot;param&quot;</td>
+<td>&quot;buffer&quot;]`</td>
+<td><code>GLUE</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>存储物化与导出</td>
+<td><code>M storages → K StorageEntry</code>（CUDA IPC args / <code>VmmStorage(fd,size,offset)</code> / <code>MemfdStorageEntry(fd,nbytes)</code>）</td>
+<td><code>GLUE</code></td>
+<td>后端可插拔：<code>torch_ipc</code> 走 CUDA IPC，<code>vmm_ipc</code> 把多个 storage 打包进 512B 对齐、最大 1GiB 的 VMM allocation 再传 POSIX FD；不是只支持一种共享方式。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>本地 IPC 传输</td>
+<td><code>WeightCacheState(manifest, storages, aliases, attrs, backend, gpu_uuid) → pickle payload + K FDs over AF_UNIX</code></td>
+<td><code>GLUE</code></td>
+<td>engine 通过同用户私有 Unix socket 发 <code>get_state</code>，用 <code>SCM_RIGHTS</code> 传 FD，并检查 socket/目录 owner 和权限；不是走 TCP 或把权重整体序列化。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>重建与建模型</td>
+<td><code>K StorageEntry + device_index → M local storages → dict[str, Tensor] → nn.Module</code></td>
+<td><code>GLUE</code></td>
+<td>engine 端用 <code>rebuild_cuda_tensor</code>/<code>mmap</code>/import FD 零拷贝重建，再用 <code>build_model_from_processed_weights</code> 在 meta device 上建模型；不是先分配再 <code>load_state_dict</code> 拷贝。</td>
+</tr>
+</tbody>
+</table>
+<h3>六阶段 checklist：有与没有</h3>
+<table>
+<thead>
+<tr>
+<th>Checklist stage</th>
+<th>本切片是否有</th>
+<th>说明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1. Input loading</td>
+<td>部分有</td>
+<td>这里的“输入”是 checkpoint 分片，不是用户 prompt/图片/音频。</td>
+</tr>
+<tr>
+<td>2. Preprocessing</td>
+<td>有，但方向不同</td>
+<td><code>process_weights_after_loading</code> 处理的是权重和量化 scale，不是 prompt → token ids。</td>
+</tr>
+<tr>
+<td>3. Encoder</td>
+<td>没有</td>
+<td>不跑 <code>forward()</code>；只构建模型对象。</td>
+</tr>
+<tr>
+<td>4. Decoder / head</td>
+<td>没有</td>
+<td>同上，logits/head 不在本组文件里。</td>
+</tr>
+<tr>
+<td>5. Tokenizer / label map</td>
+<td>没有</td>
+<td>本组文件没有 tokenizer 或 label map。</td>
+</tr>
+<tr>
+<td>6. Decoding strategy</td>
+<td>没有</td>
+<td>没有 greedy/beam search/sampling 循环。</td>
+</tr>
+</tbody>
+</table>
+<p>旁路还有两类 plumbing：<code>FlashInferWarmupCache</code> / <code>CompileArtifactWarmupCache</code> 缓存 autotune 表和编译产物；<code>WeightShardSeed</code> / <code>PeerModelLoader</code> 让第二个副本的 daemon 从第一个副本拉权重，而不是重新读盘。它们都不改变上面的主顺序。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p><strong>Card 1（输入加载）：<code>vllm/model_executor/model_loader/weight_cache/ipc_loader.py</code> 通过 Unix socket 向同机 daemon 要 <code>get_state</code>，连接超时 5 秒、状态超时 300 秒，且默认回退磁盘。</strong><br />
+用户看到的是模型启动，但这一槽真正收的输入是 <code>WeightCacheKey</code> 和 Unix socket 路径，输出是包含 <code>storages</code>/<code>manifest[&quot;tensors&quot;]</code> 的 <code>WeightCacheState</code>，不是 token 或图片张量。它只接受 CUDA/ROCm、同用户私有 socket、非 EPLB 的本地 daemon；非 CUDA 平台、EPLB、target/draft 角色不符、符号链接或 group/world 可访问目录都会被拒绝（<code>protocol.py:91-97</code>、<code>protocol.py:105-106</code>、<code>protocol.py:179-189</code>）。连接超时是 5 秒、状态超时是 300 秒，daemon 不可用或 fingerprint mismatch 时默认 <code>fallback=True</code> 回磁盘加载（<code>ipc_loader.py:59-61</code>、<code>ipc_loader.py:105</code>、<code>ipc_loader.py:180-193</code>）。真正取状态时会发送 <code>{&quot;cmd&quot;:&quot;get_state&quot;,&quot;cache_key&quot;:...}</code>，校验 GPU UUID 和 backend，然后把 daemon 的 storage records 重建到当前 device（<code>ipc_loader.py:270-291</code>）。IPC 帧还有硬上限：单消息 <code>1&lt;&lt;34</code> 字节，文件描述符每批 128 个、最多 65536 个（<code>serial_utils.py:43-44</code>、<code>serial_utils.py:96-99</code>）。</p>
+<p><strong>Card 2（preprocessing）：<code>vllm/model_executor/layers/quantization/kv_cache.py</code> 把 checkpoint 里的 KV/Q scale 从 <code>-1.0</code> 哨兵值整理成 attention 可直接读的标量。</strong><br />
+对用户来说，这一层决定 FP8 KV cache 的量化/反量化尺度是否可信，否则输出可能悄悄掉精度。输入是 attention 层上的 <code>q_scale</code>/<code>k_scale</code>/<code>v_scale</code>/<code>prob_scale</code>，scale 必须是 <code>()</code> 或 <code>(1,)</code> 的标量；输出是 <code>_k_scale_float</code>、<code>_v_scale_float</code>、<code>_q_scale_float</code> 以及 CPU 侧 <code>_k_scale_cpu</code>/<code>_v_scale_cpu</code>，供 <code>Attention.forward()</code> 和 AITER fused kernel 使用。<code>KVCacheScaleParameter</code> 初始化成 <code>-1.0</code> 表示“checkpoint 没给”，<code>weight_loader</code> 对 <code>numel()!=1</code> 直接报错（<code>kv_cache.py:21-42</code>）。若 KV cache 没量化，k/v scale 强制 1.0；per-token-head 动态量化也写 1.0；只有 per-tensor FP8 才走真实 scale，fp8_fnuz 平台还会 <code>*2</code>（<code>kv_cache.py:99-104</code>、<code>kv_cache.py:111-133</code>、<code>kv_cache.py:135-138</code>）。<code>supports_pre_processed_weights=True</code> 是 weight-cache 管线能把 daemon 中已后处理权重直接映射给 engine 的契约（<code>kv_cache.py:57</code>、<code>kv_cache.py:78-88</code>）。共享前 <code>vmm_ipc.py</code> 还会把 GPU storage 打包成 512 字节对齐、单块默认上限 1 GiB 的 VMM allocation，但那是输运优化，不是模型精度变换（<code>vmm_ipc.py:154-162</code>）。</p>
+<p>权重 scale 预处理之后，下一步要确认这些权重到底对应哪个 checkpoint、哪个并行分片；于是第 6 槽是 checkpoints。<strong>Card 3（scaffold 第 6 槽：checkpoints）：<code>vllm/model_executor/model_loader/weight_cache/protocol.py</code> 和 <code>weight_cache/utils.py</code> 用 checkpoint 的 safetensors header 与并行布局生成 <code>WeightCacheKey</code>，不是只拿模型路径当缓存名。</strong><br />
+用户重启 engine 时，系统必须确认 daemon 缓存的权重和当前要加载的模型、量化配置、TP/PP/DP 分片完全一致，否则会加载错分片。输入是模型目录里的 <code>*.safetensors</code> header（8 字节长度 + JSON，含 tensor 名/dtype/shape/offset）以及 <code>ModelConfig</code>/<code>ParallelConfig</code>/<code>CacheConfig</code>/<code>KernelConfig</code> 等配置，输出是一个 <code>WeightCacheKey</code> 指纹，用来向 daemon 请求对应 shard（<code>protocol.py:292-313</code>、<code>utils.py:117-160</code>）。<code>hash_checkpoint</code> 只哈希 safetensors header、不读权重字节，所以同一份权重放在不同目录也能产生相同 key；本地 safetensors 找不到时返回 <code>None</code> 回退到路径（<code>protocol.py:292-301</code>、<code>protocol.py:304-313</code>）。缓存键在 <code>process_weights_after_loading</code> 之前构建，因为后处理可能改写 <code>hf_config.quantization_config</code>；这就是 daemon 和 loader 必须共享同一个 <code>build_weight_cache_key</code> 的原因（<code>utils.py:123-129</code>、<code>ipc_loader.py:236-239</code>）。权重字节本身仍从 checkpoint/daemon 的 storage 来，<code>IpcModelLoader</code> 只重建 manifest 中的 tensor，不跑 <code>load_weights</code>（<code>ipc_loader.py:168-171</code>、<code>ipc_loader.py:221-229</code>）。</p>
+<p>最后，如果 checkpoint 指纹不匹配或 daemon 不在线，系统需要一套可靠性策略决定等待、回退还是采用远端 seed；第 7 槽就是这套 fallback/seed 层。<strong>Card 4（scaffold 第 7 槽：decoding strategy / 可靠性层）：<code>weight_cache/ipc_loader.py</code> 默认 <code>fallback=True</code>，daemon 不可用或指纹不匹配就退回磁盘加载，而不是让服务起不来。</strong><br />
+这一层对用户的效果是“缓存是加速器，不是单点故障”：能零拷贝映射就用共享权重，不能就继续用磁盘加载，最多等 <code>state_timeout_s=300.0</code> 秒（<code>ipc_loader.py:59-61</code>、<code>ipc_loader.py:105</code>、<code>ipc_loader.py:180-193</code>）。输入是 daemon 返回的 <code>ok</code>/<code>mismatch</code>/<code>miss</code>/<code>error</code> 状态和 payload，输出是可直接构建的 <code>WeightCacheState</code> 或一次磁盘 fallback；<code>mismatch</code> 抛 <code>CacheConfigMismatchError</code>，<code>error</code> 抛 <code>WeightCacheUnavailableError</code>（<code>ipc_loader.py:274-282</code>）。D2D seed 也是 best-effort：<code>SeedTransport.adopt</code> 捕获 fetch/validate/install 失败只记 warning 并走本地路径（<code>transport.py:135-164</code>）；远程 listener 必须先有 shared token，未认证请求 10 秒 deadline（<code>transport.py:104-105</code>、<code>transport.py:45-50</code>）。warmup cache 也有硬阈值：compile bundle 上限 8 GiB，FlashInfer autotune 只在有 flashinfer 且 device capability 90 时跑（<code>warmup_cache/common.py:12</code>、<code>warmup_cache/flashinfer_autotune.py:73-77</code>）。这些不是 beam search 或温度采样；这个 pipeline 没有生成解码策略，只有加载/缓存失败时的可靠性决策。</p>
+<p><strong>未建卡：encoder、decoder/head、tokenizer/label map。</strong><br />
+这些源码只覆盖权重加载、KV-cache quant scale 后处理和 daemon 共享，不包含 tokenization、模型 forward、生成循环或 label map；<code>kv_cache.py</code> 只声明 attention 的 scale，不实现 <code>Attention.forward()</code>。因此第 3、4、5 槽在这个 pipeline 中不存在，不能硬套成“编码器/解码器”。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>这份源码里没有音频、图像或用户 prompt；它处理的是<strong>模型加载/权重缓存</strong>这条 ML 基础设施管线。我选最常见的代表输入：一次 <code>get_state</code> 模型加载请求。它一开始只是一个小请求，随后在 socket 上变成原始字节帧，最后变成调用方拿到的 <code>nn.Module</code> 模型；用户真正发 prompt 要等模型装好之后。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Step</th>
+<th>阶段</th>
+<th>What runs</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>引擎请求加载模型</td>
+<td><code>input</code></td>
+<td><code>IpcModelLoader.load_model(...)</code> 收到 <code>VllmConfig</code> 和 <code>ModelConfig</code>；这是“要装哪一版、哪个 rank 的模型”的控制面请求，不是用户输入。</td>
+<td><code>vllm/model_executor/model_loader/weight_cache/ipc_loader.py:174</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>生成权重缓存取件码</td>
+<td><code>preprocess</code></td>
+<td><code>build_weight_cache_key(...)</code> 把 TP/PP/DP rank、量化配置等压成一个 <code>WeightCacheKey</code>；可以理解为“这个 GPU rank 该取哪一箱权重”的取件码。结果是 <code>1</code> 个 dataclass 值。</td>
+<td><code>vllm/model_executor/model_loader/weight_cache/utils.py:117</code>，最终调用在 <code>:142</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>把请求写成 socket 字节</td>
+<td><code>input</code></td>
+<td><code>send_msg(conn, {&quot;cmd&quot;: &quot;get_state&quot;, &quot;cache_key&quot;: cache_key})</code> 调 <code>encode_message</code>，用 pickle 把 dict + dataclass 变成 <code>payload: bytes</code>，再加 8 字节长度头；这里出现真正的 raw bytes。</td>
+<td><code>.../ipc_loader.py:272</code>；<code>.../serial_utils.py:158</code> 和 <code>:102</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>daemon 回包被读成结构</td>
+<td><code>checkpoints</code></td>
+<td><code>recv_msg(conn)</code> 先读长度、再反序列化，得到 <code>response</code> dict；里面有 <code>storages</code>（共享存储句柄清单）、<code>manifest</code>（张量名/形状/偏移）、<code>aliases</code>、<code>attrs</code>。</td>
+<td><code>.../ipc_loader.py:273</code>；<code>.../serial_utils.py:167</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>按句柄重建本地存储</td>
+<td><code>checkpoints</code></td>
+<td><code>rebuild_entries(response[&quot;storages&quot;], device_index)</code> 对每个 <code>StorageEntry</code> 调 <code>rebuild</code>，返回 <code>list[StorageRecord]</code>；CUDA 路径用 <code>rebuild_cuda_tensor</code> 把 IPC handle 变成当前进程可用的 storage。结果是 <code>N</code> 个 storage 记录。</td>
+<td><code>.../ipc_loader.py:291</code>；<code>.../ipc_backends/base.py:39</code>；<code>.../ipc_backends/torch_ipc.py:37</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>切出每个张量的字节窗口</td>
+<td><code>checkpoints</code></td>
+<td><code>_rebuild_storages</code> 用 <code>record_bytes(record, storage[&quot;nbytes&quot;])</code> 从大 storage 里切出 <code>(nbytes,)</code> 的 <code>uint8</code> 视图，再交给 <code>rebuild_tensors</code> 还原成 <code>dict[str, Tensor]</code>；张量形状回到模型参数/缓冲区形状。</td>
+<td><code>.../ipc_loader.py:221</code>；<code>.../ipc_backends/base.py:33</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>把张量装回模型</td>
+<td><code>decoder/head</code></td>
+<td><code>_build_model</code> 调 <code>build_model_from_processed_weights(...)</code>，用 <code>tensors</code>、<code>manifest</code>、<code>aliases</code>、<code>attrs</code> 在 meta device 上装配 <code>nn.Module</code>；名字、形状、共享关系都恢复。</td>
+<td><code>.../ipc_loader.py:202</code> 和 <code>:210</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>调用方拿到可服务模型</td>
+<td><code>decoder/head</code></td>
+<td><code>load_model</code> 返回 <code>model</code>，日志按 <code>len(state.manifest[&quot;tensors&quot;])</code> 报告映射了多少张量；引擎后续用这个模型服务用户请求。</td>
+<td><code>.../ipc_loader.py:194</code> 和 <code>:200</code></td>
+</tr>
+</tbody>
+</table>
+<p>这段追踪说明，ML 推理系统并不是“用户输入一路喂进一个大函数”；至少在这段权重缓存管线里，控制面和数据面是分开的：先用很小的 <code>WeightCacheKey</code> 和 manifest 确认“要哪一箱权重”，再通过 IPC 句柄引用大块显存，避免把权重复制一遍。对产品来说，这意味着引擎重启或扩容时少读磁盘、少拷贝权重，启动更快；代价是协议、权限、版本指纹和生命周期管理都变成关键 plumbing。</p>
+
+</body>
+</html>

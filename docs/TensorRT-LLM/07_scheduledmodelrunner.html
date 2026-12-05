@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScheduledModelRunner</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: ScheduledModelRunner</h1>
+<p>先看一个真实的 decode 步骤。</p>
+<p>调度器这一轮挑出了 64 条请求：其中 58 条是「上次生成完了，再来一个 token」的纯解码，3 条是 beam search 的 beam 分支，1 条开了 guided decoding，还有 2 条是刚排队排到的长 prompt，需要做 prefill。它们的 prompt 长度从 12 到 8000 不等，KV cache 分散在几百个 page 里，采样参数各不相同。</p>
+<p>可是模型只接受一份 packed 输入——一张 <code>input_ids</code>、一份 <code>position_ids</code>、一套 attention metadata。<strong>谁负责把这一堆长相完全不同的请求，揉成一次 GPU 前向？</strong></p>
+<p><code>ModelEngine</code> 不管这件事。第 6 章讲过，<a href="06_modelengine.html">ModelEngine</a> 是发动机总成，它负责装好发动机、规划 CUDA graph、管理生命周期。真正每次踩下油门、把工单变成实际计算的那双手，是 <code>ScheduledModelRunner</code>。</p>
+<p>它像装配线上的一名工人：拿到排好序的工单之后，按固定流程完成本批次的模型前向计算。工单的排序不是它排的（那是 <a href="05_waitingqueue.html">WaitingQueue</a> 的事），发动机不是它装的（那是 <a href="06_modelengine.html">ModelEngine</a> 的事），但「这一批次怎么夹、怎么送、怎么取回成品」，全在它手上。</p>
+<h2>它在链路里的位置</h2>
+<p>把前几章的链路图补齐：</p>
+<pre><code>LLM  →  GenerationExecutor  →  PyExecutor  →  ModelEngine  →  ScheduledModelRunner  →  Model
+              (接单)            (调度循环)      (装配)          (执行本批次)              (权重)
+</code></pre>
+<p><code>ModelEngine</code> 在装配阶段把这个位置留成了一个接口字段。在 <code>tensorrt_llm/_torch/pyexecutor/model_engine.py:71</code> 可以看到它导入的东西：</p>
+<pre><code class="language-python">from .engine.runners.interface import ModelRunner, ScheduledInputs, ScheduledModelRunner
+</code></pre>
+<p>注意这一行同时导入了<strong>抽象基类</strong>和<strong>输入结构</strong>：这暗示了本章的全部内容——<code>ScheduledModelRunner</code> 是一份契约，<code>ScheduledInputs</code> 是这份契约的输入格式。</p>
+<p><code>ModelEngine</code> 自己并不调用具体的 <code>DecoderRunner</code>，它通过一个工厂来解析：</p>
+<pre><code class="language-python">from .engine.runners import resolve_runner_type   # model_engine.py:66
+</code></pre>
+<p>（<code>resolve_runner_type</code> 的具体判定逻辑不在本章视野内，按模型能力选择 decoder / encoder / encoder-decoder 三种实现，标「待核」。）这里你只需要记住：<strong>引擎持有的是一个 <code>ModelRunner</code> 接口，而不是任何具体 runner</strong>。这就是为什么 <code>DecoderRunner</code>（解码生成）、<code>EncoderDecoderRunner</code>（编码器-解码器模型）能共用同一套引擎代码。</p>
+<h2>不变与每步：三样东西的分工</h2>
+<p>读这套接口最省力的方式，是先回答一个问题：<strong>哪些东西在构造时定死，哪些每步都在变？</strong></p>
+<p>答案是三档：</p>
+<table>
+<thead>
+<tr>
+<th>生命期</th>
+<th>类型</th>
+<th>存在哪</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>整个 runner 生命周期</td>
+<td><code>RunnerConfig</code></td>
+<td>构造参数，字段只读</td>
+</tr>
+<tr>
+<td>一次 forward</td>
+<td><code>ScheduledInputs</code></td>
+<td>每步新建的 frozen dataclass</td>
+</tr>
+<tr>
+<td>一次 forward 的中间产物</td>
+<td><code>PreparedInputs</code></td>
+<td>准备阶段产出，可能被 graph 复用</td>
+</tr>
+</tbody>
+</table>
+<p>先看最固定的那一档。</p>
+<h3>RunnerConfig：一次定终身</h3>
+<p>打开 <code>tensorrt_llm/_torch/pyexecutor/engine/runners/interface.py:80</code>：</p>
+<pre><code class="language-python">@dataclass(frozen=True)
+class RunnerConfig:
+    &quot;&quot;&quot;Immutable settings shared by encoder and decoder runners.&quot;&quot;&quot;
+    max_batch_size: int
+    max_num_tokens: int
+    max_seq_len: int
+    max_beam_width: int
+    without_logits: bool
+    attention_backend: type[AttentionBackend]
+</code></pre>
+<p>六个字段全是容量或形状的上限。这些值的源头是第 1 章的 <a href="01_llmargs.html">LlmArgs</a>——<code>max_batch_size</code>、<code>max_num_tokens</code>、<code>max_seq_len</code> 在进程启动时被解析出来，一路传到 runner 的构造参数里。</p>
+<p><code>frozen=True</code> 不是装饰，而是承诺：<strong>runner 内部的缓冲区、CUDA graph 的形状、attention backend 的选择，都建立在「这些上限不会变」之上</strong>。如果你在运行时把 <code>max_num_tokens</code> 改大，之前按老形状捕获的 graph 全部作废。想改？只能重建 runner。</p>
+<p><code>without_logits</code> 值得一提。它是个开关：当调用方明确不需要 logits 时（比如只看采样出来的 token、或者采样已经在图里完成了），runner 可以省掉 LM head 的 vocab gather 和一次 D2H 拷贝。这是一个纯粹的容量规划决定，所以放在这一档，而不是每步传一次。</p>
+<h3>ScheduledInputs：每步都变的那些</h3>
+<p>翻到同一个文件的第 57 行：</p>
+<pre><code class="language-python">@dataclass(frozen=True)
+class ScheduledInputs:
+    &quot;&quot;&quot;Inputs for one scheduled forward; batch and tensors are borrowed.&quot;&quot;&quot;
+    batch: ScheduledRequests
+    new_tensors_device: SampleStateTensors | None = None
+    cache_indirection_buffer: torch.Tensor | None = None
+    gather_context_logits: bool = False
+    enable_spec_decode: bool = False
+    runtime_draft_len: int = 0
+    inputs_staged: torch.cuda.Event | None = None
+</code></pre>
+<p>七个字段，可以分成三组理解：</p>
+<p><strong>第一组：工单本身。</strong> <code>batch</code> 是一个 <code>ScheduledRequests</code>，也就是调度器刚刚挑出来的这批请求。里面既有纯解码的请求，也可能有 context 阶段的请求（还记得开场那个混合 batch 吗？就在这里）。它的类型来自 <code>tensorrt_llm/_torch/pyexecutor/scheduler</code>，是调度器的输出。</p>
+<p><strong>第二组：本批次的行为开关。</strong> <code>gather_context_logits</code> 决定要不要把 prefill 阶段的 logits 也收集上来（对应用户传入的 <code>return_context_logits</code>，见第 2 章的 <a href="02_samplingparams.html">SamplingParams</a>）。<code>enable_spec_decode</code> 和 <code>runtime_draft_len</code> 则是投机解码的开关与宽度——注意它们是<strong>每步</strong>的，因为同一条请求在不同步可能用不同的 draft 长度。</p>
+<p><strong>第三组：内存所有权。</strong> <code>new_tensors_device</code> 和 <code>cache_indirection_buffer</code> 是采样器要用的设备侧缓冲区，由调用方传进来，runner 只是借用。文档里那句 <em>batch and tensors are borrowed</em> 是关键：<strong>runner 不拥有这些内存，也不负责释放它们</strong>。</p>
+<p><code>inputs_staged: torch.cuda.Event</code> 是最不显眼、也最精妙的一个字段。它的用途写在文档字符串里（<code>interface.py:64-67</code>）：</p>
+<blockquote>
+<p>让调用方可以重叠两次 forward。如果 runner 跨调用复用了 host 侧的 staging 内存，它会在自己的流消费完那块内存后，把 event 记录到流上；调用方在启动下一次 forward 之前先等这个 event，然后第二次 forward 就可以在第一次还在执行时开始了。</p>
+</blockquote>
+<p>换句话说，这是一个<strong>握手信物</strong>。没有它，runner 复用 staging 缓冲就必然踩到上一次还没拷完的数据；有了它，CPU 可以在 GPU 闲着的时候提前把下一批活干完。</p>
+<h3>返回值：一个 dict 的约定</h3>
+<p><code>ScheduledModelRunner.forward</code> 的签名在 <code>interface.py:113</code>：</p>
+<pre><code class="language-python">@abstractmethod
+def forward(
+    self,
+    inputs: ScheduledInputs,
+    *,
+    resource_manager: ResourceManager,
+    is_dummy: bool = False,
+) -&gt; dict[str, Any]:
+</code></pre>
+<p>返回 <code>dict[str, Any]</code> 而不是 <code>torch.Tensor</code>，是为了<strong>可扩展</strong>。文档里说明：返回值里可以有选择地带上 <code>runtime_draft_len</code>，用于更新下一步的 draft 长度；如果省略这个 key，就保持 <code>ScheduledInputs</code> 里传进来的长度不变。</p>
+<p>这是一个有点松的契约：类型系统帮不了你，key 拼错要到运行时才发现。但它换来的是新增输出类型时不用改接口——代价后面在「设计取舍」里细说。</p>
+<p><code>is_dummy=True</code> 是另一个信号：这次 forward 不是真实请求，而是 warmup 或显存 profiling。为什么要区分？因为 dummy 走的是 <code>DummyRequestFactory</code> 造出来的假请求（<code>decoder/runner.py</code> 里从 <code>.dummy_requests</code> 导入），形状对但内容无意义，某些副作用（比如统计上报、KV cache 状态更新）必须跳过。</p>
+<h2>warmup 与 forward：两条腿走路</h2>
+<p><code>ScheduledModelRunner</code> 这个类本身非常短。在 <code>interface.py:106</code> 之后，它只声明了两件事：</p>
+<pre><code class="language-python">class ScheduledModelRunner(ModelRunner):
+    &quot;&quot;&quot;Execute scheduled requests with explicit runtime dependencies.&quot;&quot;&quot;
+
+    def warmup(self, resource_manager: ResourceManager) -&gt; None:
+        &quot;&quot;&quot;Prepare execution, including optional graph capture, when needed.&quot;&quot;&quot;
+
+    @abstractmethod
+    def forward(self, inputs, *, resource_manager, is_dummy=False): ...
+</code></pre>
+<p><code>warmup</code> <strong>不是</strong> abstractmethod，默认实现是空的。<code>forward</code> 是。这个不对称本身就是设计声明：</p>
+<ul>
+<li><code>forward</code> 是必需的，没有它就不是 runner；</li>
+<li><code>warmup</code> 是可选的，一个纯 eager 的 runner 什么都不用做。</li>
+</ul>
+<p>那 warmup 到底做什么？答案在 <code>DecoderRunner</code> 里。它需要在真正接单之前把 CUDA graph 捕获好、把 attention backend 的 kernel JIT 编译好、把 MoE 的 workspace 分配好。这些动作都依赖 <code>resource_manager</code> 里的实体资源——KV cache 的显存块、MoE 的 workspace。所以 <code>warmup</code> 必须<strong>在资源就位之后</strong>调用，这就是为什么它把 <code>resource_manager</code> 作为参数收进来，而不是从构造函数里拿。</p>
+<p>顺带一提父类 <code>ModelRunner</code> 上的两个钩子（<code>interface.py:94</code> 和 <code>interface.py:102</code>）：</p>
+<pre><code class="language-python">def release_graphs(self, *, release_nccl_window_owners: bool = True) -&gt; None: ...
+def wait_for_input_copy(self) -&gt; None: ...
+</code></pre>
+<p><code>release_graphs</code> 的文档说得很清楚：调用方必须先停止执行并同步所有在途工作，然后才能调用它。它的目的是<strong>在资源被替换之前释放捕获的图</strong>，同时保留模型权重与编译/autotune 状态，好让新的资源到位后能再 warmup 一次。这是给 refit（换权重）和 KV cache 重配这类场景准备的。</p>
+<p><code>wait_for_input_copy</code> 是 <code>inputs_staged</code> 的另一半：如果 runner 自己拥有异步拷贝，复用 host 输入前必须等。</p>
+<h2>DecoderRunner：装配线上的那位工人</h2>
+<p>现在看具体实现。打开 <code>tensorrt_llm/_torch/pyexecutor/engine/runners/decoder/runner.py:175</code>：</p>
+<pre><code class="language-python">class DecoderRunner(ScheduledModelRunner):
+    &quot;&quot;&quot;Run scheduled decoder generation with its own buffers, graphs and metadata.&quot;&quot;&quot;
+</code></pre>
+<p>文档说「with its own buffers, graphs and metadata」——这三样正好对应装配线工人的三件装备：<strong>夹具、检具、工艺卡</strong>。</p>
+<p>紧接着的类属性（<code>runner.py:178</code> 起）暴露了这个工人的可选能力：</p>
+<pre><code class="language-python">runtime_hooks: RuntimeHooks = DEFAULT_RUNTIME_HOOKS
+_h2d_cache: H2DSkipCache | None = None
+_step_pack: StepInputPack | None = None
+copy_plan: CopyPlan = CopyPlan()
+_copier: DeviceCopier | None = None
+keep_greedy_only_outputs = True
+</code></pre>
+<p>这五个字段默认全是「关」或「空」，全由<strong>模型自己声明</strong>开启：</p>
+<ul>
+<li><code>runtime_hooks</code> 是模型选择加入的 step-loop 行为集合，默认是 <code>DEFAULT_RUNTIME_HOOKS</code>；</li>
+<li><code>_h2d_cache</code> 是 H2D（host→device）跳过缓存，只在 <code>runtime_hooks.skip_unchanged_h2d</code> 为真时构造；</li>
+<li><code>_step_pack</code> 是 step input 打包器，只在 <code>runtime_hooks.pack_step_inputs</code> 为真时构造；</li>
+<li><code>copy_plan</code> 是模型声明的拷贝计划，空计划时 <code>_copier</code> 保持 <code>None</code>。</li>
+</ul>
+<p>这不是巧合，而是这套接口的一个隐藏原则：<strong>同一个抽象，不同的模型可以选择性地打开不同的快路径，契约本身不变</strong>。对 <code>ScheduledModelRunner</code> 来说，调用方永远只看到 <code>forward(inputs, resource_manager=..., is_dummy=...)</code>，它不知道里面走的是 CUDA graph 还是 eager、是打包上传还是逐项拷贝。</p>
+<p>这里还有一个值得注意的守卫函数（<code>runner.py:162</code>）：</p>
+<pre><code class="language-python">def check_one_copy_path(model, plan, hooks) -&gt; None:
+    if plan and (hooks.pack_step_inputs or hooks.skip_unchanged_h2d):
+        raise ValueError(...)
+</code></pre>
+<p>它的意思是：一个模型可以声明「我把这一步的拷贝整体挪到了 copy plan」，也可以声明「我要用 step-input pack 或 skip cache」，但<strong>不能两个都要</strong>。两者的语义在同一个 step 内会打架。这种「在构造期就失败」的做法，比运行到一半才发现数据不对要便宜得多。</p>
+<h2>一次 forward 的完整时序</h2>
+<p>把上面的零件串起来。下面是引擎这一侧发起一次 forward 的时序（简化，省略了 graph 内部的细节）：</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as PyExecutor
+    participant R as DecoderRunner
+    participant M as ResourceManager
+    participant N as Model
+    E->>R: Submit the scheduled batch for this step
+    R->>M: Ask for KV cache pages and attention metadata
+    M-->>R: Hand back borrowed buffers
+    R->>R: Prepare inputs and choose graph or eager path
+    R->>N: Run the model forward for this batch
+    N-->>R: Return logits or in graph sampled tokens
+    R-->>E: Return outputs and optional runtime draft length
+</pre>
+<p>三个细节值得停下来看：</p>
+<p><strong>第一，「choose graph or eager path」是个真实的分支。</strong> 不是每个 batch 都能走 CUDA graph——形状没被捕获过、或者这条请求被标记为 per-request prefill graph 不适用，就会掉回 eager。这是性能上最常见的意外：压测时吞吐很好，一上真实流量就跑不满，因为流量里总有些形状没被捕获。</p>
+<p><strong>第二，<code>ResourceManager</code> 在箭头上是双向的。</strong> runner 向它要 KV cache 的 page、要 attention metadata 的缓冲区，但它不拥有这些资源。资源的所有者是 <code>ModelEngine</code>，具体由 <a href="09_kvcachemanager.html">KVCacheManager</a> 那一层管理。</p>
+<p><strong>第三，返回值可能不包含 logits。</strong> 如果模型开了 in-graph sampling，或者这条请求只要 greedy token，runner 可以只返回 token 而不返回完整的 vocab 分布——这直接对应 <code>RunnerConfig.without_logits</code> 和 <code>DecoderRunner.keep_greedy_only_outputs</code>。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么要有抽象基类，而不是让 <code>ModelEngine</code> 直接调用 <code>DecoderRunner</code>？</strong></p>
+<p>因为需要三种执行形态：decoder（自回归生成）、encoder（只编码，比如 embedding 或 vision encoder）、encoder-decoder（T5 一类）。它们的输入准备、metadata 结构、输出含义都不一样，但引擎侧希望「一轮调度 → 一次前向」这个循环只有一份代码。抽象基类提供了这个接缝，代价是多了一层间接调用，以及 <code>forward</code> 的签名必须足够泛化——所以它返回 <code>dict</code>，而不是具体的输出类型。<strong>类型安全换扩展性</strong>，这是本接口最明显的取舍。</p>
+<p><strong>为什么 <code>warmup</code> 与 <code>forward</code> 分开，而不是第一次 forward 时自动 warmup？</strong></p>
+<p>CUDA graph 的捕获需要独占 GPU、需要确定的形状、需要跳过随机会失败的路径。把它藏在第一次真实请求里，会让「第一个用户的延迟」变成几秒甚至几十秒，而且失败模式极难诊断（用户看到的是一次超时，日志里是一堆 graph capture 报错）。分离出来之后，warmup 可以在服务就绪探针返回 healthy 之前完成，失败就启动失败——这是正确的失败时机。</p>
+<p>代价是<strong>调用顺序变成了隐式契约</strong>。<code>warmup</code> 必须在资源就位后调用，必须在 <code>forward</code> 之前调用；接口没强制，只能靠文档。如果有人在资源释放后又调了一次 <code>forward</code>，会得到一个很难看的 CUDA 错误，而不是一句清晰的断言。</p>
+<p><strong>为什么 <code>ScheduledInputs</code> 用 borrowed data，而不是拷贝一份？</strong></p>
+<p>因为每步都要拷一遍 batch 元数据，在 64 并发、每秒几十步的场景下就是可观的 CPU 开销。借用避免了这次拷贝，但把责任推给了调用方：<strong>必须保证 GPU 消费完成前这些数据仍然有效</strong>。这就是 <code>inputs_staged</code> 这个 event 存在的理由——它是把「隐式责任」变成「显式握手」的最小机制。</p>
+<p>这个选择的代价在负载高时最明显。如果调用方忘了等这个 event，症状是<strong>偶发的、不可复现的输出错乱</strong>：某一步的 token id 串到了下一步，生成的文本莫名其妙地重复或跳字。这类 bug 在低并发下几乎测不出来。</p>
+<p><strong>为什么返回值是 <code>dict[str, Any]</code> 而不是一个 typed dataclass？</strong></p>
+<p>因为输出种类在持续增加：logits、采样后的 token、context logits、encoder output、<code>runtime_draft_len</code>、各种 profiling 指标。每加一种就改一次抽象基类的签名，会让所有实现和所有调用点同时要改。用 dict 的代价是编译期零保护，只有运行时 KeyError 或者更糟的静默 None。这是一个典型的「框架早期选扩展性、后期付调试成本」的取舍。</p>
+<p><strong>负载下什么会先坏？</strong></p>
+<p>不是算力，是<strong>形状覆盖率</strong>。CUDA graph 按 (batch size, draft length, …) 的元组做 key；真实流量的形状分布是长尾的，一旦某个形状没被捕获，就会静默掉回 eager，那一步的延迟可能是 graph 路径的三到五倍。表现出来就是 P99 延迟抖动，而平均值看起来正常。这也是为什么 <code>DecoderRunner</code> 里有一整套 <code>DecoderCudaGraphs</code> 和 warmup 协议——它们的核心工作就是让捕获的形状集合尽量覆盖真实分布。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>ScheduledModelRunner</code> 和 <code>ModelEngine</code> 的职责边界在哪？</strong></p>
+<p>答：<code>ModelEngine</code> 负责「装配」——解析容量、加载权重、创建 runner、规划并捕获 CUDA graph、在析构时释放显存；<code>ScheduledModelRunner</code> 负责「执行」——把一个已经排好序的 batch 变成一次前向。判断标准很简单：<strong>只发生一次的事情归引擎，每一步都发生的事情归 runner</strong>。权重加载、graph 捕获属于前者；输入打包、metadata 更新、调用模型属于后者。常见错误是把「第一次 forward 时顺便捕获 graph」写进 runner，结果第一个真实请求承担了几十秒的捕获开销。</p>
+<p><strong>Q2：为什么 <code>ScheduledInputs</code> 是 frozen dataclass，里面的 tensor 却是 borrowed？</strong></p>
+<p>答：<code>frozen=True</code> 冻结的是<strong>这个记录的字段引用</strong>，不是它指向的内存。<code>batch</code> 指向调度器持有的请求对象，<code>new_tensors_device</code> 指向采样器分配的缓冲区——runner 保证不改这些字段，但不拥有它们指向的显存。这个组合让「一次 forward 的输入」成为一个不可变的、廉价的描述符，可以安全地传阅、缓存、打日志，而不用深拷贝。代价是生命周期责任外移，需要 <code>inputs_staged</code> 这类机制来协调。</p>
+<p><strong>Q3：<code>warmup</code> 为什么收 <code>resource_manager</code> 参数，而不是在构造函数里保存它？</strong></p>
+<p>答：因为资源的生命周期可能比 runner 短。refit（换权重）或者 KV cache 重配时，<code>ModelEngine</code> 会先 <code>release_graphs()</code> 释放依赖旧资源的图，重建资源，然后再 warmup 一次。如果 runner 在构造时就抓住了 <code>resource_manager</code> 的引用，资源一换它就指向了已释放的对象。把资源作为<strong>每次调用的参数</strong>传进来，强制调用方在正确的时点提供正确的资源。这是一个「依赖注入优先于持有引用」的典型例子。</p>
+<p><strong>Q4：一个模型声明了 <code>copy_plan</code>，又打开了 <code>pack_step_inputs</code>，会发生什么？为什么？</strong></p>
+<p>答：<code>check_one_copy_path</code> 在构造 runner 时直接抛 <code>ValueError</code>（<code>decoder/runner.py:162</code>）。原因不是性能，是语义冲突：copy plan 表达的是「这一步所有的 host→device 拷贝由我整体编排，包含合并、屏障、最终 flush」；step-input pack 表达的是「这一步的拷贝由打包器逐项发起」。两条路径都想当唯一的拷贝编排者，同时开启会导致某些拷贝被执行两次或顺序错乱。选在构造期失败，是因为这类错误的运行时表现是数据错乱，极难定位。</p>
+<p><strong>Q5：为什么 <code>forward</code> 返回 <code>dict</code> 而不是 typed 对象？如果让你改，你会怎么改？</strong></p>
+<p>答：历史原因是输出种类在演进中不断增加（logits、token、context logits、encoder output、draft length、profiling）。typed 对象每次扩展都要改基类签名，波及所有实现。但 <code>dict</code> 的代价是 key 拼写错误要到运行时才暴露。如果重做，比较务实的方案是保留 <code>dict</code> 作为底层，但在基类上提供 typed 的访问器（例如 <code>outputs.runtime_draft_len</code> 属性，内部读 dict 并带默认值），这样既保住扩展性，也把最常用的几个 key 收进类型检查。<strong>常见错误答案是「改成 dataclass 就行」——那只是把问题从调用方挪到了所有实现的返回语句上，没有解决扩展性问题。</strong></p>
+<h2>下一章</h2>
+<p>现在你知道一个 batch 是怎么被 runner 变成一次前向的了。但还有一个黑盒没打开：runner 在调用模型之前，需要准备一大堆「这次 attention 该怎么算」的信息——哪些 token 属于哪条请求、每条序列的 KV 有多长、page table 怎么寻址、用了哪种 mask。这些信息不属于 runner，也不属于模型，它们被打包成一个独立的对象在两者之间传递。</p>
+<p>那个对象就是 <code>AttentionMetadata</code>。下一章我们会看到，为什么这套框架要把「怎么算 attention」的全部描述从模型里剥离出来，以及当 batch 从 1 条变到 64 条、从纯 decode 变成 decode+prefill 混合时，这个描述符是如何被增量更新的。</p>
+<p>→ <a href="08_attentionmetadata.html">AttentionMetadata</a></p>
+<nav class="bottom"><span><a href="06_modelengine.html">← ModelEngine</a></span><span><a href="08_attentionmetadata.html">AttentionMetadata →</a></span></nav>
+</body>
+</html>

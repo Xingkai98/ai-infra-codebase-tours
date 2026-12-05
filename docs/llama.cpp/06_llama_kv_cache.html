@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama_kv_cache</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 6: llama_kv_cache</h1>
+<p>你在一个 8 GB 显存的机器上跑 Qwen3-8B，贴进去一篇 3000 字的文档，按下回车。第一个 token 用了 1.2 秒，后面每个 token 只用了 40 毫秒。</p>
+<p>奇怪的地方在这里：生成第 500 个 token 时，模型理论上要&quot;看见&quot;前面 3500 个 token，才能决定下一个词。如果每生成一个 token 都把 3500 个 token 重新过一遍 36 层 Transformer，那第 500 步应该和第 1 步一样慢。但它没有——它稳定地保持 40 毫秒。</p>
+<p>省下来的时间，全靠本章的主角 <strong><code>llama_kv_cache</code></strong>。它把每一步算出来的 Key 和 Value 存起来，下一步直接查表，只算新来的那一个 token。</p>
+<p>第 5 章《<a href="05_llama_batch.html">llama_batch</a>》讲了&quot;这次要处理哪些 token&quot;怎么打包；本章讲这些 token 算完之后，它们的历史怎么被记住。</p>
+<blockquote>
+<p>本章的 <code>path:line</code> 基于当前仓库快照，行号会随重构漂移，函数名和文件名才是稳定锚点。</p>
+</blockquote>
+<h2>6.1 为什么是 K/V，不是 Q</h2>
+<p>先把注意力的公式摆出来（简化版，忽略 scaling 和多头）：</p>
+<pre><code>attn = softmax(Q · Kᵀ) · V
+</code></pre>
+<p>对当前这一个新的 token 来说：</p>
+<ul>
+<li><strong>Q</strong>（query）是&quot;我想找什么&quot;，它只属于当前这个 token，用完就扔，不需要存。</li>
+<li><strong>K</strong>（key）是&quot;我是谁、我能被谁找到&quot;，历史 token 的 K 会被后面每一个新 token 反复查询。</li>
+<li><strong>V</strong>（value）是&quot;如果被找到，我贡献什么内容&quot;，同样会被反复读取。</li>
+</ul>
+<p>打个比方：KV cache 像一本<strong>会议记录本</strong>。Q 是你此刻提的问题，问完就过去了；K 是每个人胸前的名牌（&quot;我是财务&quot;、&quot;我是法务&quot;），V 是他们说过的话。新问题进来时，你翻名牌找人、读他们说过的话，而不是把整场会议重开一遍。</p>
+<p>所以 <code>llama_kv_cache</code> 只存 K 和 V。</p>
+<h2>6.2 它在流水线上的位置</h2>
+<p><code>llama_context</code> 持有一个 <code>llama_memory_ptr memory</code>，见 <code>src/llama-context.h</code>。这个 <code>memory</code> 的接口定义在 <code>src/llama-memory.h:104</code>：</p>
+<pre><code class="language-cpp">struct llama_memory_i {
+    virtual llama_memory_context_ptr init_batch(
+            llama_batch_allocr &amp; balloc,
+            uint32_t n_ubatch,
+            bool embd_all) = 0;
+    virtual llama_memory_context_ptr init_full() = 0;
+    virtual llama_memory_context_ptr init_update(llama_context * lctx, bool optimize) = 0;
+    ...
+};
+</code></pre>
+<p>注意这里的设计：<strong>KV cache 不是唯一的一种 memory</strong>。Recurrent 模型（Mamba、RWKV）用的是 <code>llama_memory_recurrent</code>，混合模型用 <code>llama_memory_hybrid</code>。它们都实现同一个 <code>llama_memory_i</code> 接口，所以 <code>llama_context</code> 不需要知道底下到底是哪种记忆。</p>
+<p><code>llama_kv_cache</code> 是这个接口最经典的实现，声明在 <code>src/llama-kv-cache.h:20</code>。它的构造函数参数有 16 个（<code>src/llama-kv-cache.h:99</code>），扫一眼就知道它要操心什么：</p>
+<pre><code class="language-cpp">llama_kv_cache(
+        const llama_model &amp; model,
+                     bool   no_alloc,
+      const llama_hparams &amp; hparams,
+                ggml_type   type_k,      // K 存成什么精度
+                ggml_type   type_v,      // V 存成什么精度
+                     bool   v_trans,     // V 是否转置布局
+                     bool   offload,     // 是否放到 GPU
+                     bool   unified,     // 多序列共用一段 cell 池
+                 uint32_t   kv_size,     // 总容量，单位是 cell
+                 uint32_t   n_seq_max,   // 最多几条并发序列
+                 uint32_t   n_swa,       // 滑动窗口大小，0 表示不滑
+                 ...
+</code></pre>
+<p><code>kv_size</code> 通常就等于 <code>n_ctx</code>（上下文长度）。这个值在你 <code>llama_context_default_params()</code> 里设成 4096 时，就已经决定了后面所有内存分配的规模。</p>
+<h2>6.3 内存长什么样：一层一个张量，里面是一排排格子</h2>
+<p>不要想成&quot;一个巨大的表&quot;。真实布局是<strong>每层两份张量</strong>：</p>
+<pre><code>layers[0].k : [n_embd_head_k, n_head_kv, kv_size]
+layers[0].v : [n_embd_head_v, n_head_v,  kv_size]
+layers[1].k : ...
+layers[1].v : ...
+</code></pre>
+<p>第三维 <code>kv_size</code> 就是<strong>格子数</strong>（cell）。每个格子存一个 token 在某一层、某一个 KV head 上的整个向量。</p>
+<p>为什么按层分开而不是堆成一个大张量？因为每层计算时需要的是<strong>那一层的</strong> K/V 视图，如果全堆在一起，每次都要算偏移、做 view，图里多出一堆 reshape 节点。按层分开后，<code>layers[il].k</code> 直接就是指针，图构建时零成本。</p>
+<p>算一下体积。Qwen3-8B 这类配置：36 层、8 个 KV head（GQA）、head dim 128、K/V 用 f16：</p>
+<pre><code>每 token 每层的 K+V = 2 × 8 × 128 × 2 字节 = 4096 字节
+36 层 → 每 token 约 144 KiB
+4096 上下文 → 约 576 MiB
+</code></pre>
+<p>这 576 MiB 在 <code>llama_context</code> 创建时<strong>一次性分配</strong>，之后不再增长。这个决定后面会详细讨论，它既是 llama.cpp 简单可靠的来源，也是它不够灵活的来源。</p>
+<h2>6.4 三个动作：找格子、写格子、读格子</h2>
+<p>一次 <code>llama_decode</code> 里，KV cache 参与三个动作。核心 API 都在 <code>src/llama-kv-cache.h</code> 的 preparation API 段：</p>
+<pre><code class="language-cpp">slot_info_vec_t prepare(const std::vector&lt;llama_ubatch&gt; &amp; ubatches);  // 找位置
+void apply_ubatch(const slot_info &amp; sinfo, const llama_ubatch &amp; ubatch); // 占位
+ggml_tensor * cpy_k(ggml_context * ctx, ggml_tensor * k_cur,
+                    ggml_tensor * k_idxs, int32_t il,
+                    const slot_info &amp; sinfo) const;                   // 写
+</code></pre>
+<p><strong>第一步：<code>prepare</code>（<code>src/llama-kv-cache.h:223</code>）</strong>。它拿到一串 ubatch（第 5 章讲过，一个大 batch 会被切成若干 ubatch），为每一个跑 <code>find_slot</code>（<code>src/llama-kv-cache.h:230</code>），问一个问题：&quot;这批 token 在该序列的上下文里，应该放进哪几个格子？&quot;</p>
+<p><strong>第二步：<code>apply_ubatch</code>（<code>src/llama-kv-cache.h:233</code>）</strong>。它把格子的占用状态记下来——哪些格子现在归哪个 <code>seq_id</code>、存的是哪个 <code>pos</code>。这一步只动元数据（<code>llama_kv_cells</code>），不动 K/V 数据本身。</p>
+<p><strong>第三步：<code>cpy_k</code> / <code>cpy_v</code>（<code>src/llama-kv-cache.h:214</code>）</strong>。在图里生成一个 <code>ggml_set_rows</code> 之类的写操作，把当前算出来的 <code>k_cur</code>（形状 <code>[n_embd_head_k, n_head_k, n_tokens]</code>）按 <code>k_idxs</code> 指定的目标格子散写进去。</p>
+<p>读的一侧对应 <code>get_k</code> / <code>get_v</code>（<code>src/llama-kv-cache.h:207</code>）：</p>
+<pre><code class="language-cpp">ggml_tensor * get_k(ggml_context * ctx, int32_t il,
+                    uint32_t n_kv, const slot_info &amp; sinfo) const;
+</code></pre>
+<p>它返回的是<strong>整个 cache 的一个视图</strong>，形状大致是 <code>[n_embd_head_k, n_head_k, n_kv]</code>。这个视图不做任何拷贝——它就是那块显存本身。后续的 flash attention 会直接在这个视图上做矩阵乘。</p>
+<h2>6.5 一次 decode 的完整流程</h2>
+<pre class="mermaid">sequenceDiagram
+    participant B as Batch
+    participant C as Context
+    participant K as KV Cache
+    participant G as Graph
+    participant S as Scheduler
+
+    B->>C: submit tokens with sequence ids and positions
+    C->>K: prepare ubatches and locate free cells
+    K-->>C: slot info for every ubatch
+    C->>G: build graph that reads cache and writes new rows
+    G->>S: compute attention over stored cells
+    S-->>C: logits for the requested output rows
+    C->>K: apply ubatch and mark the cells as occupied
+</pre>
+<p>这张图里有两个容易忽略的细节。</p>
+<p><strong>细节一：读和写发生在同一次图计算里。</strong> 新 token 的 K/V 先被写进 cache，然后 flash attention 在包含新 token 的<strong>完整视图</strong>上做注意力。这就是为什么 <code>cpy_k</code> 和 <code>get_k</code> 都接受同一个 <code>il</code>——它们操作的是同一块显存。</p>
+<p><strong>细节二：<code>apply_ubatch</code> 在计算之后。</strong> 如果图计算失败（比如显存不够、用户 abort），格子还没被标记占用，状态是一致的。这个&quot;先算后提交&quot;的顺序，和数据库事务是一个思路。</p>
+<p>图那一侧怎么接上？看 <code>src/models/llama.cpp:119</code>：</p>
+<pre><code class="language-cpp">inp_attn_type * inp_attn = nullptr;
+if constexpr (embed) {
+    inp_attn = build_attn_inp_no_cache();
+} else {
+    inp_attn = build_attn_inp_kv();   // ← decode 走这条
+}
+</code></pre>
+<p><code>build_attn_inp_kv()</code> 产出的对象是 <code>llm_graph_input_attn_kv</code>，它带着 <code>self_k_idxs</code> / <code>self_v_idxs</code>（这次要写哪些格子）和 <code>self_attn_mask</code>（哪些格子可见）。最后在 <code>src/models/llama.cpp:156</code> 交给 <code>build_attn</code>：</p>
+<pre><code class="language-cpp">cur = build_attn(inp_attn,
+        model.layers[il].wo, model.layers[il].wo_b,
+        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+</code></pre>
+<p><code>build_attn</code> 内部看到 <code>inp_attn</code> 是带 cache 的类型，就会走 <code>get_k</code> / <code>get_v</code> / <code>cpy_k</code> / <code>cpy_v</code> 那条路径。具体怎么把这些拼成一张图，是第 7 章《<a href="07_llm_graph_context.html">llm_graph_context</a>》的内容。</p>
+<h2>6.6 前缀复用：为什么第一条消息慢，第二条快</h2>
+<p>你在同一个对话里问第二句话，它不会从零开始。因为上一次的 prompt 的 K/V 还在 cache 里。</p>
+<p>怎么找到这批 token 能放进去的位置？<code>find_slot</code> 干的就是这件事。它从每个 stream 的 <code>v_heads</code>（一个游标）开始扫描格子表，找一段长度为 <code>n_tokens</code> 的连续空位。如果新 prompt 的前 200 个 token 和上次完全相同，它们的 K/V 已经在正确的位置上了——更准确地说，<code>llama-server</code> 会先做一次公共前缀匹配，把重复部分从 batch 里剔除，只喂&quot;新增的那部分&quot;。</p>
+<p>这就是为什么 llama.cpp 在长对话里第二条消息的首 token 延迟（TTFT）会显著低于第一条。</p>
+<p>也解释了那个坑：如果你 echo 了一句&quot;请重新开始&quot;，把序列 <code>seq_rm</code> 掉，cache 里那段就作废了，下次同样的前缀要重算。</p>
+<h2>6.7 多序列：cell 池子怎么分</h2>
+<p><code>llama-server</code> 同时处理 4 个用户请求，就是 4 条 <code>llama_seq_id</code>。它们共享同一个 <code>kv_size</code> 的 cell 池。</p>
+<p>两种策略，由构造函数的 <code>unified</code> 参数决定：</p>
+<ul>
+<li><strong>unified = false（旧式）</strong>：把 <code>kv_size</code> 平均切成 <code>n_seq_max</code> 份，每条序列一块固定区域（一个 &quot;stream&quot;）。互不干扰，但如果只有一条序列在跑，它只能用 1/4 的空间，浪费严重。</li>
+<li><strong>unified = true（默认）</strong>：所有序列共用一个池子，<code>find_slot</code> 动态分配。一条序列能吃掉全部容量，代价是会出现碎片——某条序列释放了中间的格子，但另一个长 prompt 要的连续区间跨不过去。</li>
+</ul>
+<p>碎片问题怎么缓解？<code>find_slot</code> 有一个 <code>cont</code> 参数（<code>src/llama-kv-cache.h:230</code> 的签名里）：要求连续时必须连续，不要求时可以把一个 ubatch 拆到多段不连续的格子里——因为写操作是 <code>set_rows</code>，本来就是散写。</p>
+<h2>6.8 SWA：当模型只看最近 N 个 token</h2>
+<p>Gemma 2/3、GPT-OSS 这类模型用了<strong>滑动窗口注意力</strong>（Sliding Window Attention）：第 i 层（或其中一部分层）只关心最近 <code>n_swa</code> 个 token。旧的 K/V 会被直接丢弃。</p>
+<p>如果给这些层也分配满 <code>n_ctx</code> 的 cache，就白白浪费显存。<code>llama_kv_cache_iswa</code> 解决这个问题，它把模型层分成两拨：</p>
+<pre><code class="language-cpp">const layer_filter_cb filter_base = [&amp;](int32_t il) {
+    if (filter &amp;&amp; !filter(il)) { return false; }
+    return !model.hparams.is_swa(il);      // 全注意力层
+};
+const layer_filter_cb filter_swa = [&amp;](int32_t il) {
+    if (filter &amp;&amp; !filter(il)) { return false; }
+    return  model.hparams.is_swa(il);      // 滑窗层
+};
+</code></pre>
+<p>这段在 <code>src/llama-kv-cache-iswa.cpp:53</code> 附近。然后它建<strong>两个</strong> <code>llama_kv_cache</code>：一个全尺寸（<code>kv_base</code>，<code>src/llama-kv-cache-iswa.cpp:95</code>），一个 SWA 尺寸（<code>kv_swa</code>，<code>src/llama-kv-cache-iswa.cpp:102</code>）。</p>
+<p>SWA 那个的容量公式很能说明问题（<code>src/llama-kv-cache-iswa.cpp:73</code>）：</p>
+<pre><code class="language-cpp">uint32_t size_swa = GGML_PAD(
+    std::min(size_base, hparams.n_swa*(unified ? n_seq_max : 1) + n_ubatch),
+    256);
+</code></pre>
+<p><code>n_swa × n_seq_max</code> 保证每条序列都有自己完整的窗口，<code>+ n_ubatch</code> 是给当前正在写入的这批 token 留余量，<code>GGML_PAD(..., 256)</code> 是性能考虑（对齐到 256 让 GPU kernel 更好写）。</p>
+<p>假设 <code>n_swa = 4096</code>、<code>n_ctx = 32768</code>、32 层里 24 层是 SWA，那 SWA cache 只要 1/8 的大小，省下来的显存相当可观。</p>
+<p>注意它复用了 <code>llama_memory_i</code> 接口：<code>llama_kv_cache_iswa</code> 本身也是一个 <code>llama_memory_i</code>，对 <code>llama_context</code> 来说它就是&quot;一个 memory&quot;，透明地把操作转发给两个子 cache。<code>state_write</code> / <code>seq_rm</code> 之类的方法都要两边各做一次（<code>src/llama-kv-cache-iswa.cpp</code> 里那些一一对应的转发函数）。</p>
+<h2>6.9 状态保存：把记忆写成文件</h2>
+<p><code>llama-server</code> 的 <code>--slot-save-path</code> 可以把一条序列的 KV cache 存成文件，下次直接加载。这就是 <code>state_write</code> / <code>state_read</code>：</p>
+<pre><code class="language-cpp">void state_write(llama_io_write_i &amp; io, llama_seq_id seq_id = -1,
+                 llama_state_seq_flags flags = 0) const override;
+void state_read (llama_io_read_i  &amp; io, llama_seq_id seq_id = -1,
+                 llama_state_seq_flags flags = 0) override;
+</code></pre>
+<p>关键在于：它不存整个 <code>kv_size</code> 大小的张量，只存<strong>这条序列真正占用的格子</strong>。实现里先算出一个 <code>cell_ranges_t</code>（一串 <code>[from, to)</code> 区间），然后只把这些区间里的字节写出去。加载时反向操作：<code>find_slot</code> 找到空位，把字节散写回去。</p>
+<p><code>seq_id = -1</code> 表示存整个 cache（所有序列）。这个对称的分支让&quot;存一条&quot;和&quot;存全部&quot;共用同一套代码。</p>
+<h2>6.10 精度取舍：K/V 也能量化</h2>
+<p><code>type_k</code> / <code>type_v</code> 这两个参数让你用 <code>Q8_0</code>、<code>Q4_0</code> 甚至 <code>Q4_1</code> 存 K/V。512 MiB 的 f16 cache 换成 <code>Q8_0</code> 大约 256 MiB，换成 <code>Q4_0</code> 大约 128 MiB。</p>
+<p>社区经验是：<strong>K 比 V 敏感</strong>。把 V 压到 <code>Q4_0</code> 通常看不出差别，但 K 压到 <code>Q4_0</code> 在长上下文上会明显掉分——因为 K 参与 softmax 的打分，量化误差会被指数放大；V 只是加权求和，误差被平均掉了。</p>
+<p>llama.cpp 里的一个常见配置是 <code>-ctk q8_0 -ctv q4_0</code>。</p>
+<h2>设计取舍</h2>
+<p><strong>一次性预分配 vs 动态增长。</strong> llama.cpp 选择在 <code>llama_context</code> 创建时把整个 <code>kv_size</code> 的 buffer 分配好，永不 realloc。好处巨大：地址稳定，CUDA graph 可以捕获整个 decode 图（第 8 章《<a href="08_ggml_backend_t.html">ggml_backend_t</a>》会讲），不需要每次重捕获；坏处也很明显——<code>n_ctx = 32768</code> 但你只聊了 100 个 token 时，那 32K 的显存也照样占着。vLLM 的 PagedAttention 走的是另一条路：按 block 动态分配，几乎零浪费，代价是引入页表、地址不连续、CUDA graph 捕获变复杂。这是&quot;简单快&quot;和&quot;省显存&quot;之间的经典二选一。</p>
+<p><strong>cell 粒度而不是 token 粒度。</strong> cell 是固定大小的格子，每个格子就是一条 K/V 向量。这让 <code>seq_rm</code>、<code>seq_cp</code>、<code>seq_div</code> 这些序列操作变成纯粹的表操作——改元数据就行，不用搬数据。代价是碎片：一个长 prompt 要 300 个连续格子，池子里有 400 个空格子但被切成两段 200，<code>cont = true</code> 时就得等别人释放。</p>
+<p><strong><code>prepare</code> / <code>apply</code> 两阶段。</strong> 这是为了支持&quot;切 batch&quot;。一个大 batch 可能被切成 5 个 ubatch，如果第一个 ubatch 能放下、第三个放不下，整个请求就要回退。两阶段设计让&quot;占位&quot;和&quot;提交&quot;分离，失败时状态干净。代价是每个 ubatch 都要多存一份 <code>slot_info</code>，在大 batch 下有一点内存和 CPU 开销。</p>
+<p><strong>SWA 用两个独立 cache 而不是一个。</strong> 一个 cache 里混着两种容量，<code>find_slot</code> 逻辑会变得复杂。分开后每个 cache 的代码路径完全一致，只是尺寸不同。代价是 SWA 层的 token 位置要在两边各维护一份，<code>seq_add</code> / <code>seq_div</code> 之类的操作要双写；<code>get_can_shift</code> 也因此要求两边容量相等，否则直接返回 false。</p>
+<p><strong>高并发下的表现。</strong> 当 <code>n_seq_max = 16</code>、每条序列都在写长 prompt 时，<code>find_slot</code> 的 O(kv_size) 扫描会成为热点（尽管有 <code>v_heads</code> 游标加速）。更严重的是碎片：16 条序列交错释放/申请，连续区间会碎得很厉害。这就是为什么 <code>llama-server</code> 在高压下会把 batch 切得更细——<code>init_batch</code> 会先试 <code>split_simple</code>，失败再试 <code>split_equal</code>，就是为了绕开碎片。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：KV cache 到底省了什么？省了多少？</strong></p>
+<p>答：省的是历史 token 的 K/V 投影计算，以及随之而来的注意力量。prefill 阶段处理 n 个 token 是 O(n²) 的注意力，decode 阶段每步只算新 token 的 Q/K/V，注意力变成 O(n)。所以生成第 k 个 token 时，无 cache 要 O(k²)，有 cache 只要 O(k)。第二个数字：Qwen3-8B 配置下每 token 约 144 KiB 的 cache，4096 上下文约 576 MiB。边界：cache 只省计算，不省显存——它是拿显存换算力；而且它依赖&quot;前缀不变&quot;，一旦 <code>seq_rm</code> 或位置重排，这段记忆就作废。</p>
+<blockquote>
+<p>常见错误：只说&quot;省了 K/V 的计算&quot;，忘了注意力矩�阵本身的规模从 O(n²) 降到 O(n)，那才是大头。</p>
+</blockquote>
+<p><strong>Q2：为什么 Q 不缓存，K 和 V 要缓存？</strong></p>
+<p>答：Q 是当前 token 的&quot;提问&quot;，下一个 token 有它自己的 Q，旧 Q 永远不会再被用到。K 是历史 token 的&quot;名牌&quot;，后续每一个新 token 都要跟它做点积；V 是历史 token 的&quot;内容&quot;，被 softmax 权重加权求和。这两个都要被反复读取。数字上，GQA 下 K/V 的 head 数（8）远小于 Q 的 head 数（32），所以缓存 K/V 的开销本来就不大。</p>
+<blockquote>
+<p>常见错误：把&quot;K 和 V 是对称的&quot;当作理所当然，忽略两者量化敏感度不同（K 参与 softmax，误差被指数放大）。</p>
+</blockquote>
+<p><strong>Q3：多序列并发时，KV cache 怎么分配？会有什么问题？</strong></p>
+<p>答：llama.cpp 有两种模式。非 unified 是&quot;平均切块&quot;，每条 <code>seq_id</code> 一块固定区域，简单但利用率低；unified 是&quot;共享池 + 动态找位&quot;，<code>find_slot</code> 从游标开始扫一段足够长的连续空地。问题是碎片：交错释放会产生大量短碎段，长 prompt 找不到连续区间。缓解手段是允许非连续（<code>cont = false</code>，用散写代替连续写）和把 batch 切细。</p>
+<blockquote>
+<p>常见错误：以为可以像 vLLM 那样按需增长。llama.cpp 是预分配的，<code>kv_size</code> 在 context 创建时就定死，超了直接失败。</p>
+</blockquote>
+<p><strong>Q4：什么情况下 KV cache 会失效，要重算？</strong></p>
+<p>答：四种。一，<code>seq_rm(seq_id, p0, p1)</code> 删掉一段，之后的位置全错。二，<code>seq_div</code> 压缩位置（把 pos 除以 d），cache 里的 rope 编码要跟着重算，这是 <code>build_graph_shift</code> 那条路径。三，<code>seq_cp</code> 复制序列后，两条序列的格子不能共享写权限，得真复制。四，位置重排（比如把某条消息插到前面），K 里的 rope 相位就错了，必须重算。</p>
+<blockquote>
+<p>常见错误：以为&quot;cache 命中了就绝对正确&quot;。它命中的前提是 token id 序列 <strong>和</strong> 位置序列都完全一致。</p>
+</blockquote>
+<p><strong>Q5：K/V cache 量化为什么 K 更敏感？</strong></p>
+<p>答：注意力分数是 <code>Q · Kᵀ / √d</code>，然后过 softmax。K 上一点量化误差，会在点积里被乘上 Q 的模长，再进指数函数——指数对输入的扰动极其敏感，错了 0.1 就可能让某个 token 的权重从 5% 变成 15%。V 只是加权求和的系数，误差被平均掉了。所以常见配置是 K 用 <code>Q8_0</code>、V 用 <code>Q4_0</code>。</p>
+<blockquote>
+<p>常见错误：一刀切说&quot;量化都会掉点&quot;。实际上 V 压到 4 bit 在多数任务上几乎无损，K 压到 4 bit 在长上下文检索类任务上会明显退化。</p>
+</blockquote>
+<hr />
+<p>到这里，你已经知道历史 token 的 K/V 存在哪、怎么被找到、怎么被读出来。但还有一个问题没回答：这些 K/V 视图、mask、位置索引，是<strong>谁</strong>把它们拼成一张可以交给 GPU 的计算图的？<code>build_attn</code> 里面到底发生了什么？</p>
+<p>下一章《<a href="07_llm_graph_context.html">llm_graph_context</a>》会拆开这台&quot;图的装配线&quot;。</p>
+<nav class="bottom"><span><a href="05_llama_batch.html">← llama_batch</a></span><span><a href="07_llm_graph_context.html">llm_graph_context →</a></span></nav>
+</body>
+</html>

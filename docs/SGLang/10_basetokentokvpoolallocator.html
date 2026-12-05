@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BaseTokenToKVPoolAllocator</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 10: BaseTokenToKVPoolAllocator</h1>
+<h2>一个开端问题：谁记得哪个车位空着</h2>
+<p>想象一座巨大的地下停车场，有一万个车位。每来一辆车，管理员要给它一个空位；车走了，管理员要把位子收回来；车位快满时，管理员得告诉门口&quot;别再放进来了&quot;，同时通知保洁把长期没人认领的车挪走。</p>
+<p>推理服务器里的 KV cache 就是这样一座停车场。模型每读一个 token，就要把它的 K/V 写进显存里的一个<strong>槽位</strong>（slot）。一个 4000 token 的 prompt 要 4000 个槽位；一个正在逐 token 生成的请求，每步再要 1 个。一个 7B 模型在 A100 上，这个停车场也就几十万个车位。</p>
+<p>如果没人管，会出三种事故：</p>
+<ol>
+<li><strong>两位车停同一个位子</strong>——两个请求拿到同一个 slot，后写的 KV 覆盖先写的，生成结果变成乱码或者别人的内容；</li>
+<li><strong>车位泄漏</strong>——请求结束了但槽位没还，跑几个小时后 <code>available_size</code> 归零，服务假死；</li>
+<li><strong>容量误判</strong>——调度器以为还有空间，放进来一个需要 8000 槽位的请求，<code>alloc</code> 返回空，整个 batch 卡住。</li>
+</ol>
+<p><code>BaseTokenToKVPoolAllocator</code> 就是这位管理员。它不负责&quot;车位长什么样&quot;（那是 <code>KVCache</code> 的事），它只负责三件事：<strong>按需分配、按 id 回收、报告还剩多少</strong>。</p>
+<p>读完本章，你会明白三件事：</p>
+<ol>
+<li>为什么这个管理员的抽象基类有上千行，却只留了三个抽象方法；</li>
+<li><code>TokenToKVPoolAllocator</code> 这个&quot;最朴素的实现&quot;为什么用两个数组而不是一个；</li>
+<li>调度器到底是怎么&quot;问&quot;它要空间的——以及为什么答案可能是&quot;看起来够但其实不够&quot;。</li>
+</ol>
+<hr />
+<h2>一、它到底规定了哪几个动作</h2>
+<p>先看这个抽象基类的头部。它继承自 <code>abc.ABC</code>，位置在 <code>python/sglang/srt/mem_cache/allocator/base.py:34</code>：</p>
+<pre><code class="language-python">class BaseTokenToKVPoolAllocator(abc.ABC):
+    supports_fused_decode_write = False
+    pools_share_memory = False
+    hands_out_virtual_ids = False
+</code></pre>
+<p>这三行不是普通常量，而是<strong>能力开关</strong>。<code>hands_out_virtual_ids = False</code> 的意思是&quot;我发出去的 id 就是显存里的行号&quot;；改成 <code>True</code> 的池子（统一池）发出去的是虚拟 id，得再翻译一次才能落到物理行。上层代码不去 <code>isinstance</code> 判断&quot;你是哪种池子&quot;，只读这个开关——这跟第 7 章 <a href="07_attentionbackend.html">AttentionBackend</a> 里&quot;不同电器插同一个国标插座&quot;是同一个思路。</p>
+<p>真正的<strong>契约</strong>只有三个抽象方法，在文件末尾附近（<code>allocator/base.py</code>，行号待核）：</p>
+<pre><code class="language-python">@abc.abstractmethod
+def clear(self): ...
+@abc.abstractmethod
+def alloc(self, need_size: int): ...
+@abc.abstractmethod
+def free(self, free_index: torch.Tensor): ...
+</code></pre>
+<p>翻译成人话：</p>
+<ul>
+<li><code>clear()</code>：把停车场推倒重建，所有车位重新变空；</li>
+<li><code>alloc(need_size)</code>：给我 <code>need_size</code> 个连号或不连号的空位，<strong>没那么多就返回 <code>None</code></strong>；</li>
+<li><code>free(free_index)</code>：这些 id 的车位我不要了。</li>
+</ul>
+<p>注意 <code>alloc</code> 的失败方式是<strong>返回 <code>None</code>，不是抛异常</strong>。这一点后面「设计取舍」会专门讲——它是整个热路径的关键约定。</p>
+<p>除了这三个，基类还塞了一大堆有默认实现的方法。它们分两类：</p>
+<ul>
+<li><strong>内存搬运类</strong>：<code>get_cpu_copy</code> / <code>load_cpu_copy</code>（把 KV 拷到 CPU 再拷回来）、<code>translate_kv_indices_for_transfer</code>（PD 分离时把 id 翻译成传输引擎认识的地址）。基类里这些直接 <code>raise NotImplementedError()</code>，因为静态池和统一池的搬运方式完全不同。</li>
+<li><strong>容量协商类</strong>：<code>available_size</code>、<code>check_decode_capacity</code>、<code>evict_to_free_tokens</code>、<code>max_new_tokens_for_memory</code>、<code>prealloc_fits</code>……这一大坨是给调度器用的，本章第五节展开。</li>
+</ul>
+<p>还有两个方法值得单独说，因为它们是&quot;这个抽象不只是个接口&quot;的证据：</p>
+<pre><code class="language-python">def alloc_extend(self, *args, **kwargs):
+    raise NotImplementedError(&quot;alloc_extend is only for paged allocator&quot;)
+</code></pre>
+<p><code>alloc_extend</code> / <code>alloc_decode</code> 是<strong>分页分配器</strong>才有的批量分配接口（一次给一整个 prefill batch 分配），基类默认报错。也就是说：这个基类同时托着&quot;一次一个 token 的朴素池&quot;和&quot;一次一整页的分页池&quot;，接口上共存，实现上互不干扰。</p>
+<hr />
+<h2>二、TokenToKVPoolAllocator：最朴素的那一版</h2>
+<p><code>TokenToKVPoolAllocator</code> 在 <code>python/sglang/srt/mem_cache/allocator/token.py:28</code>，只有 70 行左右。它是&quot;一个 token 一个车位&quot;的直球实现，没有任何分页、虚拟 id、窗口池的花活。</p>
+<h3>初始化：从 1 开始的一根数组</h3>
+<pre><code class="language-python">def __init__(self, size, dtype, device, kvcache, need_sort):
+    super().__init__(size, 1, dtype, device, kvcache, need_sort)
+    self.clear()
+</code></pre>
+<p>注意第三个参数是<strong>字面量 <code>1</code></strong>（<code>token.py:39</code>）——这就是 <code>page_size</code>。这个类是&quot;页大小恒为 1&quot;的专用实现。第 9 章的 <a href="09_radixcache.html">RadixCache</a> 会读走这个值当作自己的 <code>logical_page_size</code>，所以这里的 <code>1</code> 会一路影响到前缀缓存的对齐粒度。</p>
+<p><code>clear()</code> 干的事非常朴素（<code>token.py:42</code>）：</p>
+<pre><code class="language-python">def clear(self):
+    # The padded slot 0 is used for writing dummy outputs from padded tokens.
+    self.free_pages = torch.arange(
+        1, self.size + 1, dtype=torch.int64, device=self.device
+    )
+    self.free_group = None
+    self.release_pages = torch.empty((0,), dtype=torch.int64, device=self.device)
+</code></pre>
+<p><code>arange(1, size + 1)</code> 意味着：<strong>车位号从 1 开始，0 号永远不分配</strong>。注释解释了原因——batch 里被 padding 的假 token 也需要一个&quot;写进去扔掉&quot;的位置，0 号就是那个垃圾桶。如果 0 号也能被正经请求用上，某个 padding token 的输出就会踩掉真实 KV。</p>
+<p>这一步把&quot;空闲&quot;表示成一根<strong>升序的 int64 数组</strong>。这一点很重要：后面所有操作都是数组切片和拼接，不是链表、不是位图、不是堆。</p>
+<h3>分配：切片就是分配</h3>
+<pre><code class="language-python">def alloc(self, need_size: int):
+    if self.need_sort and need_size &gt; len(self.free_pages):
+        self.merge_and_sort_free()
+
+    if need_size &gt; len(self.free_pages):
+        return None
+
+    select_index = self.free_pages[:need_size]
+    self.free_pages = self.free_pages[need_size:]
+    return select_index
+</code></pre>
+<p>（<code>token.py:54</code>）</p>
+<p>整个分配逻辑就三句：不够就先整理、还是不够就返回 <code>None</code>、够就切前 <code>need_size</code> 个走。</p>
+<p>这里藏着一个容易看漏的细节：<strong>第一个 <code>if</code> 里的判断只检查 <code>free_pages</code>，不检查 <code>release_pages</code></strong>。也就是说，<code>free_pages</code> 不够但 <code>release_pages</code> 里还有货时，会先触发一次 <code>merge_and_sort_free()</code> 把两个数组合并排序，再继续判断。这个方法的实现在基类里（<code>allocator/base.py</code>，行号待核）：</p>
+<pre><code class="language-python">def merge_and_sort_free(self):
+    if len(self.release_pages) &gt; 0:
+        self.free_pages = torch.cat((self.free_pages, self.release_pages))
+        self.free_pages, _ = torch.sort(self.free_pages)
+        self.release_pages = torch.empty(...)
+</code></pre>
+<p>排序是 O(n log n)。在一个 decode step 上有几十万个元素时，这可不是免费操作——所以它被设计成&quot;能躲就躲&quot;。</p>
+<h3>释放：为什么有两个数组</h3>
+<p>现在看 <code>free</code>（<code>token.py:65</code>）：</p>
+<pre><code class="language-python">def free(self, free_index: torch.Tensor):
+    if free_index.numel() == 0:
+        return
+    if self.free_group is None:
+        if self.need_sort:
+            self.release_pages = torch.cat((self.release_pages, free_index))
+        else:
+            self.free_pages = torch.cat((self.free_pages, free_index))
+    else:
+        self.free_group.append(self._copy_for_free_group(free_index))
+</code></pre>
+<p>关键在于中间那个分支：当 <code>need_sort=True</code> 时，归还的 id 不直接进 <code>free_pages</code>，而是进 <code>release_pages</code>。</p>
+<p>为什么要拆成两个？因为 <code>free_pages</code> 必须是<strong>升序的</strong>，才能用 <code>[:need_size]</code> 这种零成本的切片来分配。而刚归还的 id 是乱序的，直接 <code>cat</code> 上去会破坏有序性。于是设计上分两步走：</p>
+<ul>
+<li><strong>快路径</strong>：新还的先进 <code>release_pages</code>（一个乱序的、只增不减的&quot;待归位&quot;堆）；</li>
+<li><strong>慢路径</strong>：只有当 <code>free_pages</code> 不足以满足本次 <code>alloc</code> 时，才做一次 <code>cat + sort</code>，把 <code>release_pages</code> 消化掉。</li>
+</ul>
+<p>这就像图书馆还书：读者把书扔进还书箱（<code>release_pages</code>），管理员不是每来一本就跑一趟书架，而是等到有人要借书、架上找不到时，才把还书箱整箱搬回去排序上架。</p>
+<p>代价是：<code>available_size()</code> 报出的&quot;空闲总数&quot;是 <code>len(free_pages) + len(release_pages)</code>，这可能<strong>大于</strong> <code>len(free_pages)</code>。所以&quot;总量够&quot;不等于&quot;<code>alloc</code> 立刻能成功&quot;——只是 <code>alloc</code> 自己会兜底去做那次 merge。这个不对称是刻意保留的，后面还会提到。</p>
+<h3><code>available_size</code> 被覆写只为一个乘法</h3>
+<p>基类的版本是（<code>allocator/base.py</code>，行号待核）：</p>
+<pre><code class="language-python">def available_size(self):
+    return (len(self.free_pages) + len(self.release_pages)) * self.page_size
+</code></pre>
+<p>而 <code>TokenToKVPoolAllocator</code> 把它覆写成（<code>token.py:50</code>）：</p>
+<pre><code class="language-python">def available_size(self):
+    # To avoid minor &quot;len(free_pages) * 1&quot; overhead
+    return len(self.free_pages) + len(self.release_pages)
+</code></pre>
+<p>注释直白得可爱：<strong>为了省掉一次乘以 1</strong>。这不是给初学者看的注释，而是给未来的自己看的——它告诉你这个方法在一个 decode step 里会被调用多少次。当 <code>page_size</code> 恒为 1，乘法就是纯浪费。</p>
+<h3><code>free_group</code>：把零碎的归还攒成一次</h3>
+<p>最后一块：<code>free_group</code>。基类里有两个方法（<code>allocator/base.py</code>，行号待核）：</p>
+<pre><code class="language-python">def free_group_begin(self):
+    assert self.free_group is None, &quot;free groups cannot be nested&quot;
+    self.free_group = []
+
+def free_group_end(self):
+    pending, self.free_group = self.free_group, None
+    if pending:
+        self.free(torch.cat(pending))
+</code></pre>
+<p>用法是：<code>free_group_begin()</code> → 中间调无数次 <code>free()</code> → <code>free_group_end()</code>。</p>
+<p>中间那些 <code>free()</code> 不会各自做一次 <code>torch.cat</code>，而是把 tensor 塞进列表；结束时一次性 <code>cat</code> 再 <code>free</code>。因为 <code>torch.cat</code> 每次都要新分配一块显存并拷贝，N 次小 <code>cat</code> 是 O(N²) 的搬运量，而一次大 <code>cat</code> 是 O(N)。</p>
+<p>注意 <code>free()</code> 里进组时调用的是 <code>self._copy_for_free_group(free_index)</code>，它内部是 <code>free_index.clone()</code>。为什么不能直接存引用？因为调用方常常传的是一个<strong>更大的 buffer 的切片</strong>，稍后那个 buffer 会被原地改写；不 clone 的话，你攒了半天，攒到的是一堆被覆盖过的数字。</p>
+<hr />
+<h2>三、基类上那些&quot;我没实现&quot;的能力开关</h2>
+<p><code>BaseTokenToKVPoolAllocator</code> 上有几个类属性，专门用来告诉上层&quot;我能干什么、不能干什么&quot;。它们都不在 <code>TokenToKVPoolAllocator</code> 里被改成 <code>True</code>，所以对本章的主角来说全是 <code>False</code>：</p>
+<table>
+<thead>
+<tr>
+<th>开关</th>
+<th><code>True</code> 的含义</th>
+<th>谁会用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>supports_fused_decode_write</code></td>
+<td><code>alloc_decode</code> 能顺手把 <code>req_to_token</code> 一起写了，省一次 kernel launch</td>
+<td>分页池</td>
+</tr>
+<tr>
+<td><code>pools_share_memory</code></td>
+<td>所有子池从同一块显存切，前缀缓存可以把一次分配的整体需求当一份回收</td>
+<td>统一池</td>
+</tr>
+<tr>
+<td><code>hands_out_virtual_ids</code></td>
+<td>发出去的 id 是虚拟号，要经映射表才落到物理行</td>
+<td>统一池</td>
+</tr>
+<tr>
+<td><code>supports_reuse_guard</code></td>
+<td>释放的页可以等 in-flight 的 KV 写完再给 PD 复用</td>
+<td>PD 分离</td>
+</tr>
+</tbody>
+</table>
+<p>这些开关的存在，让调度器、前缀缓存、PD 传输层都能写&quot;一句代码通吃所有池型&quot;，不用在每个角落写 <code>if isinstance(allocator, XxxAllocator)</code>。第 8 章的 <a href="08_tpmodelworker.html">TpModelWorker</a> 里，<code>get_memory_pool()</code> 直接返回 <code>(req_to_token_pool, token_to_kv_pool_allocator)</code> 这对组合，不做任何类型判断；第 7 章的 <a href="07_attentionbackend.html">AttentionBackend</a> 里，<code>resolve_window_kv_pool</code> 会调 <code>allocator.get_kvcache()</code> 反查池子，也不关心是哪种实现。抽象就是在这两个地方兑现价值的。</p>
+<p>顺带一句：<code>get_kvcache()</code> 在基类里只有一行 <code>return self._kvcache</code>，<code>_kvcache</code> 在 <code>__init__</code> 里就被存下了（<code>allocator/base.py:79</code>）。这就是&quot;管理员手里拿着停车场的地契&quot;。</p>
+<hr />
+<h2>四、一次完整的分配合影</h2>
+<p>把上面的零件串起来，一次典型的 decode step 长这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant S as Scheduler
+    participant A as Allocator
+    participant R as RadixCache
+    participant P as KVPool
+    S->>A: ask how many slots are free
+    A-->>S: report available size
+    S->>R: evict unused prefix nodes
+    R->>A: free the evicted slots
+    S->>A: allocate slots for this batch
+    A-->>S: return slot ids
+    S->>P: write KV into those slots
+</pre>
+<p>四个角色对应四章的内容：<code>Scheduler</code> 的决策依赖第 9 章 <a href="09_radixcache.html">RadixCache</a> 的 <code>lock_ref</code>（哪些节点可以淘汰），<code>Allocator</code> 是本章，<code>KVPool</code> 的写入地址由第 7 章 <a href="07_attentionbackend.html">AttentionBackend</a> 的元数据决定。</p>
+<p>注意第二步和第三步之间那个微妙处：<strong>调度器问了 <code>available_size</code>，但拿到答案后仍然可能 evict</strong>。因为 <code>available_size</code> 只是&quot;现在有多少&quot;，而调度器要判断的是&quot;这次 batch 的 <code>num_tokens</code> 够不够&quot;。这个判断被收进了基类的一个方法里（<code>allocator/base.py</code>，行号待核）：</p>
+<pre><code class="language-python">def check_decode_capacity(self, *, num_tokens, tree_cache,
+                          requests=None, spec_algorithm=None) -&gt; bool:
+    self.evict_to_free_tokens(tree_cache, num_tokens)
+    return self.available_size() &gt;= num_tokens
+</code></pre>
+<p>先 <code>evict_to_free_tokens</code>（让前缀缓存把没锁的节点还回来），再比较。调度器的 retract 循环收敛到的是<strong>同一个判断</strong>——所以这里说&quot;不够&quot;，上层就一定会收缩 batch，而不是等到 <code>alloc</code> 真返回 <code>None</code> 才手忙脚乱。这种&quot;判断和重试用同一个谓词&quot;的设计，是避免&quot;检查时够、分配时不够&quot;竞态的标准手法。</p>
+<hr />
+<h2>五、<code>alloc</code> 返回 <code>None</code> 意味着什么（以及不意味着什么）</h2>
+<p>这是初学者最容易踩的坑，值得单独一节。</p>
+<p><code>alloc</code> 返回 <code>None</code> 表达的是**&quot;按当前这个池子此刻的状态，给不出这么多&quot;<strong>。它</strong>不<strong>表达&quot;系统完蛋了&quot;。所以在调度器眼里，<code>None</code> 是一个</strong>正常的控制流信号**，含义是&quot;这个请求先撤回（retract），把 KV 挪走，稍后再来&quot;。</p>
+<p>与之对照，<code>get_cpu_copy</code> 在基类里是 <code>raise NotImplementedError()</code>——那才是&quot;这个池子根本支持不了这个操作&quot;的硬错误。</p>
+<p>区分这两种失败方式，是理解整个 <code>mem_cache</code> 层的前提：<strong>容量不足是常态，能力缺失是 bug</strong>。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>1. 基类厚、抽象方法少。</strong> 只有 <code>clear</code> / <code>alloc</code> / <code>free</code> 三个抽象方法，其余几十个方法都有默认实现。这样新写一个池型（比如未来的某种分层池）只要实现三个方法就能跑起来，剩下的容量钩子按需覆写。代价是基类文件长到上千行，初学者打开会以为走错了门——里面大部分是&quot;分页池才用得上&quot;的钩子，对本章这个朴素实现全是死代码。另一种选择是把容量钩子拆成独立的 Mixin 或独立服务，但那会让调度器在调用点需要组合多个对象，得不偿失。</p>
+<p><strong>2. <code>alloc</code> 用 <code>None</code> 而不是异常。</strong> 异常在 Python 里开销不低，而 <code>alloc</code> 在 decode 热路径上每步都要调。更重要的是语义：容量不足是可预期、可恢复的，调度器本来就有一条 retract 分支在等这个信号。代价是<strong>调用方必须记得判 <code>None</code></strong>，漏判就会在下游 <code>torch.index_select</code> 处炸出一堆莫名其妙的形状错误。这是典型的&quot;性能换防御性&quot;的选择。</p>
+<p><strong>3. 两个数组 + 延迟排序。</strong> 收益是快路径上 <code>alloc</code> 只是一次切片，O(1)。代价是 <code>available_size()</code> 的语义变成&quot;总量&quot;而非&quot;立即可用量&quot;——这在追查线上问题时非常坑：日志里明明显示还剩 5 万槽位，<code>alloc</code> 却先做了一次排序才成功。设计上用&quot;<code>alloc</code> 自己触发 merge&quot;来兜住这个不一致，但这要求每个新的分配器实现都记得在 <code>alloc</code> 里做同样的兜底。</p>
+<p><strong>4. <code>page_size = 1</code> 的专用实现。</strong> <code>TokenToKVPoolAllocator</code> 完全可以直接用基类的通用逻辑，但它硬编码了 <code>1</code>、覆写了 <code>available_size</code> 去省一次乘法、把 <code>free_page_ids</code> 直接转成 <code>free</code>。这些都是针对&quot;最热路径&quot;的。代价是代码重复（<code>available_size</code> 有两份），以及&quot;改基类忘了改子类&quot;的风险。</p>
+<p><strong>5. 压力下会发生什么。</strong> 高并发 decode 时，每秒可能发生数千次 <code>alloc</code> / <code>free</code>。真正的瓶颈不是切片，而是 <code>torch.cat</code> 的显存分配——这就是 <code>free_group</code> 存在的唯一理由。如果不分组，每次 <code>free</code> 做一次 <code>cat</code>，几万个 token 的一步会产生成几万次小分配，显存碎片和 allocator 锁竞争会直接把吞吐打下来。另一个压力点是 <code>release_pages</code> 无限增长：如果一个负载里 <code>free</code> 远多于 <code>alloc</code>（比如大批请求同时结束），<code>release_pages</code> 会堆到很大，下一次 merge 的排序会是一次长停顿。<code>merge_and_sort_free</code> 没有做分批，就是一次性吃完。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：为什么 <code>alloc</code> 失败返回 <code>None</code> 而不是抛异常？如果让你改，你会怎么改？</strong></p>
+<p>要点：机制上，容量不足是调度器预期的常态，retract 分支就在等这个信号，异常反而需要 <code>try/except</code> 包裹热路径。数字上，decode 每步都要调一次 <code>alloc</code>，Python 异常构造 + 栈展开的开销远高于一次 <code>return None</code>。边界：如果调用方漏判 <code>None</code>，错误会延迟到下游 kernel 才爆，堆栈完全指不到真正的现场。更好但不一定值得的做法是返回一个明确的 <code>Result</code> 类型或加断言，代价是每次调用多一层对象。</p>
+<blockquote>
+<p>常见错误答案：「抛异常更规范，因为失败就该报错。」——忽略了这是热路径上的<strong>控制流</strong>，不是错误路径。</p>
+</blockquote>
+<p><strong>Q2：<code>free_pages</code> 和 <code>release_pages</code> 为什么要分开？</strong></p>
+<p>要点：<code>free_pages</code> 必须保持升序，才能用 <code>[:need_size]</code> 做零成本切片分配；新归还的 id 是乱序的，直接 <code>cat</code> 上去就破坏了有序性。所以先攒进 <code>release_pages</code>，只在 <code>free_pages</code> 不够时才 <code>cat + sort</code> 合并。边界：<code>available_size()</code> 会把两者都算进去，所以&quot;总量够&quot;不等于&quot;立刻能分配&quot;——这个不一致要靠 <code>alloc</code> 内部的兜底 merge 来消化。</p>
+<blockquote>
+<p>常见错误答案：「因为 release_pages 是免费的、free_pages 是已分配的。」——把命名理解反了，两者都是空闲，区别只在<strong>排没排序</strong>。</p>
+</blockquote>
+<p><strong>Q3：<code>free_group_begin</code> / <code>free_group_end</code> 解决什么问题？</strong></p>
+<p>要点：解决 N 次小规模 <code>torch.cat</code> 的 O(N²) 搬运，以及由此产生的显存碎片。分组期间 <code>free</code> 只是把 tensor 塞进列表，结束时一次 <code>cat</code> 一次 <code>free</code>。边界：进组时必须 <code>clone</code>，因为调用方常传的是某个大 buffer 的切片，之后会被原地改写；不 clone 会把脏数据攒进来。另外基类里有 <code>assert self.free_group is None</code>，说明<strong>不允许嵌套</strong>。</p>
+<blockquote>
+<p>常见错误答案：「省的是 Python 循环的 overhead。」——省的是显存分配和拷贝，循环本来就没几次。</p>
+</blockquote>
+<p><strong>Q4：这个基类为什么不做成纯接口，而要带这么多默认实现？</strong></p>
+<p>要点：默认实现让新池型只需实现三个抽象方法即可跑起来，容量钩子按需覆写，降低扩展成本。同时开关用类属性（<code>hands_out_virtual_ids</code> 等）而不是 <code>isinstance</code>，让调度器、前缀缓存、PD 传输层都能写类型无关的代码。边界：代价是基类膨胀、大量对朴素实现来说是死代码的钩子堆在一起，新人容易误以为都要实现。如果拆成 Mixin，调用点就得组合多个对象，调度器代码会变复杂。</p>
+<blockquote>
+<p>常见错误答案：「为了代码复用。」——太笼统。真正值钱的是&quot;类型无关的调用点&quot;。</p>
+</blockquote>
+<p><strong>Q5：如果一个请求释放了槽位，但 KV 还没写完就分给了另一个请求，会发生什么？</strong></p>
+<p>要点：会用错数据——新请求读到旧请求的半截 KV，生成内容串味。这类问题靠 <code>alloc</code>/<code>free</code> 本身防不住，需要额外的时序保证：<code>supports_reuse_guard</code> 这个开关就是为「释放的页要等 in-flight 写入完成才能给 PD 复用」而存在的，基类给出了默认的 <code>free_group</code> 和 <code>release_pages</code> 机制，但没有内建的完成屏障。边界：单机普通推理里，<code>free</code> 与 <code>alloc</code> 都在调度循环的同一线程里按序发生，天然安全；PD 分离和 CUDA graph 场景下时序被打散，才需要显式的 guard。</p>
+<blockquote>
+<p>常见错误答案：「不会发生，<code>free</code> 之后 id 一定在池子里等着。」——忽略了异步写入和在途 kernel。</p>
+</blockquote>
+<hr />
+<h2>合上书之后</h2>
+<p>十章走下来，你手里已经有一张完整的图：第 1 章的 <a href="01_serverargs.html">ServerArgs</a> 一次性封盘所有配置；第 2 章的 <a href="02_modelregistry.html">ModelRegistry</a> 按架构名找到模型类；第 3 章的 <a href="03_enginebase.html">EngineBase</a> 规定客户端能按哪几个按钮；第 4 章的 <a href="04_openaiservingbase.html">OpenAIServingBase</a> 把 HTTP 表单翻译成内部请求；第 5 章的 <a href="05_forwardmode.html">ForwardMode</a> 给每个 batch 贴车道标签；第 6 章的 <a href="06_baserunner.html">BaseRunner</a> 负责每次前向前的公共热身；第 7 章的 <a href="07_attentionbackend.html">AttentionBackend</a> 统一注意力元数据的契约；第 8 章的 <a href="08_tpmodelworker.html">TpModelWorker</a> 把多卡拼成一台机器；第 9 章的 <a href="09_radixcache.html">RadixCache</a> 让相同前缀只算一遍；而本章的这位车位管理员，负责把前面所有组件算出来的 KV，安放到显存里那些具体的格子上。</p>
+<p>它们串起来是一条完整的链路：<strong>配置 → 模型 → 请求 → 前向 → KV 落位</strong>。</p>
+<p>下一站不必是新的章节。合上教程，去 <code>python/sglang/srt/mem_cache/allocator/</code> 里翻一翻分页池和统一池的实现，你会发现自己能一眼认出哪些方法是&quot;基类给的默认钩子&quot;、哪些是&quot;这个池子才有的花活&quot;——那一刻，这套代码就从&quot;别人的仓库&quot;变成了&quot;你读过的系统&quot;。</p>
+<nav class="bottom"><span><a href="09_radixcache.html">← RadixCache</a></span><span></span></nav>
+</body>
+</html>

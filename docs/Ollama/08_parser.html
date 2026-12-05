@@ -1,0 +1,289 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parser</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>第 8 章：Parser</h1>
+<p>你盯着终端，模型正在一个字一个字地往外吐。</p>
+<p>前 200 个字很干净。然后屏幕上突然冒出一串东西：</p>
+<pre><code>好的，我查一下。
+&lt;tool_call&gt;
+&lt;function=get_weather&gt;
+&lt;parameter=city&gt;
+Beijing
+&lt;/parameter&gt;
+&lt;/function&gt;
+&lt;/tool_call&gt;
+</code></pre>
+<p>用户当然不想看到这些标签。用户想看到的是“正在查询北京的天气”，然后程序真的去调了一次天气接口，把结果补回对话。</p>
+<p>问题在于，这串 token 是一片一片来的。它到达的顺序可能长这样：</p>
+<pre><code>帧 1: &quot;好的，我查&quot;
+帧 2: &quot;一下。\n&lt;&quot;
+帧 3: &quot;tool_ca&quot;
+帧 4: &quot;ll&gt;\n&lt;function=get_weather&gt;&quot;
+</code></pre>
+<p>你不可能等全部到达再处理，因为“逐字显示”正是流式的意义。可你也不能一看见 <code>&lt;</code> 就宣布工具调用开始——万一那只是正文里的“1 &lt; 2”呢？</p>
+<p>这就是 <code>Parser</code> 要解决的问题。它像一个传送带旁边的分拣员：每一帧送来几个字符，它必须当场决定这一件该进“正文”筐、“思考”筐，还是“工具调用”筐；而有些标签横跨两个包裹，它得先捏在手里，等下一件到了再决定。</p>
+<p><code>Parser</code> 和上一章的 <a href="07_renderer.html">Renderer</a> 是一对反向操作：Renderer 把结构化对话压成模型认识的字符串，Parser 把模型吐出来的字符串还原成结构化结果。上一章讲的是“怎么问”，这一章讲的是“怎么听”。</p>
+<blockquote>
+<p>本章引用的行号基于写作时的代码快照；如果你的本地仓库略有偏移，用符号名搜索即可，接口和状态机的形状不会变。</p>
+</blockquote>
+<hr />
+<h2>8.1 六个方法，一份契约</h2>
+<p>先看 <code>model/parsers/parsers.go:12</code> 定义的接口：</p>
+<pre><code class="language-go">type Parser interface {
+	Init(tools []api.Tool, lastMessage *api.Message, thinkValue *api.ThinkValue) []api.Tool
+	Add(s string, done bool) (content string, thinking string, calls []api.ToolCall, err error)
+	PreservedTokens() []string
+	ThinkingClose() []string
+	HasToolSupport() bool
+	HasThinkingSupport() bool
+}
+</code></pre>
+<p>六个方法，分成三类，职责很清楚。</p>
+<p><strong>第一类：一轮对话的生命周期。</strong> <code>Init</code> 在一轮开始前调用一次，把工具清单、上一条消息（可能是一个 assistant 的预填充）、<code>think</code> 设置交给解析器。它返回一份“可能被改过的”工具清单：大多数解析器原样返回，但个别模型（比如 harmony）对工具名有额外约束，需要在这里做一次改名。<code>Init</code> 同时负责把累加器、状态、调用计数这些字段清零——这一点下面会专门讲。</p>
+<p><strong>第二类：流式分拣。</strong> <code>Add</code> 是核心。每一帧文本进来调一次，返回四样东西：</p>
+<ul>
+<li><code>content</code>：这段可以立刻显示给用户的正文；</li>
+<li><code>thinking</code>：这段是模型的“自言自语”，不该混进正文；</li>
+<li><code>calls</code>：这段解析出了一个完整的工具调用；</li>
+<li><code>err</code>：解析失败。</li>
+</ul>
+<p>注意 <code>Add</code> 的 <code>done</code> 参数。它不是“这一帧是最后一帧”，而是“这是最后一帧”的信号——用来告诉解析器：别憋了，把累加器里剩下的东西全部当成正文吐出来。</p>
+<p><strong>第三类：声明。</strong> <code>PreservedTokens</code> 告诉底层 detokenizer：“这几个字符串你得原样留在输出流里。”解析器就是靠它们识别边界的。在 <code>llm/server.go:198</code>（行号待核）的 <code>CompletionRequest</code> 里，这个字段的注释写得很直白：parser tokens to render as text，非 llama-server 的 runner 会忽略它。<code>ThinkingClose</code> 同理，它告诉上游“思考段从哪个字符串结束”，好让 runner 在正确的位置设置停止条件。最后两个 <code>HasToolSupport</code> / <code>HasThinkingSupport</code> 是能力声明，8.6 节会详细说它们怎么被消费。</p>
+<p>一句话总结这份契约：<strong>解析器是一个有状态的流式转换器，外界只负责喂字符，它负责把字符变成 API 能表达的三样东西。</strong></p>
+<hr />
+<h2>8.2 名字到解析器：一张注册表</h2>
+<p>解析器不是凭空选的，它挂在模型的配置上。回看 <a href="06_model.html">Model</a> 里那套装配流程：<code>server/model.go</code> 的 <code>parseFromModel</code> 会打开模型的 config blob，解码成一个 <code>model.ConfigV2</code>，其中就有一个 <code>Parser</code> 字段。</p>
+<p>这个字段从哪来？创建模型时。<code>server/create.go</code> 的 <code>CreateHandler</code> 里有这么一句（行号待核）：</p>
+<pre><code class="language-go">config.Renderer = r.Renderer
+config.Parser = r.Parser
+config.Requires = r.Requires
+</code></pre>
+<p>也就是说，创建者（Modelfile 或 safetensors 导入流程）明确告诉服务器：这个模型该用哪个解析器。这个字符串一路写进 config 层，之后每次加载模型都能读到。</p>
+<p>拿到名字之后，<code>ParserForName</code>（<code>model/parsers/parsers.go:40</code>，行号待核）负责把它变成实例。骨架就是这样一张 switch：</p>
+<pre><code class="language-go">func ParserForName(name string) Parser {
+	if parser, ok := registry.constructors[name]; ok {
+		return parser()
+	}
+	switch name {
+	case &quot;qwen3&quot;:        return &amp;Qwen3Parser{...}
+	case &quot;qwen3-coder&quot;:  return &amp;Qwen3CoderParser{}
+	case &quot;gemma4&quot;:       return &amp;Gemma4Parser{...}
+	case &quot;passthrough&quot;:  return &amp;PassthroughParser{}
+	// ... 还有十几个
+	default:             return nil
+	}
+}
+</code></pre>
+<p>三个细节值得停一下。</p>
+<p><strong>每个名字返回一个新实例。</strong> 这不是随手写的。解析器的状态（当前状态、累加器、调用序号）都挂在实例上，如果复用同一个实例，上一轮没闭合的半截标签会污染下一轮。所以注册表存的是构造函数，不是单例。</p>
+<p><strong>注册表优先。</strong> 有些解析器走 <code>Register</code> 显式注册（比如 harmony，它有自己的一套状态机），查找顺序是先注册表、后 switch。这让“内部默认实现”和“可插拔实现”能共存。</p>
+<p><strong>找不到就返回 <code>nil</code>。</strong> 这代表“这个模型不需要解析，输出原样就是正文”。<code>PassthroughParser</code> 是它的显式版本，行为一样：<code>Add</code> 直接 <code>return s, &quot;&quot;, nil, nil</code>。区别只是 <code>nil</code> 表示“没配”，<code>passthrough</code> 表示“明确配了一个什么都不做的”。</p>
+<hr />
+<h2>8.3 状态机：两个状态，一个累加器</h2>
+<p>抽象讲完，看一个真实的解析器。<code>Qwen3CoderParser</code>（<code>model/parsers/qwen3coder.go:26</code>，行号待核）是个很好的样本，因为它只处理工具调用，逻辑干净。</p>
+<p>它有两个状态（<code>model/parsers/qwen3coder.go:19</code> 附近）：</p>
+<pre><code class="language-go">const (
+	toolOpenTag  = &quot;&lt;tool_call&gt;&quot;
+	toolCloseTag = &quot;&lt;/tool_call&gt;&quot;
+)
+
+const (
+	qwenParserState_LookingForToolStart qwenParserState = iota
+	qwenParserState_CollectingToolContent
+)
+</code></pre>
+<p>状态机只有两条边：</p>
+<pre><code>LookingForToolStart  --看见 &lt;tool_call&gt;--&gt;  CollectingToolContent
+CollectingToolContent --看见 &lt;/tool_call&gt;--&gt;  LookingForToolStart
+</code></pre>
+<p>字段也就三个：<code>state</code>、<code>acc</code>（<code>strings.Builder</code>，累加器）、<code>callIndex</code>（这一轮第几个工具调用）。</p>
+<p><code>Add</code> 很短（<code>model/parsers/qwen3coder.go:60</code>，行号待核）：</p>
+<pre><code class="language-go">func (p *Qwen3CoderParser) Add(s string, done bool) (string, string, []api.ToolCall, error) {
+	p.acc.WriteString(s)
+	events := p.parseEvents()
+	if done {
+		// 把累加器里剩下的东西全部当成正文吐出去
+	}
+	// 把 events 翻译成 content 字符串和 []api.ToolCall
+}
+</code></pre>
+<p>流程是：<strong>先追加，再解析，最后翻译。</strong> <code>parseEvents</code> 循环调用内部的 <code>eat</code>，一次 <code>eat</code> 只做一步状态转移，做完如果还能继续就再来一轮。这个“单步 + 循环”的结构，是为了让每一帧尽可能多地把<strong>已经确定</strong>的东西吐出来，同时<strong>绝不吐不确定的东西</strong>。</p>
+<p>“不确定的东西”是这一节的关键词。看 <code>eat</code> 里的第一段（<code>LookingForToolStart</code> 状态）：</p>
+<ul>
+<li>如果累加器里<strong>完整包含</strong> <code>&lt;tool_call&gt;</code>，那就把标签之前的内容作为正文事件吐出，状态切到 <code>CollectingToolContent</code>，返回“还能继续”。</li>
+<li>否则如果累加器的<strong>后缀</strong>和 <code>&lt;tool_call&gt;</code> 的<strong>前缀</strong>有重叠，就把重叠之前的部分吐出去，重叠部分留在累加器里，返回“先停一下”。</li>
+<li>否则就是纯正文，但<strong>末尾的空白字符也要留住</strong>，同样是“先停一下”。</li>
+</ul>
+<p>第三条听起来有点怪：为什么正文末尾的空格和换行也要憋着？因为 <code>&lt;tool_call&gt;</code> 前面可能有一个换行，如果你把换行提前吐出去，等下发现其实是标签，那正文就多了一个不该有的换行。为了一个可能永远不会发生的坏情况，宁可晚一点点。</p>
+<hr />
+<h2>8.4 半截标签：<code>overlap</code> 的艺术</h2>
+<p>上一节提到的“后缀和前缀的重叠”，落在代码上就是 <code>overlap</code> 这个函数：</p>
+<pre><code class="language-go">func overlap(s, delim string) int {
+	max := min(len(delim), len(s))
+	for i := max; i &gt; 0; i-- {
+		if strings.HasSuffix(s, delim[:i]) {
+			return i
+		}
+	}
+	return 0
+}
+</code></pre>
+<p>它回答的问题是：<strong><code>s</code> 的末尾有多少个字符，可能是 <code>delim</code> 的开头？</strong></p>
+<p>拿 <code>&lt;tool_call&gt;</code> 举例。假设累加器当前是 <code>&quot;答案是 42。&lt;tool&quot;</code>，那么：</p>
+<ul>
+<li><code>overlap</code> 会依次试 <code>delim</code> 的长度 11 到 1；</li>
+<li>试到长度 5 时，<code>&quot;&lt;tool&quot;</code> 是 <code>&quot;&lt;tool_call&gt;&quot;</code> 的前 5 个字符，而它正好是累加器的后缀，于是返回 5。</li>
+</ul>
+<p>于是 <code>eat</code> 知道：最后 5 个字符要留着，前面的 <code>&quot;答案是 42。&quot;</code> 可以安全吐出。</p>
+<p>这个函数是流式解析的心脏。没有它，你要么等一个完整标签（正文延迟），要么一见到 <code>&lt;</code> 就切状态（误判）。有了它，解析器可以在“我已经确定这部分不是标签开头”的那一刻就把字吐出去，延迟只发生在真正有歧义的几个字符上。</p>
+<p><code>trailingWhitespaceLen</code> 是配套的第二个工具：它数出字符串末尾有多少个空白字符（按 rune 数，不是按字节），用来决定“末尾空白要不要一起憋住”。两个函数加起来不到 20 行，却撑起了整个流式体验。</p>
+<hr />
+<h2>8.5 从 <code>&lt;function=...&gt;</code> 到 <code>api.ToolCall</code></h2>
+<p>标签闭合了，累加器里现在是一段原始的工具调用文本：</p>
+<pre><code>&lt;function=get_weather&gt;
+&lt;parameter=city&gt;
+Beijing
+&lt;/parameter&gt;
+&lt;/function&gt;
+</code></pre>
+<p>这不是合法 XML——<code>&lt;function=name&gt;</code> 不是 XML 的语法。<code>parseToolCall</code>（<code>model/parsers/qwen3coder.go:220</code>，行号待核）分两步把它变成 <code>api.ToolCall</code>。</p>
+<p><strong>第一步，<code>transformToXML</code>：语法改写。</strong> 它用一条正则把 <code>&lt;tag=abc&gt;</code> 改写成 <code>&lt;tag name=&quot;abc&quot;&gt;</code>，同时对属性值做 XML 转义。然后它还要走一遍文本节点，把参数值里的 <code>&lt;</code>、<code>&gt;</code>、<code>&amp;</code> 转义掉——否则模型在参数里写一句 <code>a &lt; b</code>，<code>xml.Unmarshal</code> 会直接报错。这一步的实现里有个细节：遇到 <code>&lt;/function&gt;</code> 时还要看当前是不是在 <code>parameter</code> 里面，因为参数值本身可能包含这段字面文本。</p>
+<p><strong>第二步，类型强制。</strong> <code>xml.Unmarshal</code> 之后，每个参数都还是字符串。但工具 schema 里声明的是类型：<code>count</code> 是 <code>integer</code>，<code>enabled</code> 是 <code>boolean</code>，<code>tags</code> 是 <code>array</code>。<code>parseTypedToolValue</code> 按一个固定的优先级尝试：</p>
+<pre><code>null → boolean → integer → number → array → object → string
+</code></pre>
+<p>模型写 <code>42</code>，声明是 integer，就得到 <code>int(42)</code>；模型写 <code>&quot;42&quot;</code>（带引号），声明是 string，就保持 <code>&quot;42&quot;</code>；模型写 <code>[1,2,3]</code>，声明是 array，就 <code>json.Unmarshal</code> 成 <code>[]any</code>。这个顺序是“最具体优先”，避免把 <code>true</code> 错误地当成字符串。</p>
+<p>有一个细节容易被忽略：参数写进 <code>api.ToolCallFunctionArguments</code> 时保持了<strong>插入顺序</strong>（<code>api/types.go</code> 里用的是 <code>orderedmap</code>）。这不是为了好看——工具调用要回放给模型看，参数顺序变了，模型的下一轮输出可能就变了。有序 map 在这里是正确性的一部分，不是洁癖。</p>
+<hr />
+<h2>8.6 解析器反向定义模型能力</h2>
+<p>解析器不只是“读的时候用”。加载模型时，它会参与能力计算。看 <code>server/images.go</code> 的 <code>parserCapabilities</code>（<code>server/images.go:480</code>，行号待核）：</p>
+<pre><code class="language-go">func (m *Model) parserCapabilities(capabilities []model.Capability) []model.Capability {
+	builtinParser := parsers.ParserForName(m.Config.Parser)
+	if builtinParser == nil {
+		return capabilities
+	}
+	if builtinParser.HasToolSupport() {
+		capabilities = appendCapability(capabilities, model.CapabilityTools)
+	}
+	if builtinParser.HasThinkingSupport() {
+		capabilities = appendCapability(capabilities, model.CapabilityThinking)
+	}
+	return capabilities
+}
+</code></pre>
+<p>这段代码的意思是：<strong>你在 config 里写了一个解析器名字，就等于声明“这个模型支持这一类输出”。</strong></p>
+<p>这个声明是有后果的。<code>Model.CheckCapabilities</code> 会拿这份能力列表去校验请求。用户发来一个带 <code>tools</code> 的 <a href="03_chatrequest.html">ChatRequest</a>，如果能力列表里没有 <code>tools</code>，请求会被直接拒绝，而不是跑完一轮再发现模型吐了一个解析不了的标签。</p>
+<p>所以解析器的 <code>HasToolSupport</code> / <code>HasThinkingSupport</code> 不是注释，是协议的一部分。写一个新的解析器时，这两个方法的返回值要和它的 <code>Add</code> 实现一致——声称支持工具调用，却从来不产出 <code>calls</code>，就会让用户拿到一个“支持但永远为空”的字段。</p>
+<p>反过来也有个边界：如果 <code>Config.Parser</code> 是一个未知字符串，<code>ParserForName</code> 返回 <code>nil</code>，能力不加，带 <code>tools</code> 的请求会被拒。这听起来很严，但它比“默默忽略工具调用、把标签当正文显示给用户”要好得多。</p>
+<hr />
+<h2>8.7 一次完整的往返</h2>
+<p>把链路串起来。下图是解析器在整条请求里的位置：</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant R as Renderer
+    participant P as Parser
+    participant L as Runner
+
+    C->>S: 发送 chat 请求
+    S->>R: 请求把消息渲染成提示词
+    R-->>S: 返回提示词字符串
+    S->>P: 初始化并传入工具清单
+    P-->>S: 返回调整后的工具与需要保留的 token
+    S->>L: 提交生成任务
+    loop 每个流式片段
+        L-->>S: 返回一段新文本
+        S->>P: 追加片段
+        P-->>S: 返回可显示内容与思考内容
+        S-->>C: 逐块返回响应
+    end
+    S->>P: 告知生成结束
+    P-->>S: 返回剩余内容与工具调用
+    S-->>C: 返回带工具调用的完整响应
+</pre>
+<p>几个值得注意的时序点：</p>
+<p><strong>初始化发生在提交生成任务之前。</strong> 因为 <code>PreservedTokens</code> 和 <code>ThinkingClose</code> 要随 <code>CompletionRequest</code> 一起传给 runner。如果解析器声明了 <code>&lt;tool_call&gt;</code> 必须保留，而 runner 把这几个 token 吃掉了，解析器就永远等不到闭合标签。</p>
+<p><strong>每一帧都调用 <code>Add</code>，不是攒一批。</strong> 这是流式体验的来源，也是 <code>overlap</code> 存在的原因。</p>
+<p><strong><code>done</code> 是单独的调用。</strong> 不是 <code>Add</code> 的最后一次调用带 <code>done=true</code>，而是生成结束后再调一次 <code>Add(&quot;&quot;, true)</code>。这个设计让“生成结束”和“最后一帧文本”解耦，不会出现“最后一帧既是内容又是结束信号”的歧义。</p>
+<p><strong>工具调用在流式响应里是逐条出现的，不是最后一次性给。</strong> 客户端每收到一条完整的 <code>calls</code>，就可以立刻执行它。这正是 <a href="02_client.html">Client</a> 里 <code>ChatResponseFunc</code> 每帧回调的用法。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>一、每个模型家族一个解析器，而不是一套通用标签配置。</strong></p>
+<p>选择：把 <code>&lt;tool_call&gt;</code>、<code>&lt;function=...&gt;</code> 这些标签写死在 Go 代码里，每个模型一个类型。</p>
+<p>替代方案：把标签做成模板配置，运行时读配置拼一个通用状态机。</p>
+<p>代价：新增模型要改代码、发版；注册表会越来越长（现在已经十几个）。</p>
+<p>收益：标签边界精确，参数格式和 schema 的对应关系可以写死。比如 Qwen 的参数值是多行纯文本，Gemma 的参数是 JSON 字符串，这两种格式如果硬塞进一个配置化解析器，配置会膨胀成一门小语言。</p>
+<p>结论：解析器是<strong>模型训练格式的一部分</strong>，不是用户可调的选项。把它写进代码，换来的是“同一个模型永远解析得一样”。</p>
+<p><strong>二、逐帧解析，而不是攒完再解析。</strong></p>
+<p>选择：每一帧都调 <code>Add</code>。</p>
+<p>代价：每个解析器都要自己处理“半截标签”，<code>overlap</code> 和 <code>trailingWhitespaceLen</code> 会在多个解析器里重复出现，也容易漏掉某个前缀。</p>
+<p>收益：用户看到的是逐字输出。如果攒完再解析，流式就退化成“等 5 秒然后一次性显示”，那 <a href="03_chatrequest.html">ChatRequest</a> 里的 <code>stream</code> 字段就白设了。</p>
+<p><strong>三、宁可晚一点，也绝不吐半个标签。</strong></p>
+<p>选择：有歧义的后缀一律憋住，等下一帧。</p>
+<p>代价：延迟增加几到几十毫秒；极端情况下（模型永远不闭合标签），累加器会一直涨到 <code>done</code>。</p>
+<p>兜底在 <code>done</code> 分支：把累加器里剩下的全部当正文吐出去。用户在那种情况下会看到原始标签，但至少内容没丢——<strong>“看得见脏东西”比“内容凭空消失”要好</strong>。</p>
+<p><strong>四、累加器的代价。</strong></p>
+<p><code>p.acc</code> 是一个 <code>strings.Builder</code>，工具调用的全部内容在闭合标签到达之前都缓存在里面。一个 10 KB 的 JSON 参数会被整体缓冲；<code>eat</code> 每帧都要重扫一遍 <code>p.acc.String()</code>，理论上是 O(帧数 × 累加器长度)。低负载下这完全不是问题，但如果你要部署到高并发环境，且模型频繁输出超大工具调用，这里是第一个该加限流的地方（比如超过某个阈值就强制 flush 或报错）。当前代码里没有这个上限——这是一个已知的、可以接受的取舍。</p>
+<p><strong>五、解析器和 renderer 拆成两个接口。</strong></p>
+<p>选择：两个独立接口，两份独立的模型名配置。</p>
+<p>代价：配置里要同时写 <code>Renderer</code> 和 <code>Parser</code>，漏写一个就有一半链路走不通。<code>server/images.go</code> 里 <code>selectedTemplateSource</code> 专门为此写了一组分支（<code>renderer_parser</code> / <code>renderer</code> / <code>parser</code> / <code>harmony</code> / <code>go_template</code> / <code>gguf_chat_template</code>），就是为了在日志里说清楚“这一轮到底选了哪条路”。</p>
+<p>收益：两边流向相反，失败模式也相反。renderer 出错，提示词不合法，模型输出会跑偏；parser 出错，内容会丢或事件会丢。分开之后可以单独替换、单独测试。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：流式解析里，为什么不能等一个完整的工具调用标签到达再处理？</strong></p>
+<p>先讲流式的基本约束：正文和工具调用在同一条流里，正文必须逐字可见，等待会毁掉整个体验。再讲机制：解析器要在“已经确定不是标签头”的那一刻就把前缀吐出去，把有歧义的后缀留在累加器里，这就是 <code>overlap</code> 和 <code>trailingWhitespaceLen</code> 的作用。最后讲边界：<code>done</code> 分支必须无条件清空累加器，否则标签永远不闭合时内容会消失。</p>
+<p>常见错误：认为“标签不会被切分到多帧”，或者认为“逐帧跑一次 <code>regexp.FindAllString</code> 就够了”——后者既处理不了半截标签，也拿不到 <code>done</code> 时的兜底。</p>
+<p><strong>Q2：工具参数为什么要做类型强制？</strong></p>
+<p>先讲输入输出：模型输出的是文本，schema 声明的是类型。再讲机制：<code>parseTypedToolValue</code> 按 boolean → integer → number → array → object → string 的优先级尝试，最具体优先，避免把 <code>true</code> 当成字符串。最后讲边界：联合类型（<code>PropertyType</code> 有多个元素）走同一套优先级；声明为 boolean 但模型输出 <code>yes</code> 时会落到字符串兜底，而不是报错；<code>null</code> 在任何类型之前先判。</p>
+<p>常见错误：认为“全部当字符串最安全”——那样客户端拿到的 <code>count</code> 是 <code>&quot;42&quot;</code> 不是 <code>42</code>，很多 SDK 会直接类型错误。</p>
+<p><strong>Q3：解析器为什么是每次请求新建实例，而不是全局单例？</strong></p>
+<p>先讲状态：解析器的 <code>state</code>、<code>acc</code>、<code>callIndex</code> 都挂在实例上，跨轮次复用会让上一轮的半截标签污染下一轮。再讲机制：<code>ParserForName</code> 返回的是新构造的对象，<code>Init</code> 在每个请求开始时重置这些字段。最后讲边界：<code>server/images.go</code> 里为了读能力，会临时 <code>ParserForName</code> 一次然后丢弃——只要不在两个请求之间共享，一次性的实例完全没问题。</p>
+<p>常见错误：把解析器注册成全局单例“省内存”，然后在并发请求下看到内容串台。</p>
+<p><strong>Q4：解析器怎么影响模型的能力声明？</strong></p>
+<p>先讲位置：<code>server/images.go</code> 的 <code>parserCapabilities</code> 在加载模型时执行。再讲机制：<code>HasToolSupport</code> 为真就追加 <code>tools</code> 能力，<code>HasThinkingSupport</code> 为真就追加 <code>thinking</code>，这份列表会被 <code>CheckCapabilities</code> 用来校验请求。最后讲边界：<code>ParserForName</code> 返回 <code>nil</code>（名字未知）时能力不追加，带 <code>tools</code> 的请求会被拒——这是有意为之，比“静默忽略工具调用”安全。</p>
+<p>常见错误：以为能力只由 GGUF 元数据或模板决定，忽略了 config 里那个 <code>Parser</code> 字符串的副作用。</p>
+<p><strong>Q5：<code>PreservedTokens</code> 是干什么的？</strong></p>
+<p>先讲问题：底层 runner 在 detokenize 之后可能把特殊 token 丢掉或转义，但解析器靠这些字面字符串识别边界。再讲机制：解析器声明这些字符串必须原样出现在输出流里，服务器把它们随 <code>CompletionRequest</code> 传给 runner。最后讲边界：非 llama-server 的 runner 会忽略这个字段；它也不是“允许模型生成”的白名单，只是“别在传输过程中改掉”。</p>
+<p>常见错误：把它当成 stop token 列表或者允许生成的 token 集合。</p>
+<hr />
+<h2>尾声：八章之后</h2>
+<p>从 <a href="01_envconfig.html">envconfig</a> 决定服务器监听哪个端口，到 <a href="02_client.html">Client</a> 把请求送出去，到 <a href="03_chatrequest.html">ChatRequest</a> 定义请求的形状，到 <a href="04_gguf_model.html">gguf.Model</a> 和 <a href="05_manifest.html">manifest</a> 把磁盘上的文件读成模型，到 <a href="06_model.html">Model</a> 把零件装配成一份档案，到 <a href="07_renderer.html">Renderer</a> 把对话翻译成提示词，再到这一章的 <code>Parser</code> 把模型的输出拆回结构化结果——你已经走完了一条完整的往返。</p>
+<p>八章之后，如果你记住一件事，希望是这个：<strong>每一层都在解决“表示”问题</strong>。环境变量是一种表示，JSON 请求体是一种表示，GGUF 元数据是一种表示，模板字符串是一种表示，工具调用标签也是一种表示。整个系统做的，就是在这些表示之间来回翻译，并且保证每一次翻译都可逆、可失败、可解释。</p>
+<p>解析器是这条链路上最后一环，也是最容易被低估的一环——它不做推理，不碰 GPU，不读一个字节的权重，但它决定了用户看到的到底是“正在查询北京天气”，还是一屏尖括号。</p>
+<nav class="bottom"><span><a href="07_renderer.html">← Renderer</a></span><span></span></nav>
+</body>
+</html>

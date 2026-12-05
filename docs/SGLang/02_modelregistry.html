@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ModelRegistry</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: ModelRegistry</h1>
+<h2>一个开端问题</h2>
+<p>假设你从 Hugging Face 下载了一个新模型。打开它的 <code>config.json</code>，会看到一行：</p>
+<pre><code class="language-json">&quot;architectures&quot;: [&quot;Qwen2ForCausalLM&quot;]
+</code></pre>
+<p>这就是模型的<strong>型号</strong>。可 SGLang 的仓库里有几百个模型文件：<code>llama.py</code>、<code>qwen2.py</code>、<code>deepseek_v2.py</code>、<code>gemma.py</code>……启动服务器时，程序怎么知道该 <code>import</code> 哪一个文件、该 <code>new</code> 哪一个类？</p>
+<p>它不能靠猜，也不能靠 <code>if model_name == &quot;qwen&quot;</code> 这种字符串拼接——那样每加一个模型就要改一次启动代码，早晚出事。</p>
+<p>于是 SGLang 维护了一本<strong>零件目录</strong>。你说&quot;我要 <code>Qwen2ForCausalLM</code>&quot;，目录翻一页，回你：&quot;喏，装配图纸在 <code>sglang/srt/models/qwen2.py</code>，零件类是 <code>Qwen2ForCausalLM</code>。&quot; 这本目录就是 <code>ModelRegistry</code>。</p>
+<p>读完本章，你会明白三件事：</p>
+<ol>
+<li>一本&quot;目录&quot;到底存的是什么（答案是：一个 <code>dict</code>，键是架构名）；</li>
+<li>模型文件是怎么&quot;自己报名&quot;进目录的（<code>EntryClass</code> 这个约定）；</li>
+<li>为什么查表要先查缓存、再扫全包，以及为什么最后一定有一个 <code>TransformersForCausalLM</code> 兜底。</li>
+</ol>
+<h2>目录里到底存了什么</h2>
+<p><code>ModelRegistry</code> 本质上是一个带方法的字典。看它的定义：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:19
+@dataclass
+class _ModelRegistry:
+    # Keyed by model_arch
+    models: Dict[str, Union[Type[nn.Module], str]] = field(default_factory=dict)
+    _default_models_loaded: bool = True
+</code></pre>
+<p>一句话：<code>models[&quot;Qwen2ForCausalLM&quot;] = Qwen2ForCausalLM</code>。键是 <code>config.json</code> 里那个字符串，值是 Python 类对象。</p>
+<p>那 <code>Union[..., str]</code> 里的 <code>str</code> 是干什么的？在它抄过来的上游 vLLM 实现里，<code>str</code> 表示&quot;模块路径字符串&quot;，用于延迟 import。但在 SGLang 这份代码里，<code>register</code> 和 <code>import_model_classes</code> 只写入类对象，<code>_try_load_model_cls</code> 也只是原样返回（<code>python/sglang/srt/models/registry.py:68</code>）。所以这个 <code>str</code> 分支目前更像保留的接口余量。「待核」：是否有外部插件走 <code>str</code> 路径。</p>
+<p>类上还挂着一个 <code>_default_models_loaded</code>，初值是 <code>True</code>。这看起来反直觉——刚创建时难道&quot;已经加载完了&quot;？往下看你会明白这是为了<strong>把默认扫描推迟到第一次真正需要的时候</strong>。</p>
+<h2>模型文件如何&quot;报名&quot;</h2>
+<p>目录不会自己去读每个 <code>.py</code> 文件的源码来猜类名。它用的是约定：<strong>每个模型文件在末尾写一行 <code>EntryClass</code></strong>。</p>
+<p>想象一个展会。主办方不用一个个询问&quot;你是做什么的&quot;，而是要求每个展商在门口挂一块牌子。主办方只要挨个走一圈，把牌子抄进名录就行。</p>
+<p><code>EntryClass</code> 就是那块牌子。登记逻辑在这里：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:134
+if hasattr(module, &quot;EntryClass&quot;):
+    entry = module.EntryClass
+    if isinstance(entry, list):  # To support multiple model classes in one module
+        for tmp in entry:
+            ...
+            model_arch_name_to_cls[tmp.__name__] = tmp
+</code></pre>
+<p>注意两个细节：</p>
+<ul>
+<li><strong>值是类的 <code>__name__</code></strong>，不是文件名。<code>qwen2.py</code> 里写的 <code>EntryClass = Qwen2ForCausalLM</code>，登记进去的键就是 <code>&quot;Qwen2ForCausalLM&quot;</code>——正好对上 <code>config.json</code> 的 <code>architectures</code> 字段。这就是两边能对上的全部秘密。</li>
+<li><strong>允许 <code>list</code></strong>。有些文件一个文件装好几个架构（比如 base + instruct 变体，或者多模态的各个子模型），就用列表一次挂多块牌子。</li>
+</ul>
+<p><code>python/sglang/srt/models/llama.py</code> 就是这个约定的典型：文件里定义了 <code>LlamaMLP</code>、<code>LlamaAttention</code>、<code>LlamaDecoderLayer</code> 等等，但只有最外层那个 <code>LlamaForCausalLM</code> 被挂上 <code>EntryClass</code>。「待核」具体行号在文件末尾。</p>
+<h2>扫描：把整个包走一遍</h2>
+<p>现在看扫描函数。它做的事就是&quot;挨个展位抄牌子&quot;：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:121
+for _, name, ispkg in pkgutil.iter_modules(package.__path__, package_name + &quot;.&quot;):
+    if not ispkg:
+        if name.split(&quot;.&quot;)[-1] in envs.SGLANG_DISABLED_MODEL_ARCHS.get():
+            logger.debug(f&quot;Skip loading {name} due to SGLANG_DISABLED_MODEL_ARCHS&quot;)
+            continue
+</code></pre>
+<p><code>pkgutil.iter_modules</code> 把 <code>sglang.srt.models</code> 目录下的每个子模块列出来。三条分支值得记住：</p>
+<ol>
+<li><strong>跳过子包</strong>（<code>if not ispkg</code>）。子目录不扫，只扫平铺的 <code>.py</code> 文件。</li>
+<li><strong>尊重禁用名单</strong>。<code>SGLANG_DISABLED_MODEL_ARCHS</code> 环境变量里的模块名直接跳过。这在被某个模型的 import 副作用坑过（比如某个依赖在你机器上装不上）时非常有用——你可以只关掉它，而不必删代码。</li>
+<li><strong>import 失败不致命</strong>：</li>
+</ol>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:127
+try:
+    module = importlib.import_module(name)
+except Exception as e:
+    if strict:
+        raise
+    logger.warning(f&quot;Ignore import error when loading {name}: {e}&quot;)
+    continue
+</code></pre>
+<p>默认 <code>strict=False</code>：某个模型文件 import 报错（缺个可选依赖、某个算子不支持你的 GPU），只打一条 warning 然后跳过。代价是你看不到那个模型，收益是<strong>你不会因为一个用不上的模型而整个服务器起不来</strong>。插件注册时传 <code>strict=True</code> 就会让错误直接抛出。</p>
+<p>最后一行是<strong>重名断言</strong>（<code>registry.py:140</code> 和 <code>:145</code>）：两个模块登记同一个架构名，直接 <code>assert</code> 失败。宁可在启动时炸，也不能让目录里悄悄存两份不同的图纸。</p>
+<p>整个函数加了 <code>@lru_cache()</code>（<code>registry.py:117</code>）。因为扫描一次要 import 几百个模块，几秒钟起步；同一个进程里第二次问就直接返回内存里的字典。</p>
+<h2>查表：先走捷径，再兜底</h2>
+<p>真正被调用的是 <code>resolve_model_cls</code>。它返回 <strong><code>(类, 匹配到的架构名)</code></strong> 二元组——注意第二个返回值，它告诉调用方&quot;我最后用的是哪个架构&quot;，因为输入可能是一个架构列表。</p>
+<p>第一段是<strong>快速路径</strong>：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:97
+if architectures:
+    first_arch = (
+        architectures if isinstance(architectures, str) else architectures[0]
+    )
+    model_cls = self.models.get(first_arch)
+    if model_cls is not None:
+        return model_cls, first_arch
+</code></pre>
+<p>先看字典里有没有。如果有，直接返回，<strong>完全不触发全包扫描</strong>。这正是 <code>SGLANG_EXTERNAL_MODEL_PACKAGE</code> 能加速启动的原因——见最后一节。</p>
+<p>如果没命中，才走完整流程（<code>registry.py:106</code>）：加载默认模型 → 规范化架构列表 → 逐个尝试 → 都不行就报错。</p>
+<p>&quot;规范化&quot;这一步最值得看：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:84
+normalized_arch = list(
+    filter(lambda model: model in self.models, architectures)
+)
+if len(normalized_arch) != len(architectures):
+    normalized_arch.append(&quot;TransformersForCausalLM&quot;)
+</code></pre>
+<p>翻译：把输入列表里&quot;目录认识的&quot;挑出来；<strong>只要有一个不认识，就在末尾补一个 <code>TransformersForCausalLM</code></strong>。</p>
+<p>为什么？因为 <code>config.json</code> 的 <code>architectures</code> 经常写着 SGLang 还没原生实现的类名（新发布的模型尤其如此）。这时候不该直接拒服务，而应该退到通用实现——用 HuggingFace Transformers 的模型跑起来，慢一点，但能跑。这是&quot;最坏情况仍然可用&quot;的兜底，而不是&quot;最坏情况直接报错&quot;。</p>
+<p>都试完了还是失败，<code>_raise_for_unsupported</code> 会区分两种错（<code>registry.py:57</code>）：</p>
+<ul>
+<li>输入里<strong>有</strong>支持的架构，但解析失败 → &quot;failed to be inspected&quot;，意思是代码在，但扫描时 import 出错了，让你去看日志；</li>
+<li>输入里<strong>一个都没有</strong> → &quot;not supported for now&quot;，并把全部支持的架构名单打出来。</li>
+</ul>
+<p>两种错误对应两种完全不同的排查方向：前者查依赖和环境，后者查你写错了没有。这个区分很贴心。</p>
+<h2>一次完整的解析流程</h2>
+<pre class="mermaid">sequenceDiagram
+    participant C as ModelConfig
+    participant R as ModelRegistry
+    participant S as PackageScanner
+    participant M as ModelModule
+
+    C->>R: Resolve class for architecture name
+    R->>R: Look up in cached dictionary
+    alt Architecture already registered
+        R-->>C: Return class and matched name
+    else Not in cache
+        R->>S: Scan default model package
+        S->>M: Import each model file
+        M-->>S: Expose entry class name
+        S-->>R: Return name to class map
+        R->>R: Filter list and append fallback
+        R-->>C: Return class and matched name
+    end
+</pre>
+<p>图里那个 <code>alt</code> 分支就是本章的核心：<strong>热路径只查字典，冷路径才扫包</strong>。</p>
+<h2>冷启动的账：延迟加载与外部包</h2>
+<p>文件最后三行是整个模块的装配代码：</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:153
+ModelRegistry = _ModelRegistry()
+if external_pkg := envs.SGLANG_EXTERNAL_MODEL_PACKAGE.get():
+    # Defer default model imports to speed up startup when using external models.
+    ModelRegistry._default_models_loaded = False
+    ModelRegistry.models.update(import_model_classes(external_pkg))
+else:
+    ModelRegistry.register(&quot;sglang.srt.models&quot;)
+</code></pre>
+<p>分两种情况：</p>
+<p><strong>没有外部包</strong>：直接 <code>register(&quot;sglang.srt.models&quot;)</code>——把内置模型全扫一遍，启动时一次性付清账。</p>
+<p><strong>设了 <code>SGLANG_EXTERNAL_MODEL_PACKAGE</code></strong>：只扫你指定的那个包，并且把 <code>_default_models_loaded</code> 手动设成 <code>False</code>。这是个很微妙的手法——<strong>故意把状态改成&quot;未加载&quot;</strong>，这样将来如果外部包里查不到，<code>_load_default_models()</code>（<code>registry.py:25</code>）才会去扫内置模型。</p>
+<pre><code class="language-python"># python/sglang/srt/models/registry.py:29
+self.models = import_model_classes(&quot;sglang.srt.models&quot;) | self.models
+</code></pre>
+<p>注意合并顺序：内置模型在<strong>前</strong>，外部包在<strong>后</strong>。<code>dict | dict</code> 右边覆盖左边，所以<strong>外部包同名时赢</strong>。这符合直觉：你显式指定了外部实现，就应该用你的。</p>
+<p>这个设计让&quot;只用一个外部模型做私有部署&quot;的场景启动时间从&quot;import 几百个模块&quot;降到&quot;import 一个包&quot;。代价是第一次遇到一个内置架构时会突然卡一下——这就是懒加载的经典账本。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 Python 类名做键，而不是维护一张手写映射表？</strong></p>
+<p>手写表最直观，但每加一个模型就要改一次中心文件，几万个模型时它会变成 merge conflict 的热点。用 <code>EntryClass</code> 约定 + 目录扫描，是把&quot;注册&quot;这件事<strong>下放到每个模型文件自己身上</strong>——加模型 = 加文件，不动中心代码。代价是：扫描必须 import 所有模块（启动开销），且&quot;某个模型的实现类叫什么&quot;这件事只能靠约定而不是编译器保证——写错 <code>EntryClass</code> 名字不会报错，只会在运行时静默匹配不上。</p>
+<p><strong>为什么吞掉 import 异常？</strong></p>
+<p>因为这是一个&quot;广度优先&quot;的注册表：它要支持所有模型，而每个模型的依赖面不同（有的要 flashinfer，有的要特定 CUDA 版本，有的要 trust_remote_code）。任何单点失败都不该让整个服务起不来。代价是<strong>错误被推迟</strong>：你只有在真正请求那个模型时才会发现它不可用，而那时的报错信息（&quot;not supported for now&quot;）不会告诉你&quot;其实是 import 失败了&quot;。<code>_raise_for_unsupported</code> 里那个 &quot;failed to be inspected&quot; 分支就是为缓解这个问题加的。</p>
+<p><strong><code>lru_cache</code> 意味着什么？</strong></p>
+<p><code>import_model_classes</code> 用 <code>lru_cache</code> 缓存，键是包名。这意味着<strong>同一个 Python 进程里，模型目录是不可变的</strong>。想热加载一个新模型文件？不行，得重启进程。这对推理服务器通常是合理的（模型集合在启动时就定了），但如果你的场景是&quot;动态加载用户上传的模型&quot;，就要绕开这个缓存——这也正是外部包机制存在的意义：提前指定，而不是运行时发现。</p>
+<p><strong>负载下的边界</strong>：<code>resolve_model_cls</code> 只在启动时（构建 <code>ModelConfig</code> 时）被调用，不在请求路径上。所以字典查询的性能无关紧要，真正的成本全在冷启动的那次全包扫描上。这也是为什么快速路径（<code>registry.py:97</code>）要写在那——它省的不是查询时间，而是<strong>整个包扫描的时间</strong>。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：一个推理引擎怎么从 <code>config.json</code> 找到对应的模型实现？</strong></p>
+<p>骨架：读 <code>architectures</code> 字段拿到架构名列表 → 在注册表里按类名查 → 命中就返回类对象 → 未命中则扫描模型包（遍历模块、import、读 <code>EntryClass</code> 约定）→ 仍失败则退到通用 Transformers 实现 → 全失败才报错。数字上要说清楚：热路径是一次字典查询，冷路径是 O(模块数) 次 import。边界：模型目录在同一进程内不可变（<code>lru_cache</code>），热加载需要重启或走外部包机制。</p>
+<p>常见错答：&quot;遍历所有模型文件，用 <code>if 架构名 in 文件名</code> 匹配。&quot; —— 架构名和文件名根本不对应（<code>qwen2.py</code> 里可能同时有 base 和 MoE 两个架构），而且这样做必须 import 所有模块才能知道类在哪，反而更慢。</p>
+<p><strong>Q2：为什么允许 import 失败而只打 warning？</strong></p>
+<p>骨架：注册表是广度优先的，要覆盖所有模型；每个模型的依赖面不同（可选 kernel 库、特定硬件、第三方代码）；单点失败不该击穿整个服务启动。所以默认 <code>strict=False</code> 吞异常，插件注册时可传 <code>strict=True</code> 强制抛出。代价是错误延迟暴露，需要用&quot;failed to be inspected&quot;和&quot;not supported&quot;两种错误信息来区分排查方向。边界：如果被跳过的恰好是你唯一要用的模型，你会得到一条看起来毫不相关的&quot;不支持&quot;错误。</p>
+<p>常见错答：&quot;因为 import 慢，所以跳过。&quot; —— 完全无关。吞的是<strong>异常</strong>，不是耗时；慢的模块照样会被导入。</p>
+<p><strong>Q3：<code>TransformersForCausalLM</code> 兜底是好事还是坏事？</strong></p>
+<p>骨架：它是可用性兜底——新模型发布时 SGLang 还没写原生实现，用 HF 实现至少能跑。但它是<strong>性能悬崖</strong>：没有 CUDA graph、没有 radix cache 优化、没有分页 KV，吞吐可能差一个数量级。所以它必须放在列表<strong>最后</strong>（<code>registry.py:90</code>），只有前面的原生实现全都没命中时才启用。边界：如果用户的 <code>architectures</code> 写了个拼写错误，也会静默落到这个兜底上，然后抱怨&quot;为什么这么慢&quot;——所以日志里要能看出最终匹配的是哪个架构（这就是 <code>resolve_model_cls</code> 返回二元组的原因）。</p>
+<p>常见错答：&quot;兜底就是万能的，有它就不用写原生实现了。&quot; —— 混淆了&quot;能跑&quot;和&quot;能服务&quot;。</p>
+<p><strong>Q4：外部包（<code>SGLANG_EXTERNAL_MODEL_PACKAGE</code>）那个 <code>_default_models_loaded = False</code> 是在干什么？</strong></p>
+<p>骨架：正常路径下 <code>register()</code> 会先 <code>_load_default_models()</code> 再合并外部包；但外部包模式下希望<strong>根本不要 import 内置的几百个模块</strong>，所以构造完注册表后把标志位<strong>手动改回 False</strong>，伪装成&quot;还没加载&quot;。这样如果外部包里查不到某个架构，<code>_load_default_models()</code> 才懒洋洋地去扫内置包。合并时用 <code>|</code>，外部包在右侧所以同名时覆盖内置实现。边界：第一次落到内置架构时会有一次明显的延迟尖峰。</p>
+<p>常见错答：&quot;这是为了让外部包优先。&quot; —— 优先级是靠 <code>dict | dict</code> 的覆盖顺序实现的，跟这个标志位无关。标志位只管<strong>要不要现在扫内置包</strong>。</p>
+<p><strong>Q5：如果两个模型文件登记了同一个架构名会怎样？</strong></p>
+<p>骨架：<code>import_model_classes</code> 里有 <code>assert</code>（<code>registry.py:140</code>、<code>:145</code>），会立刻失败。<code>register(overwrite=False)</code> 遇到已存在的架构也抛 <code>ValueError</code>（<code>registry.py:41</code>），只有显式 <code>overwrite=True</code> 才允许覆盖。这是刻意的 fail-fast：宁可启动失败，也不能让目录里同时存在两份图纸——否则你永远不知道线上跑的是哪一份。边界：不同进程可能加载不同版本的包，这个断言只在单进程内有效，跨进程一致性得靠部署层保证。</p>
+<p>常见错答：&quot;后注册的会覆盖先注册的。&quot; —— 只有在 <code>overwrite=True</code> 时才是；默认是报错。</p>
+<hr />
+<p>现在你知道了：<code>ServerArgs</code> 里有 <code>model_path</code>（见 <a href="01_serverargs.html">ServerArgs</a>），<code>ModelConfig</code> 读出了 <code>architectures</code>，<code>ModelRegistry</code> 把它翻译成一个具体的 <code>nn.Module</code> 子类。图纸拿到了，零件类也拿到了——但谁来把这个类实例化、加载权重、接上 HTTP 接口？</p>
+<p>目录只负责&quot;告诉你用哪个类&quot;，不负责&quot;把它装起来&quot;。下一章 <a href="03_enginebase.html">EngineBase</a> 会展示这层统一接口：生成、权重更新、显存释放，都从同一个抽象门口进出。</p>
+<nav class="bottom"><span><a href="01_serverargs.html">← ServerArgs</a></span><span><a href="03_enginebase.html">EngineBase →</a></span></nav>
+</body>
+</html>

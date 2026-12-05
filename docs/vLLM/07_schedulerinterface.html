@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SchedulerInterface</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: SchedulerInterface</h1>
+<p>想象一个繁忙的十字路口：四个方向都有车在等，路面一次只容得下一列车队通过。谁先走、走多少、要不要给左转车留一条道——这些都不由司机决定，而由信号灯控制器决定。控制器看的是全局：哪个方向堵了多少车、对面路口清没清空、左转车会不会被直行车卡死。</p>
+<p>vLLM 的 GPU 就是这样一个路口。<strong>每一步前向（iteration）就是一次绿灯窗口</strong>，GPU 的算力、显存、KV cache 预算有限，同一时刻只允许一批 token 通过。谁进入这一步？每个请求算多少 token？chunked prefill 要不要让路？这些不是模型的活，也不是 Worker 的活，而是本章主角 <code>SchedulerInterface</code> 的活。</p>
+<p>在看到骨架之前，先把场景铺开：请求从 <a href="08_llmengine.html">LLMEngine</a> 那一层排队进来；KV cache 的格子由 <a href="06_kvcachemanager.html">KVCacheManager</a> 管理；真正的 token 前向由 <a href="05_executor.html">Executor</a> 分发到各张卡上的 <a href="04_workerbase.html">WorkerBase</a>。调度器站在中间，手里拿着一个持续每步都在转的转盘。</p>
+<h2>一、调度器到底在决定什么</h2>
+<p>把 <code>schedule()</code> 的 docstring 翻译成大白话，就三件事（<code>vllm/v1/core/sched/interface.py:54</code>）：</p>
+<blockquote>
+<p>这一步，谁的 token 进 GPU；每个请求算多少个 token；顺便捎带哪些元数据给模型 runner。</p>
+</blockquote>
+<p>它产出的是一个字典，键是 <code>req_id</code>，值是这一步打算给这个请求算的 token 数。这个数字有三种典型取值：</p>
+<ul>
+<li><strong>新请求</strong>：等于（或接近）它的 prompt 长度，一次把整个 prompt 塞进去算；</li>
+<li><strong>decode 阶段的请求</strong>：通常是 <code>1</code>，因为它已经自回归地一步一个 token 在吐；</li>
+<li><strong>chunked prefill 中的请求</strong>：某个中间值，因为 prompt 太长，一步算不完，只能切片分批算。</li>
+</ul>
+<p>所以调度器不是&quot;排队叫号&quot;这么简单，它同时在做<strong>批处理</strong>（为了吞吐）和<strong>公平性</strong>（为了延迟）。路口信号灯只决定谁先过，vLLM 的信号灯还得决定&quot;这一波绿灯能过几辆车、每辆车还能拖几节车厢&quot;。</p>
+<h2>二、接口骨架：三个核心方法</h2>
+<p><code>SchedulerInterface</code> 是一个纯抽象基类，定义在 <code>vllm/v1/core/sched/interface.py:38</code>。它的 <code>__init__</code> 里接收的东西就是它赖以做出决定的全部输入：</p>
+<pre><code class="language-python">def __init__(
+    self,
+    vllm_config: &quot;VllmConfig&quot;,
+    kv_cache_config: &quot;KVCacheConfig&quot;,
+    structured_output_manager: &quot;StructuredOutputManager&quot;,
+    block_size: int,
+    hash_block_size: int,
+    ...
+) -&gt; None:
+</code></pre>
+<p><code>vllm_config</code> 提供&quot;餐厅总单&quot;（参见第 1 章 <a href="01_vllmconfig.html">VllmConfig</a>），里面已经写好了 <code>max_num_seqs</code>、<code>max_num_batched_tokens</code>、是否开启 chunked prefill 等硬性约束；<code>kv_cache_config</code> 决定这一步 KV 显存能容纳多少请求；<code>structured_output_manager</code> 在受约束解码（如 JSON schema）时决定 grammar bitmask 怎么生成。至于 <code>block_size</code> / <code>hash_block_size</code>，是给 <a href="06_kvcachemanager.html">KVCacheManager</a> 的对齐参数——调度器在算 token 数时得和块大小对齐，否则一次分配会浪费半个块。</p>
+<p>真正干活的三个方法，形成一轮&quot;前向—回收&quot;的闭环：</p>
+<p><strong><code>schedule()</code></strong> 在 <code>vllm/v1/core/sched/interface.py:54</code>：它被引擎 core 循环反复调用，每次对应<strong>一次</strong>模型前向。输入是「要不要节流 prefill」这个开关，输出是一个 <code>SchedulerOutput</code>。</p>
+<p><strong><code>update_from_output()</code></strong> 在 <code>vllm/v1/core/sched/interface.py:93</code>：前向跑完后，引擎把模型 runner 的产物（新采样出的 token、draft token、KV connector 输出等）塞回调度器，调度器据此更新每个请求的 <code>num_computed_tokens</code>、检测 <code>finished</code>、必要时把请求移出 running 队列，并把结果按&quot;客户端索引&quot;打包返回。</p>
+<p><strong><code>add_request()</code></strong> 与 <strong><code>finish_requests()</code></strong> 是两个边界方法：前者把新请求插到 waiting 队列，后者在客户端 abort 或前端检测到 stop string 时把请求清理出去。注意 <code>finish_requests()</code> 的返回类型是 <code>list[Request]</code>——<strong>只返回真正被终止的那些</strong>，已经在 finish 流程里处理过的不重复返回。</p>
+<p>这三步之间没有任何&quot;锁&quot;，整个调度器是<strong>单线程</strong>运行的（EngineCore 的 busy loop 里），这一点非常重要：它意味着 <code>schedule()</code> 内部可以放心地读改内部状态，不需要任何并发保护。</p>
+<h2>三、一轮调度的完整生命线</h2>
+<p>把这三个方法串起来，会看到一条清晰的序列：引擎要求调度 → 调度器向 KV cache 要格子 → 产出计划 → Executor 开火 → 结果回灌。</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as Engine
+    participant S as Scheduler
+    participant K as KVCacheManager
+    participant X as Executor
+    participant W as Worker
+
+    E->>S: Schedule next step
+    S->>K: Allocate blocks for chosen requests
+    K-->>S: Block ids and hit info
+    S-->>E: SchedulerOutput plan
+    E->>X: Execute model with plan
+    X->>W: Forward pass on each device
+    W-->>X: Sampled tokens
+    X-->>E: ModelRunnerOutput
+    E->>S: Update state with results
+    S-->>E: Per request outputs
+</pre>
+<p>注意四个要点。第一，<strong>调度时就要向 KV cache 借块</strong>，不是在执行时借的——因为 <code>SchedulerOutput</code> 里必须包含 block table 的预分配结果，Worker 前向时才能直接按块索引读写。第二，<strong><code>SchedulerOutput</code> 是异步计划而不是同步命令</strong>，引擎拿到它之后可以去干活，但结果什么时候回来、回来几条，调度器并不假设。第三，<strong><code>update_from_output()</code> 返回的不是 <code>SchedulerOutput</code> 而是 <code>dict[int, EngineCoreOutputs]</code></strong>——以 client index 为键分组，因为一个 DP 部署里可能有多个客户端进程（<code>vllm/v1/engine/llm_engine.py</code> 里的 <code>client_count</code> 就是这个概念），每个客户端只关心自己的请求。第四，<strong>调度器和 Executor 之间没有直接引用</strong>，两者通过 <code>SchedulerOutput</code> 这个纯数据结构握手，这是它们能跑在不同进程里的前提。</p>
+<h2>四、PauseState：三种刹车力度</h2>
+<p><code>vllm/v1/core/sched/interface.py:24</code> 定义了一个三档枚举 <code>PauseState</code>：</p>
+<pre><code class="language-python">UNPAUSED = 0
+PAUSED_NEW = 1
+PAUSED_ALL = 2
+</code></pre>
+<ul>
+<li><strong>UNPAUSED</strong>：正常，所有人都能调度；</li>
+<li><strong>PAUSED_NEW</strong>：新请求不许进，但 running 里或已经持有 KV 块的请求继续跑。这档用于&quot;软暂停&quot;——比如权重热更新前的准备阶段，你得让已经在飞的请求落地；</li>
+<li><strong>PAUSED_ALL</strong>：谁都不许跑。用于 sleep 模式下的显存回收，或者 engine 在做一些与请求状态强耦合的全局操作（比如 <code>reset_prefix_cache(reset_running_requests=True)</code>）。</li>
+</ul>
+<p>如果只用一个布尔量，你区分不出&quot;只停新的&quot;和&quot;全停&quot;——前者可以让在飞的请求体面收尾，后者则必须立刻停。三档枚举的代价是调度路径上每条分支都要检查 pause 状态，好处是运维侧（<code>LLM.pause()</code> / <code>LLM.resume()</code> 这类接口）能表达得更精确。</p>
+<h2>五、AsyncScheduler：为流水线留出占位符</h2>
+<p>严格来说 <code>SchedulerInterface</code> 只有 <code>interface.py</code> 这一份抽象，但实现层有一个值得单独一提的子类——<code>AsyncScheduler</code> 在 <code>vllm/v1/core/sched/async_scheduler.py:10</code>。它只做了一件事：覆写 <code>_update_after_schedule()</code>，在父类完成调度决策之后，额外为每一个还在跑 decode 的请求<strong>预留输出占位符</strong>。</p>
+<pre><code class="language-python">request.num_output_placeholders += (
+    self.num_sampled_tokens_per_step + cur_num_spec_tokens
+)
+request.num_output_placeholder_steps += 1
+request.spec_token_ids = spec_token_placeholders
+</code></pre>
+<p>为什么需要占位符？因为在 PP（pipeline parallel）或 speculative decoding 下，一次前向可能产生多于 1 个 token 的&quot;未来结果&quot;，而调度器的 <code>num_computed_tokens</code> 只能记&quot;已经算完的&quot;。保留位让主调度器在下一轮 <code>schedule()</code> 时<strong>知道有多少输出还在路上</strong>，不至于重复分配。这就像一个在途订单的&quot;预占号&quot;：虽然货还没出库，但库存已经被锁定，别的订单别想抢。</p>
+<p><code>AsyncScheduler</code> 还顺手维护了 <code>next_decode_eligible_step</code>（<code>vllm/v1/core/sched/async_scheduler.py</code> 中的 <code>decode_stagger</code> 变量），让 PP 环境下同一个请求的下一次 decode 调度要隔几个 step——这是给流水线各段留出对齐窗口。这些细节不需要在 <code>SchedulerInterface</code> 里暴露，因为 <code>_update_after_schedule</code> 是个 protected 方法，具体实现自己消化即可。这就是&quot;接口抽象&quot;和&quot;实现定制&quot;分层的好处。</p>
+<h2>六、那些不显眼但重要的接口</h2>
+<p><code>SchedulerInterface</code> 上还挂着一串&quot;辅助方法&quot;，它们每一个都能对应一个真实运维场景：</p>
+<ul>
+<li><strong><code>has_unfinished_requests()</code></strong>：引擎 core 循环退出条件就靠它。注意它和 <code>has_finished_requests()</code> 不一样：后者判断的是&quot;上一轮里终止的请求，需要下一轮把清理信息再带一次给 model runner&quot;。两者分开，是因为在 DP attention 场景里，节点可能&quot;没有未完成请求，但有清理待发&quot;，这时不能停。</li>
+<li><strong><code>reset_prefix_cache()</code></strong>：在权重热更新前后调用——老权重的 KV 缓存必须清掉，否则新权重会读到脏数据。<code>reset_running_requests</code> 参数允许把 running 里的请求踢回 waiting，代价是它们得重算。</li>
+<li><strong><code>make_stats()</code></strong>：产生 <code>SchedulerStats</code>，包含 running / waiting 请求数、KV cache 使用率等，被 <code>StatLogger</code> 周期性地抓走。<strong>在每个调度 step 都会调用一次</strong>，所以它的实现要够快。</li>
+<li><strong><code>get_kv_connector()</code> / <code>get_ec_connector()</code></strong>：返回可选的 KV/EC connector。这两个接口在 <code>SchedulerInterface</code> 里默认返回 <code>None</code>，但调度器可以利用它们向外发布 KV cache 事件（<code>get_kv_event_publisher_config()</code>），供外部分布式 KV 系统消费。</li>
+</ul>
+<p>这些辅助方法说明一件事：<strong>调度器不只是一个 token 分配器，它还是整个引擎的可观测性、可运维性、外部集成的出口</strong>。你写一个自定义调度器，可以只实现三个核心方法让流程跑起来，但运维体验会差很多。</p>
+<h2>设计取舍</h2>
+<p><strong>1. 为什么 schedule 和 update_from_output 要拆开？</strong></p>
+<p>如果合成一个&quot;run_one_step&quot;方法，调度器就必须阻塞等待前向完成才能返回，这会把引擎的异步能力掐死：无法做流水线、无法在等 GPU 时处理新请求、无法在 multiproc 模式下让 EngineCore 边调度边接受 ZMQ 消息。拆开之后，<code>SchedulerOutput</code> 就是一个&quot;离线计划书&quot;，调度器交出去就可以去处理别的事，结果什么时候回来都行。代价是调度器必须维护&quot;在途状态&quot;——每个请求要记录 <code>num_output_placeholders</code>、<code>spec_token_ids</code> 之类的占位信息，否则结果回来时对不上号。</p>
+<p><strong>2. 为什么 PauseState 用三档枚举而不是布尔？</strong></p>
+<p>三档允许&quot;软刹车&quot;和&quot;硬刹车&quot;分离。若只用布尔，权重更新前你无法优雅地等待在飞请求落地，只能一刀切；若强行在布尔之外用旁路标志位，就变成散落的 if，难以维护。代价是调度路径上每个分支都要查 pause 状态，多了一次分支判断——在 1 毫秒量级的调度 step 里可忽略，但代码路径确实变长了。</p>
+<p><strong>3. 为什么 <code>throttle_prefills</code> 是一个参数而不是独立方法？</strong></p>
+<p>调度器本身没有时钟——它不知道&quot;现在离上一次 prefill 过了多久&quot;。如果调度器自己做节流，就必须持有一个 step counter，并且要知道上游 <code>prefill_schedule_interval</code> 是多少。把它作为参数传入，调度器就保持&quot;纯函数式&quot;地按当前输入决策，时钟逻辑归引擎 core。代价是&quot;何时节流&quot;这个决策分散在两处：策略在引擎，执行在调度器，排查问题时需要两个文件对着看。</p>
+<p><strong>4. 这个抽象在高负载下的真正瓶颈在哪？</strong></p>
+<p>不是 <code>schedule()</code> 本身——它是纯 CPU 逻辑，微秒级。真正贵的是<strong>每次 schedule 都要向 KVCacheManager 请求块分配</strong>，尤其在开启 prefix caching 时，每次新请求都要做一次 prefix 命中查找（<code>KVCacheManager.get_computed_blocks</code> 里的 <code>find_longest_cache_hit</code>）。当每步有几百个请求入队、prefix cache 命中率又很高时，CPU 侧的 block 查找和哈希会成为新的瓶颈。所以 vLLM 在 KVCacheManager 里做了&quot;pinned 命中块&quot;、&quot;空块复用以免 GC&quot;等优化——那些是第 6 章 <a href="06_kvcachemanager.html">KVCacheManager</a> 的内容，本章只需知道：<strong>调度器的上限不在自己内部，而在它调用的那些管理器的 CPU 开销上</strong>。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：vLLM 的 Scheduler 和操作系统调度器，异同点在哪？</strong></p>
+<p>相同点：都在资源受限时决定&quot;谁先跑&quot;，都要在吞吐和延迟之间权衡，都有抢占/preemption 的概念（vLLM 里的 preempt 就是把 running 请求踢回 waiting）。不同点有三：其一，vLLM 的&quot;CPU&quot;（GPU）一步只跑一批，因此调度粒度是&quot;每一步的 token 数&quot;而不是&quot;时间片&quot;；其二，vLLM 调度器不持有时间片的概念，它不设&quot;这个请求跑多少毫秒后被打断&quot;，只看&quot;这一轮能不能塞下&quot;；其三，操作系统的调度对象是线程/进程，vLLM 是请求—序列，且一个请求在多步之间是连续演化的（KV cache 累积），不能像线程那样任意切走再切回。常见误区：把 <code>chunked prefill</code> 说成&quot;抢占&quot;——它不是，它是同一个请求自己分片，不涉及把别人赶走。</p>
+<p><strong>Q2：为什么 <code>schedule()</code> 和 <code>update_from_output()</code> 要分开？</strong></p>
+<p>机制层面：<code>schedule()</code> 产出计划，<code>update_from_output()</code> 接收结果并更新状态，中间隔着一个异步的前向过程。数值层面：在 multiproc 部署下，<code>SchedulerOutput</code> 要过 IPC 到 EngineCore 子进程，结果同样要过 IPC 回来，这段时间调度器可以去处理新请求或做 prefill 预测。边界：如果把两者合并，调度器就变成同步阻塞，无法与 ZMQ 输入、StatLogger、输出通道路由共存。常见错误答案：&quot;因为前向可能要很久&quot;——那只解释了必要性，没解释为什么分开能带来收益；真正的收益在于 <strong>EngineCore 的输入/输出/调度三条链路可以并行</strong>，这是 vLLM V1 架构的核心解耦。</p>
+<p><strong>Q3：chunked prefill 在调度器里到底是怎么实现的？</strong></p>
+<p>机制层面：<code>schedule()</code> 里的 <code>num_scheduled_tokens[req_id]</code> 不再固定等于 prompt 长度，而是受两个上限约束——<code>max_num_batched_tokens - 已分配</code> 和 <code>budget</code> 里剩余的 token 预算。两者取小，剩下的下一轮再算。状态层面：<code>request.num_computed_tokens</code> 会累加，<code>is_prefill_chunk</code> 标志被置位；<code>AsyncScheduler</code> 里会为它跳过 placeholder 的累加。边界：chunked prefill 会改变 TTFT 的分布——一个长 prompt 可能被分成 5 步算完，TTFT 从&quot;一步 100ms&quot;变成&quot;五步累计 120ms&quot;，但换来的是其他请求可以在中间插队。常见陷阱：把 <code>max_num_batched_tokens</code> 和 <code>max_num_seqs</code> 混为一谈——前者是 token 预算，后者是请求数预算，两者没有换算关系。</p>
+<p><strong>Q4：PauseState 三种状态分别用在什么场景？</strong></p>
+<p>机制层面：<code>UNPAUSED</code> 是稳态；<code>PAUSED_NEW</code> 是&quot;新请求不接、老请求继续&quot;；<code>PAUSED_ALL</code> 是&quot;谁都不跑&quot;。场景层面：<code>PAUSED_NEW</code> 用于权重热更新前的准备——先让已经在 GPU 上的请求落地，避免新请求读到旧权重；<code>PAUSED_ALL</code> 用于 sleep 模式或需要全局一致的 KV cache 重置操作。边界：<code>reset_prefix_cache(reset_running_requests=True)</code> 内部就会先把状态推到 <code>PAUSED_ALL</code>，把 running 里的请求踢回 waiting，然后清空缓存，最后恢复 <code>UNPAUSED</code>。常见误区：以为 pause 是&quot;优雅关闭&quot;——它不是，pause 只是<strong>调度器层面的暂停</strong>，进程本身还活着，随时可以 resume。</p>
+<p><strong>Q5：Scheduler 和 KVCacheManager 的职责边界在哪里？</strong></p>
+<p>机制层面：Scheduler 决定&quot;这一步给哪些请求算多少 token&quot;，KVCacheManager 决定&quot;这些 token 的 KV 块从哪个物理格子里来&quot;。Scheduler 在 <code>schedule()</code> 里调用 <code>get_computed_blocks()</code> 查 prefix 命中，再调用 <code>allocate_slots()</code> 借块；返回的 <code>KVCacheBlocks</code> 被塞进 <code>SchedulerOutput</code>，最终变成 block table 交给 Worker 消费。边界：Scheduler 不关心块从哪来、什么哈希策略、要不要做 prefix 缓存，它只拿到一个透明的 <code>KVCacheBlocks</code> 句柄。代价：如果 KVCacheManager 的接口设计不够&quot;可组合&quot;，Scheduler 就必须感知它内部结构——这也是为什么 <code>KVCacheBlocks</code> 被设计成&quot;只暴露 block_ids 和 add 操作&quot;的裸 API（<code>vllm/v1/core/kv_cache_manager.py</code> 里的 <code>get_block_ids</code> 和 <code>__add__</code>）。常见陷阱：把 KVCacheManager 当成&quot;显存池&quot;——它本质上是&quot;KV 块的哈希表 + LRU + 引用计数&quot;，比裸池复杂得多。</p>
+<p>下一章我们要把镜头拉远：调度器每一次 <code>schedule()</code> 都是由谁在什么循环里驱动的？<code>SchedulerOutput</code> 出去之后，谁接住它？答案在 <a href="08_llmengine.html">LLMEngine</a>——那个把输入处理、EngineCore 调度、输出处理串成一条稳定流水线的地方。</p>
+<nav class="bottom"><span><a href="06_kvcachemanager.html">← KVCacheManager</a></span><span><a href="08_llmengine.html">LLMEngine →</a></span></nav>
+</body>
+</html>

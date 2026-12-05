@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前端与交互 — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>前端与交互 — Ollama</h1>
+<blockquote>
+<p>Lens：<code>ch12-frontend</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（app/ui/app/src/components/AppSidebar.tsx, app/ui/app/src/components/Chat.tsx, app/ui/app/src/components/ChatForm.tsx, app/ui/app/src/components/ChatIcon.tsx, app/ui/app/src/components/ChatSidebar.tsx, app/ui/app/src/components/ClaudeDesktopModelsSettings.interaction.test.tsx, app/ui/app/src/components/ClaudeDesktopModelsSettings.test.tsx, app/ui/app/src/components/ClaudeDesktopModelsSettings.tsx…）</p>
+</blockquote>
+<h2>1. List every screen in the app</h2>
+<p>下面按 Ollama 的核心聊天流程走：从空白新对话到具体会话。侧边栏里的 Apps、Settings 是平行入口，不属于这条首次聊天路径。</p>
+<p><strong>Screen 1 — 新建对话（<code>/</code>，内部路由 <code>/c/new</code>；root <code>&lt;Chat&gt;</code> 的新建分支，核心子组件 <code>&lt;ChatForm&gt;</code>）。</strong> 首次打开应用，用户看到的是一块居中的输入区，而不是消息列表；上面有模型选择器，下面有多行输入框，以及附件、联网搜索、思考开关和发送按钮。这个页面是浏览器端渲染的 React 单页应用，模型和健康状态由 <code>useSelectedModel</code>、<code>useHealth</code> 等 hook 取。输入第一条消息并提交后，<code>useSendMessage</code> 会创建聊天；收到 <code>chat_created</code> 事件时，路由跳到 <code>/c/$chatId</code>。此时还没有历史消息，侧边栏只负责导航和最近聊天入口。</p>
+<p><strong>Screen 2 — 对话进行中（<code>/c/$chatId</code>；root <code>&lt;Chat&gt;</code> 的已有会话分支，核心子组件 <code>&lt;MessageList&gt;</code> 和固定在底部的 <code>&lt;ChatForm&gt;</code>）。</strong> 发送成功后，页面变成完整会话：上方是可滚动的消息列表，用户消息和助手回复依次出现；下方输入框固定住，继续发消息不会丢失上下文。浏览器端通过 <code>useChat</code> 查询会话，<code>useIsStreaming</code> 控制“一边生成一边显示”的流式回复，<code>useDownloadProgress</code> 或 <code>isWaitingForLoad</code> 会在消息区显示模型下载或加载进度。用户还能编辑旧消息、取消生成、复制回复；如果云模型未登录，输入框上方会出现 <code>DisplayLogin</code> 登录条。这个屏幕是同一个 <code>&lt;Chat&gt;</code> 组件的另一分支，URL 从新建状态变成具体 <code>chatId</code>。</p>
+<pre class="mermaid">stateDiagram-v2
+    [*] --> NewChat
+    NewChat: 新建对话（/）
+    NewChat --> Conversation: 输入第一条消息并提交，chat_created 后跳转
+    Conversation: 对话进行中（/c/chatId）
+    Conversation --> Conversation: 继续发消息或编辑旧消息后重发
+</pre>
+<h2>2. Open one screen and read the component tree</h2>
+<h2>选定屏幕</h2>
+<p>已有会话的聊天主区（<code>Chat</code>）。<br />
+说明：<code>ChatSidebar</code> 是应用外壳，和 <code>Chat</code> 在窗口里并列；但 <code>Chat.tsx</code> 的根 JSX 只负责右侧聊天主区。为避免把外层导航误画成 <code>Chat</code> 的子节点，下面三张视图都聚焦 <code>Chat</code> 根组件。</p>
+<hr />
+<h2>1. 可见线框</h2>
+<pre><code class="language-text">聊天主区（Chat）
+├─ 消息滚动区（section）
+│  └─ 消息列表（MessageList）
+└─ 底部停靠区（div）
+   ├─ 模型更新提示（DisplayStale，条件显示）
+   ├─ 登录提示（DisplayLogin，条件显示）
+   └─ 输入表单（ChatForm）
+      ├─ 附件预览（ImageThumbnail，条件显示）
+      ├─ 文本输入框（textarea）
+      ├─ 思考级别按钮（ThinkButton）
+      ├─ 联网搜索按钮（WebSearchButton）
+      ├─ 模型选择器（ModelPicker）
+      ├─ 发送/停止按钮（button）
+      ├─ 错误提示（ErrorMessage，条件显示）
+      └─ 表单内登录提示（DisplayLogin，条件显示）
+</code></pre>
+<p><code>FileUpload</code> 是包住整个聊天主区的透明上传层，线框里不画成可见矩形；它在组件树和 JSX 中出现。</p>
+<hr />
+<h2>2. 组件树</h2>
+<ul>
+<li><code>&lt;Chat&gt;</code> (<code>app/ui/app/src/components/Chat.tsx</code>)
+<ul>
+<li><code>&lt;FileUpload&gt;</code> (<code>app/ui/app/src/components/FileUpload.tsx</code>) — 不可见上传包装层
+<ul>
+<li><code>&lt;main&gt;</code>（原生元素；<code>Chat.tsx</code>）
+<ul>
+<li><code>&lt;section&gt;</code>（原生元素；<code>Chat.tsx</code>）
+<ul>
+<li><code>&lt;MessageList&gt;</code> (<code>app/ui/app/src/components/MessageList.tsx</code>)</li>
+</ul>
+</li>
+<li><code>&lt;div&gt;</code> 底部停靠区（原生元素；<code>Chat.tsx</code>）
+<ul>
+<li><code>&lt;DisplayStale&gt;</code> (<code>app/ui/app/src/components/DisplayStale.tsx</code>) — 条件显示</li>
+<li><code>&lt;DisplayLogin&gt;</code> (<code>app/ui/app/src/components/DisplayLogin.tsx</code>) — 条件显示</li>
+<li><code>&lt;ChatForm&gt;</code> (<code>app/ui/app/src/components/ChatForm.tsx</code>)
+<ul>
+<li><code>&lt;ImageThumbnail&gt;</code> (<code>app/ui/app/src/components/ImageThumbnail.tsx</code>) — 条件显示</li>
+<li><code>&lt;textarea&gt;</code>（原生元素；<code>ChatForm.tsx</code>）</li>
+<li><code>&lt;ThinkButton&gt;</code> (<code>app/ui/app/src/components/ThinkButton.tsx</code>)</li>
+<li><code>&lt;WebSearchButton&gt;</code> (<code>app/ui/app/src/components/WebSearchButton.tsx</code>)</li>
+<li><code>&lt;ModelPicker&gt;</code> (<code>app/ui/app/src/components/ModelPicker.tsx</code>)</li>
+<li><code>&lt;button&gt;</code> 发送/停止按钮（原生元素；<code>ChatForm.tsx</code>）</li>
+<li><code>&lt;ErrorMessage&gt;</code> (<code>app/ui/app/src/components/ErrorMessage.tsx</code>) — 条件显示</li>
+<li><code>&lt;DisplayLogin&gt;</code> (<code>app/ui/app/src/components/DisplayLogin.tsx</code>) — 条件显示</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<p><code>ChatForm</code> 的内部控件由 <code>ChatForm.tsx</code> 自己渲染；在 <code>Chat.tsx</code> 的根 JSX 里，它整体折叠成一个 <code>&lt;ChatForm&gt;</code> 标签。</p>
+<hr />
+<h2>3. 根组件 JSX 摘录</h2>
+<p><code>app/ui/app/src/components/Chat.tsx</code> 的已有会话分支：</p>
+<pre><code class="language-tsx">return chatId === &quot;new&quot; || chatQuery ? (
+  &lt;FileUpload
+    onFilesAdded={handleFilesProcessed}
+    selectedModel={selectedModel}
+    hasVisionCapability={hasVisionCapability}
+  &gt;
+    {chatId === &quot;new&quot; ? (
+      /* 新会话空状态：居中的 ChatForm */
+      &lt;div className=&quot;flex flex-col h-screen justify-center relative&quot;&gt;
+        &lt;div className=&quot;px-6&quot;&gt;
+          &lt;ChatForm hasMessages={false} onSubmit={handleChatFormSubmit} ... /&gt;
+        &lt;/div&gt;
+      &lt;/div&gt;
+    ) : (
+      &lt;main className=&quot;flex h-screen w-full flex-col relative ...&quot;&gt;
+        &lt;section ref={containerRef} className=&quot;flex-1 overflow-y-auto ...&quot;&gt;
+          &lt;MessageList
+            messages={messages}
+            spacerHeight={spacerHeight}
+            isWaitingForLoad={isWaitingForLoad}
+            isStreaming={isStreaming}
+            downloadProgress={downloadProgress}
+            error={chatError}
+            browserToolResult={browserToolResult}
+          /&gt;
+        &lt;/section&gt;
+
+        &lt;div className=&quot;flex-shrink-0 sticky bottom-0 z-20&quot;&gt;
+          {selectedModel &amp;&amp; shouldShowStaleDisplay &amp;&amp; (
+            &lt;div className=&quot;pb-2&quot;&gt;
+              &lt;DisplayStale model={selectedModel} ... /&gt;
+            &lt;/div&gt;
+          )}
+          {chatError &amp;&amp; chatError.code === &quot;cloud_unauthorized&quot; &amp;&amp; (
+            &lt;div className=&quot;pb-2&quot;&gt;
+              &lt;DisplayLogin error={chatError} /&gt;
+            &lt;/div&gt;
+          )}
+          &lt;ChatForm hasMessages={messages.length &gt; 0} ... /&gt;
+        &lt;/div&gt;
+      &lt;/main&gt;
+    )}
+  &lt;/FileUpload&gt;
+) : (
+  &lt;div&gt;Loading...&lt;/div&gt;
+);
+</code></pre>
+<p>这些矩形和 JSX 是同一棵树：<code>FileUpload</code> 包住 <code>main</code>，<code>main</code> 里一个可滚动的 <code>section</code> 放消息列表，另一个停靠 <code>div</code> 依次放条件提示和输入表单。</p>
+<hr />
+<h2>4. 带走一句话</h2>
+<p>这屏的组织方式是“组合式组件树”：可见的大盒子对应父组件，小盒子对应子组件；<code>Chat</code> 只负责布局、条件显示和把职责委托出去，消息、提示和输入表单各自在自己的组件里生长。</p>
+<h2>3. Trace one click through the five trigger kinds</h2>
+<p><strong>追踪动作：在新会话里发送第一条消息</strong></p>
+<ol>
+<li>
+<p><strong>Step 1 — click：点击侧边栏的 Chat 导航项</strong><br />
+用户可能正停在 Apps、Settings 或某个旧会话里；点下 Chat 后，导航项获得焦点/按下反馈，TanStack Router 开始准备切换页面，而不是整页刷新。触发的是 <code>app/ui/app/src/components/AppSidebar.tsx</code> 里的 <code>&lt;Link to=&quot;/c/$chatId&quot; params={{ chatId: &quot;new&quot; }} ...&gt;</code>。React 先处理这次合成点击事件，<code>Link</code> 再拦截浏览器默认跳转，把控制权交给客户端路由。</p>
+</li>
+<li>
+<p><strong>Step 2 — route：新会话页 <code>/c/new</code> 挂载</strong><br />
+点击之后真正把画面换掉的是路由触发器：TanStack Router 匹配到 <code>/c/$chatId</code>，把 <code>chatId</code> 设成 <code>&quot;new&quot;</code>，于是 <code>Chat</code> 组件出现。用户从旧页面进入一个只有输入框的空聊天页；<code>app/ui/app/src/components/Chat.tsx</code> 里随之执行 <code>const chatQuery = useChat(chatId === &quot;new&quot; ? &quot;&quot; : chatId);</code>。框架根据路由参数重新渲染组件树，<code>ChatForm</code> 被挂到新会话的 <code>chatId</code> 上。</p>
+</li>
+<li>
+<p><strong>Step 3 — submit：输入文字并发送消息</strong><br />
+页面挂载后，用户把文字交给表单，这时新的触发器是 submit：输入框里的草稿进入发送流程，界面进入“已提交、等待回复”的状态。触发点是 <code>app/ui/app/src/components/Chat.tsx</code> 里的 <code>onSubmit={handleChatFormSubmit}</code>，处理器内部调用 <code>sendMessageMutation.mutate({ ... })</code>。React 处理表单提交事件，TanStack Query 的 mutation 负责发请求并跟踪 pending 状态，所以按钮和消息区可以根据发送状态更新。</p>
+</li>
+<li>
+<p><strong>Step 4 — route：<code>chat_created</code> 事件切到真实会话 URL</strong><br />
+服务端确认新会话后，流程交给一次代码主动触发的路由变化：URL 从 <code>/c/new</code>（或掩码后的 <code>/</code>）变成 <code>/c/&lt;chatId&gt;</code>，<code>Chat</code> 组件拿到真正的会话 id。触发的是 <code>app/ui/app/src/components/Chat.tsx</code> 里的 <code>navigate({ to: &quot;/c/$chatId&quot;, params: { chatId: event.chatId } })</code>。TanStack Router 更新路由参数并重新渲染，浏览器不会重新加载整页；这一步让“临时新会话”变成可查询、可分享的真实会话。</p>
+</li>
+<li>
+<p><strong>Step 5 — query：<code>useChat</code> 查询结果落地，消息列表出现</strong><br />
+URL 变成真实 <code>chatId</code> 后，新的触发器是查询结果落地：用户先看到空列表或加载状态，随后自己的消息和助手回复被填进 <code>MessageList</code>。关键是 <code>app/ui/app/src/components/Chat.tsx</code> 里的 <code>const chatQuery = useChat(chatId === &quot;new&quot; ? &quot;&quot; : chatId);</code>，以及 <code>const allMessages = chatQuery?.data?.chat?.messages ?? [];</code>。TanStack Query 从缓存或网络拿到会话数据，数据到达后触发 React 重新渲染，组件树把新消息画到屏幕上。</p>
+</li>
+<li>
+<p><strong>Step 6 — effect：自动滚动到最新消息</strong><br />
+消息进入 DOM 后，最后接管的是 effect：用户看到的滚动位置从旧位置跳到会话底部，最新消息完整露出。触发的是 <code>app/ui/app/src/components/Chat.tsx</code> 里的 <code>useLayoutEffect</code>，其中执行 <code>containerRef.current.scrollTop = containerRef.current.scrollHeight;</code>。React 在 DOM 提交后、浏览器绘制前运行 layout effect，所以滚动调整不会先闪一下旧位置；同一片区域还配合 <code>useMessageAutoscroll</code> 处理流式消息增长。</p>
+</li>
+</ol>
+<p><strong>这段追踪揭示了什么</strong><br />
+这段路径说明 UI 不是由“点击直接改页面”堆出来的，而是路由、表单状态、服务端数据和 DOM effect 分层协作：TanStack Router 管理会话身份，React 本地状态管理输入，TanStack Query 管理消息数据，effect 只处理滚动这类浏览器副作用。每个用户动作都沿着同一棵组件树传播，最终由状态变化触发重新渲染；这也是为什么一个“发送消息”的点击会同时经过 click、submit、route、query 和 effect 五种触发源。</p>
+
+</body>
+</html>

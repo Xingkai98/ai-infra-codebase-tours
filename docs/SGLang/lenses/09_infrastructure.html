@@ -1,0 +1,191 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — SGLang</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — SGLang</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（.github/workflows/_docker-build-and-publish.yml, .github/workflows/release-docker-ci.yml, .github/workflows/_docker-cleanup-nightly.yml, .github/workflows/_pr-test-rust-ext-build.yml, .github/workflows/_pr-test-sgl-kernel-build.yml, .github/workflows/_pr-test-sgl-router-build.yml, .github/workflows/_sgl-router-docker.yml, .github/workflows/amd-ci-job-monitor.yml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<h2>一页纸：SGLang 的“部署”到底是什么</h2>
+<p><strong>一句话</strong>：这个仓库没有“部署一个常驻服务”的传统基础设施——没有 Compose、没有 k8s、没有 systemd。它的“生产环境”是 GitHub Actions 上由 <strong>24 个 workflow 组成的镜像工厂</strong>，产物是一批推到 Docker Hub 的镜像、wheel 和二进制。</p>
+<p>把两读想成一家工厂：</p>
+<ul>
+<li><strong>(A) 控制室</strong> —— 谁在几点按哪个按钮：workflow YAML、secrets、cron 表、runner 标签。</li>
+<li><strong>(B) 生产线</strong> —— 按钮按下后真正把源码变成可运行镜像的配方：Dockerfile、<code>build.sh</code>、安装脚本。</li>
+</ul>
+<hr />
+<h3>映射表</h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>回答它的文件</th>
+<th>最显著计数</th>
+<th>属于哪一侧</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td><strong>缺失</strong>：输入里没有 <code>docker-compose.yml</code>、k8s manifest、<code>Procfile</code>、systemd unit</td>
+<td><strong>0 个常驻服务</strong>；执行者是 ~8 类自托管 runner 标签（<code>x64-docker-build-node</code>、<code>arm-docker-build-node</code>、<code>amd-docker-scale</code>、<code>1-gpu-h100</code>、<code>8-gpu-h200</code>…）+ 3 个 GitHub 托管镜像</td>
+<td>(A) 平台自身</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像 / 构建？</td>
+<td><code>docker/Dockerfile</code>、<code>docker/ci.Dockerfile</code>、<code>docker/rocm.Dockerfile</code>、<code>docker/rocm-gfx1151.Dockerfile</code>、<code>docker/sgl-router.Dockerfile</code>（只被引用，正文未在输入中）；<code>python/sglang/kernels/aot/build.sh</code>、<code>sgl-router/scripts/build.sh</code></td>
+<td><strong>5 个 Dockerfile + 2 个构建脚本</strong>，另有 1 个由 <code>patch-docker-dev.yml</code> 用 heredoc 现写的临时 Dockerfile</td>
+<td>(B) 生产线</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/</code> 目录</td>
+<td><strong>24 个 workflow</strong>，其中 7 个是 <code>workflow_call</code> 可复用件；发布到 <strong>6 个 Docker Hub 仓库</strong>（<code>lmsysorg/sglang</code>、<code>sglang-staging</code>、<code>sglang-ci</code>、<code>sglang-rocm</code>、<code>sgl-router</code>、<code>rocm/sgl-dev</code>）</td>
+<td>(A) 平台自身</td>
+</tr>
+<tr>
+<td>4</td>
+<td>部署？</td>
+<td><code>_docker-build-and-publish.yml</code>、<code>release-docker-amd-rocm10.yml</code>、<code>patch-docker-dev.yml</code></td>
+<td><strong>0 个 deploy 脚本 / Terraform / Ansible</strong>；“部署”= 打 tag 推 Docker Hub，由 cron + <code>workflow_dispatch</code> 触发（约 11 条定时表）</td>
+<td>(A) 平台自身</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置与密钥？</td>
+<td>workflow 顶层的 <code>env:</code> / <code>inputs:</code> 块 + GitHub Actions secrets；钉版本文件 <code>docker/mega-release-ref.txt</code></td>
+<td><strong>~10 个具名 secret</strong>；<strong>0 个 <code>.env</code></strong>；0 个 Vault/Consul</td>
+<td>(A) 平台自身</td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h3>(A) 运行平台本身的配置：24 个 workflow 分四簇</h3>
+<ul>
+<li><strong>造镜像并推送</strong>：<code>_docker-build-and-publish.yml</code>（sglang 多架构，CUDA 13.0.3，amd64/arm64 各建一次再合并 manifest）、<code>release-docker-ci.yml</code>（<code>docker/ci.Dockerfile</code> → <code>lmsysorg/sglang-ci</code>，blackwell 默认 arm64、hopper 默认 amd64）、<code>_sgl-router-docker.yml</code> + <code>nightly-sgl-router-docker.yml</code>、<code>release-docker-amd-rocm10.yml</code>、<code>release-docker-amd-gfx1151-nightly.yml</code>、<code>release-docker-amd-miles-rocm10-nightly.yml</code>。</li>
+<li><strong>给已发布的镜像打补丁</strong>：<code>patch-docker-dev.yml</code> —— 全仓库唯一像“deploy script”的东西。它读出基础镜像内嵌的 commit，把指定 PR 或最新 main 合进去、生成二进制 patch，再用内联 Dockerfile <code>git apply</code> 后<strong>覆盖 push 同名 tag</strong>。生产热修走的就是这条。</li>
+<li><strong>PR 里预编译一次，分发给几十个测试 stage</strong>：<code>_pr-test-sgl-kernel-build.yml</code>、<code>_pr-test-rust-ext-build.yml</code>、<code>_pr-test-sgl-router-build.yml</code>。逻辑都是“content-hash 缓存 → 命中就发 artifact，未命中才真编译”。</li>
+<li><strong>看门狗与报告</strong>：<code>amd-ci-job-monitor.yml</code>、<code>ci-auto-bisect.yml</code>（失败自动二分找坏 commit）、<code>ci-coverage-overview.yml</code>、<code>ci-failure-monitor.yml</code> / <code>ci-failure-monitor-diffusion-npu.yml</code>、<code>ci-lark-notify.yml</code>、<code>mlu-ci-reliability-report.yml</code>、<code>ci-model-inventory.yml</code>、<code>ci-permissions-check.yml</code>、<code>ci-scripts-test.yml</code>、两个 <code>diffusion-ci-gt-gen*</code> 基准图生成。</li>
+</ul>
+<h3>(B) 平台运行来生成产物的代码</h3>
+<ul>
+<li><strong>5 个 Dockerfile</strong> 各自对应一个可发布镜像：主镜像、CI job 容器、ROCm、gfx1151、router。</li>
+<li><strong>构建脚本</strong>：<code>python/sglang/kernels/aot/build.sh</code>（sgl-kernel wheel）、<code>sgl-router/scripts/build.sh</code>（router 二进制）、<code>scripts/ci/utils/install_rust_protoc.sh</code>、<code>scripts/ci/cuda/ci_install_dependency.sh</code>、<code>scripts/ci/npu/npu_ci_install_dependency.sh</code>。</li>
+<li><strong>一个例外值得记住</strong>：<code>release-docker-amd-miles-rocm10-nightly.yml</code> 的“代码”根本不在本仓库——它 checkout <code>radixark/miles</code>，再跑那边的 <code>docker/build.py</code>。跨仓库的构建链，排查时要跳出去看。</li>
+</ul>
+<blockquote>
+<p><strong>本次输入的盲点</strong>：一个 Dockerfile 正文都没抓到，只有对它们的引用；<code>_pr-test-rust-ext-build.yml</code> 和 <code>diffusion-ci-gt-gen.yml</code> 两个文件在结尾处被截断。所以 (B) 侧目前只能“知道有哪些生产线”，看不到“生产线内部怎么接线”。</p>
+</blockquote>
+<hr />
+<h3>两个必答问题</h3>
+<p><strong>配置在哪？</strong>
+不在 <code>.env</code>，也不在配置中心。它散在 <code>.github/workflows/*.yml</code> 的 <code>env:</code> 和每个可复用 workflow 的 <code>inputs:</code> 里（例如 <code>CUDA_VERSION=13.0.3</code>、<code>CU_VERSION=cu130</code>、<code>BUILD_TYPE=all</code>）；密钥全在 GitHub Actions secrets（<code>DOCKERHUB_USERNAME</code> / <code>DOCKERHUB_TOKEN</code>、<code>DOCKERHUB_AMD_*</code>、<code>GH_PAT_FOR_NIGHTLY_CI_DATA</code>、<code>ANTHROPIC_API_KEY</code>、<code>LARK_WEBHOOK</code>、<code>HF_TOKEN</code>、<code>SGLANG_DIFFUSION_CI_HF_TOKEN</code>）。少数算“真配置文件”的：<code>docker/mega-release-ref.txt</code>（把 Mega 依赖钉死到 40 位 commit）、<code>scripts/ci/runner_configs.yml</code>、<code>scripts/ci/stage_models_overrides.json</code>、<code>.github/CI_PERMISSIONS.json</code>。</p>
+<p><strong>部署逻辑在哪跑？</strong>
+在 GitHub Actions 的 runner 上，用 <code>docker buildx build ... --push</code> 直接推 Docker Hub——<strong>没有独立的部署服务器，没有 GitOps controller</strong>。重活落在自托管 runner（<code>x64-docker-build-node</code>、<code>arm-docker-build-node</code>、<code>amd-docker-scale</code>、<code>1-gpu-h100</code>…），<code>ubuntu-latest</code> 只负责编排和合并 manifest。触发方式只有两种：cron（夜里批量重建 nightly 镜像）+ 手动 <code>workflow_dispatch</code>。换句话说：<strong>“发版”不是某人 ssh 上去跑脚本，而是到点自动推 tag。</strong></p>
+<hr />
+<h3>缺了什么，意味着什么</h3>
+<table>
+<thead>
+<tr>
+<th>缺失</th>
+<th>含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>无 Compose / k8s / Terraform / Ansible / systemd</td>
+<td>这个仓库不负责“把服务跑起来”，只负责“把可运行的东西造出来”。真正跑 SGLang 的编排在用户侧。</td>
+</tr>
+<tr>
+<td>无 <code>.env</code> / secret manager 配置</td>
+<td>所有凭据只能由 GitHub 注入；离开这套 Actions 流水线就复制不出来。</td>
+</tr>
+<tr>
+<td>无独立 deploy 脚本（除 <code>patch-docker-dev.yml</code> 这个热修特例）</td>
+<td>回滚 = 重指旧 tag 或重跑一次 patch，没有“部署版本号”这样的显式账本。</td>
+</tr>
+</tbody>
+</table>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（什么在运行）：没有 Compose、k8s 清单或 Procfile；输入里没有“长期运行的服务”定义。</strong>
+能看到的“运行”是 GitHub Actions 的定时/手动作业，例如 <code>release-docker-ci.yml:36-38</code> 每天 03:00 UTC 构建 CI 镜像，<code>nightly-sgl-router-docker.yml:3-5</code> 每天 02:00 UTC 构建 router 镜像。这个缺席说明仓库是“造镜像和跑测试”的基础设施仓库，真实生产拓扑（端口、副本数、健康检查）不在这些文件里。</p>
+<p><strong>2（镜像/构建）：CI 调用 5 个 Dockerfile 路径，但 Dockerfile 正文不在输入里。</strong>
+这 5 个路径是 <code>docker/Dockerfile</code>、<code>docker/ci.Dockerfile</code>、<code>docker/sgl-router.Dockerfile</code>、<code>docker/rocm.Dockerfile</code> 和 <code>docker/rocm-gfx1151.Dockerfile</code>。例如 <code>_docker-build-and-publish.yml:164-178</code> 用 <code>docker/Dockerfile</code> 的 <code>framework_final</code> 目标构建 CUDA 13 的 <code>linux/amd64</code> 镜像，<code>release-docker-ci.yml:145-156</code> 用 <code>docker/ci.Dockerfile</code> 构建 CI 作业容器，<code>_sgl-router-docker.yml:64-67</code> 用 <code>docker/sgl-router.Dockerfile</code> 构建 router。AMD 线还在 <code>release-docker-amd-rocm10.yml:107-108</code> 和 <code>release-docker-amd-gfx1151-nightly.yml:67-73</code> 引用 ROCm Dockerfile。因为 Dockerfile 内容缺失，读者只能知道构建入口和 build args，无法判断基础镜像、系统包、entrypoint 或镜像体积。</p>
+<p><strong>3（谁构建并发布）：24 个 GitHub Actions 文件，发布入口分成 4 类。</strong>
+<code>release-docker-ci.yml:200-206</code> 生成 <code>blackwell</code> 滚动标签和 <code>nightly-blackwell-&lt;date&gt;-&lt;sha&gt;</code>；<code>_sgl-router-docker.yml:112-125</code> 把 amd64/arm64 两个 digest（镜像指纹）合成一个 multi-arch manifest（多架构清单）；<code>release-docker-amd-rocm10.yml:107-135</code> 推 <code>rocm/sgl-dev</code> 再转推到 <code>lmsysorg/sglang-rocm</code>。<code>_docker-cleanup-nightly.yml:13-17</code> 默认每个前缀只保留最近 14 个 nightly 标签。这说明团队不是发一个通用镜像，而是按硬件/组件拆成多条发布线。</p>
+<p><strong>4（部署动作）：没有生产部署脚本；这里的“部署”是构建并推送 Docker 镜像标签。</strong>
+<code>release-docker-amd-rocm10.yml:29-30</code> 每天 09:00 UTC 跑，<code>:107-119</code> 用 <code>docker/rocm.Dockerfile</code> 构建并推 <code>rocm/sgl-dev:&lt;version&gt;-&lt;rocm_tag&gt;-&lt;date&gt;</code>，<code>:131-135</code> 再打标签推到 <code>lmsysorg/sglang-rocm</code>。<code>patch-docker-dev.yml:151-175</code> 是另一种发布动作：把选定的 PR 补丁打进基础镜像，再 <code>--push</code> 到 <code>lmsysorg/sglang:&lt;output_tag&gt;</code>。输入里没有回滚 workflow；只有 <code>_docker-cleanup-nightly.yml:66-74</code> 会删除超过保留数的旧标签，所以回滚更像手动重新指向旧 tag。</p>
+<p><strong>5（胶水层）：配置和密钥集中在 GitHub Actions 的 secrets（加密凭据）与 env，而不是 <code>.env</code> 文件。</strong>
+<code>_docker-build-and-publish.yml:149-153</code> 用 <code>DOCKERHUB_USERNAME</code>/<code>DOCKERHUB_TOKEN</code> 登录 Docker Hub；<code>release-docker-amd-rocm10.yml:82-86</code> 用 <code>DOCKERHUB_AMD_USERNAME</code>/<code>DOCKERHUB_AMD_TOKEN</code>；<code>release-docker-ci.yml:74-78</code> 把 <code>CU_VERSION</code> 默认成 <code>cu130</code>、<code>CUDA_VERSION</code> 默认成 <code>13.0.3</code>，并区分 <code>blackwell</code>/<code>hopper</code>。<code>release-docker-amd-rocm10.yml:44</code> 用 <code>environment: prod</code> 把发布环境挂到 GitHub 的受保护环境上。这说明团队把凭据放在仓库 secret 里，把硬件/版本差异写成 workflow env；代价是配置分散在多个 workflow 中，改一个默认值要跨文件搜索。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>先说明范围：这个仓库没有 <code>kubectl rollout</code>、systemd 或“停旧容器”的脚本；它的部署产物是 Docker Hub 镜像，消费者是外部 runner。下面追 <code>release-docker-ci.yml</code> 的夜间 Blackwell CI 镜像发布：一次 push 到 main 后，下一次 <code>0 3 * * *</code> 定时任务会构建当时 main 的 HEAD，发布 <code>lmsysorg/sglang-ci:blackwell</code> 和 <code>nightly-blackwell-&lt;date&gt;-&lt;sha8&gt;</code>，再清理旧 nightly tag。这是本仓最常见、且带“旧版本退休”的路径。</p>
+<ul>
+<li>
+<p><strong>Hop 1（定时触发器醒来）</strong>：对使用 CI 镜像的 runner 来说，发布不靠某个人记得点按钮，而是 main 有新提交后的下一次定时唤醒。<code>on.schedule.cron: &quot;0 3 * * *&quot;</code> 把发布排到每天 03:00 UTC（<code>release-docker-ci.yml:36-38</code>）；<code>concurrency.group</code> 用 <code>release-docker-ci-blackwell-nightly</code> 让滚动发布排队而不是互相取消（<code>release-docker-ci.yml:40-44</code>）。touches <code>CI</code>。</p>
+</li>
+<li>
+<p><strong>Hop 2（解析并锁定发布配置）</strong>：触发器只负责叫醒流水线；这一步的新职责是把“用哪套 CUDA、哪个 GPU family、哪些架构”固定成下游可直接消费的矩阵。对 runner 来说，这意味着不会因为默认值漂移而拉到错误镜像。<code>CU_VERSION=&quot;${CU_VERSION:-cu130}&quot;</code>、<code>CUDA_VERSION=&quot;${CUDA_VERSION:-13.0.3}&quot;</code>，blackwell 分支设 <code>IS_BLACKWELL=1 DEFAULT_ARCHES=arm64</code>，并校验 rolling tag 只能来自 <code>refs/heads/main</code>（<code>release-docker-ci.yml:65-109</code>）。touches <code>config</code>。</p>
+</li>
+<li>
+<p><strong>Hop 3（准备构建机并登录仓库）</strong>：配置定好后，新的职责是准备一台干净、已登录的构建机；没有这步，镜像既无法构建也无法推送。<code>actions/checkout@v4</code> 取代码（<code>release-docker-ci.yml:120-121</code>），<code>docker buildx prune ...</code> 清磁盘（<code>release-docker-ci.yml:123-127</code>），<code>docker/setup-buildx-action@v3</code> 启构建器（<code>release-docker-ci.yml:129-130</code>），<code>docker/login-action@v2</code> 登录 Docker Hub（<code>release-docker-ci.yml:132-136</code>）。touches <code>what-runs</code>。</p>
+</li>
+<li>
+<p><strong>Hop 4（按架构构建并推送 digest）</strong>：构建机就绪后，新的职责是把源码和 Dockerfile 真正变成镜像层；先只推“按 digest 寻址”的单架构镜像，不打人类可读 tag，这样后续合并时不会互相覆盖。夜间默认 <code>DEFAULT_ARCHES=arm64</code>，所以实际跑 <code>--platform linux/arm64</code>；命令是 <code>docker buildx build --platform linux/${matrix.arch} --output type=image,name=${IMAGE_REPO},push-by-digest=true,name-canonical=true,push=true -f docker/ci.Dockerfile --build-arg CUDA_VERSION=... --build-arg CU_VERSION=... --build-arg IS_BLACKWELL=...</code>（<code>release-docker-ci.yml:145-156</code>），随后从 <code>metadata-ci.json</code> 读 <code>containerimage.digest</code>（<code>release-docker-ci.yml:158</code>）。touches <code>image</code>。</p>
+</li>
+<li>
+<p><strong>Hop 5（把 digest 交给下游 job）</strong>：镜像字节已经在 registry，但发布流程还需要把“去哪个 digest 取镜像”可靠地交给下一个 job；这一步的新职责是跨 job 传递 digest，而不是传递可能被覆盖的 tag。<code>actions/upload-artifact@v4</code> 上传 <code>digest-${matrix.arch}</code>（<code>release-docker-ci.yml:164-169</code>）。touches <code>CI</code>。</p>
+</li>
+<li>
+<p><strong>Hop 6（下载 digest 并准备 manifest）</strong>：digest 到手后，新的职责是把单架构 digest 汇总成可发布的多架构 manifest；先重新收集材料并登录，才能写入 tag。<code>actions/download-artifact@v4</code> 用 <code>pattern: digest-*</code> 拉回文件（<code>release-docker-ci.yml:175-180</code>），<code>docker/setup-buildx-action@v3</code> 再启构建器（<code>release-docker-ci.yml:182-183</code>），<code>docker/login-action@v2</code> 重新登录 Docker Hub（<code>release-docker-ci.yml:185-189</code>）。touches <code>image</code>。</p>
+</li>
+<li>
+<p><strong>Hop 7（发布滚动 tag 和夜间 tag，新版本开始被拉取）</strong>：manifest 材料齐了，新的职责是给它人类可读、可拉取的 tag；从这一刻起，外部 runner 下一次 <code>docker pull lmsysorg/sglang-ci:blackwell</code> 就会拿到新 digest。<code>docker buildx imagetools create &quot;${TAGS[@]}&quot; &quot;${SOURCES[@]}&quot;</code> 同时写 <code>blackwell</code> 和 <code>nightly-blackwell-$(date +%Y%m%d)-${GITHUB_SHA:0:8}</code>（<code>release-docker-ci.yml:196-207</code>）。touches <code>deploy</code>。</p>
+</li>
+<li>
+<p><strong>Hop 8（删除超龄 nightly tag，旧版本退休）</strong>：新 tag 已经能被拉取，最后的职责是给旧 nightly tag 设保留上限并退休超龄版本；旧版本失去稳定名称，新 job 不会再拉到它。<code>cleanup-nightly</code> 调用时传入 <code>tag_prefixes: '[&quot;nightly-blackwell&quot;, &quot;nightly-hopper&quot;]'</code>（<code>release-docker-ci.yml:209-216</code>），<code>keep_count</code> 默认 14（<code>_docker-cleanup-nightly.yml:13-17</code>）；清理 job 调 <code>https://hub.docker.com/v2/repositories/${IMAGE_REPO}/tags/?page_size=100</code> 列 tag（<code>_docker-cleanup-nightly.yml:55-56</code>），再对超出保留数的 tag 发 <code>curl -X DELETE ... /tags/$tag/</code>（<code>_docker-cleanup-nightly.yml:70-74</code>）。touches <code>deploy</code>。</p>
+</li>
+</ul>
+<p>这条链把发布拆成两段：构建 job 只产出不可变的 digest，发布 job 再把 digest 组合成可变 tag；这样多架构/多 runner 不会在推 tag 时互相踩踏。旧版本退休不是删容器，而是控制 tag 的可发现性——rolling tag 覆盖、旧 nightly tag 按保留数删除，镜像 blob 仍留在 registry 等垃圾回收。它也暴露了这个仓库的边界：没有应用健康检查、流量切换或容器停止脚本，部署的“最后一公里”由外部 runner/消费者拉取新 tag 完成。</p>
+
+</body>
+</html>

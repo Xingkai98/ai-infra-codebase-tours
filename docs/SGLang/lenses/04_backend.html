@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>后端 — SGLang</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>后端 — SGLang</h1>
+<p><em>核心端点：<code>POST /v1/chat/completions</code></em></p>
+<p>sglang 是一个 LLM 服务系统，主要通过 OpenAI 兼容的 <code>POST /v1/chat/completions</code> 端点对外暴露，而这个仓库将该请求映射到六层：路由、中间件、处理器、服务、数据库和响应。文件计数揭示了一个以处理器为主、无服务的 API——0 个路由文件、1 个中间件、9 个处理器、0 个服务、663 个数据库层文件，以及 5 个响应文件——因此编排位于处理器中，而持久化/模型代码在体量上占主导。这种分布是需要牢记的架构事实：薄传输边界、无服务抽象，以及 chat-completions 路径背后非常庞大的数据库层。</p>
+<h2>流水线</h2>
+<pre class="mermaid">flowchart LR
+    Route[Route<br/>0 files<br/>no router crawled] --> Middleware[Middleware<br/>1 file<br/>patch_app_http_middleware]
+    Middleware --> Handler[Handler<br/>9 files<br/>Cosmos3MultiviewInputStage]
+    Handler --> Service[Service<br/>0 files<br/>no service crawled]
+    Service --> Database[Database<br/>663 files<br/>spatial_parallel_diffusers_decode]
+    Database --> Response[Response<br/>5 files<br/>ResponseParser]
+    Response -.-> OnCommit[after response<br/>reset caches and free KV pages]
+    classDef gap fill:#fde2e2,stroke:#c0392b
+    class Route,Service gap
+</pre>
+<h3>第 1 层 — Route：0 个文件，抓取中没有 URL 到函数的表</h3>
+<p>这里最终没有 Route 文件，这意味着 URL 绑定位于 OpenAI 入口模块中，而爬虫从未把它们标记为路由。可以想象成一间在地图上空无一人的交换机房，但楼里每部电话仍然会响——SGLang 从 <code>srt/entrypoints</code> 挂载它的 chat-completions 和 generate 端点，而不是从 <code>routes/</code> 文件夹挂载。你预期会找到的三个最大部件是 FastAPI 应用工厂、兼容 OpenAI 的适配器端点，以及健康检查/分词器探测；它们一个都没有出现。因此，应把这里理解为下次抓取时要补齐的缺口，而不是服务器没有前门的证据。Shell 技巧：<code>grep -rn &quot;APIRouter\|add_api_route\|app.post&quot; python/sglang/srt/entrypoints | wc -l</code>。</p>
+<h3>第 2 层 — Middleware：1 个文件，<code>patch_app_http_middleware</code> 是唯一且精准的停靠点</h3>
+<p>Middleware 是第一个真正的停靠点，它加入了一个非常具体的部件：对 Starlette 的 <code>@app.middleware(&quot;http&quot;)</code> 装饰器的替代实现。团队选择了一个纯 ASGI 的 <code>_PureASGIDispatch</code> 垫片，它会原样透传 <code>receive</code>，因为 <code>BaseHTTPMiddleware</code> 的 <code>call_next</code> 会吞掉它并破坏 <code>request.is_disconnected()</code>——这意味着非流式请求在客户端挂断时永远无法中止。该文件中三个最大的条目是 dispatch 类本身、在真实响应已经发送后报告状态码的 <code>_SentResponse</code> 代理，以及原地替换 <code>app.middleware</code> 的 <code>patch_app_http_middleware</code> 安装器。这里没有认证或限流策略；在推理服务器上，这些检查应属于前面的网关。Shell 技巧：<code>grep -rln &quot;add_middleware\|BaseHTTPMiddleware&quot; python/ | wc -l</code>。</p>
+<h3>第 3 层 — Handler：9 个文件，<code>Cosmos3MultiviewInputStage</code> 是最大的校验器</h3>
+<p>Handler 是通用请求变成一个具体作业的地方，抓取发现共有九个文件在做这件事。团队选择了厚 handler 对象而不是薄函数：仅 Cosmos3 多视角输入阶段就解析每相机视角、从第一个控制片段检测宽高比分桶、在线程池上解码每个相机，并以相机主序打包它们。三个最大的条目是那个多视角流水线阶段模块、带有 triton 残差内核的 Magi2-preview 40 层 MoE DiT，以及拥有请求局部注意力缓存的 Cosmos3 多视角 transformer。两个较小的——<code>paged_view.py</code> 和 InternS2Preview 配置——确实很小。Shell 技巧：<code>grep -rln &quot;def forward\|def verify_input&quot; python/sglang/multimodal_gen/runtime/pipelines_core/stages | wc -l</code>。</p>
+<h3>第 4 层 — Service：0 个文件，业务规则藏在 handler 内部</h3>
+<p>Service 应该是说出“不要卖出缺货商品”的那一层，而抓取发现没有任何此类逻辑被隔离出来。这种缺失是真实存在的，但具有误导性：规则位于 <code>SamplingParams._adjust</code> 和 <code>validate_server_args</code> 中，请求会在那里被钳制、其画布被解析，不支持的并行会被拒绝。三个最大的规则集群是 Cosmos3 多视角画布与引导调整、禁止 <code>tp_size &gt; 1</code> 和 ring attention 的序列并行校验，以及拒绝不支持的语义字段的响应模板校验。换句话说，这个代码库把 service 融合进了 handler，而不是为第四个文件夹付出代价。Shell 技巧：<code>grep -rn &quot;def _adjust\|def validate_server_args\|def validate_&quot; python/sglang/multimodal_gen/configs | wc -l</code>。</p>
+<h3>第 5 层 — Database：663 个文件——占抓取的 98%——且几乎都不是 SQL</h3>
+<p>Database 是数量爆炸的地方，而诚实的说法是，这一层对 SGLang 来说是命名不当的：它是模型权重、内核、VAE 解码器和配置包，而不是行和索引。团队选择了“读存储，而不是读查询”的划分，因此每个逐层张量视图、量化配置和流水线配置都被归到这里。在你实际能看到的文件中，三个最大的条目是把高度拆分到各 rank 再重新分组的 diffusers 空间并行解码辅助函数、用 <code>as_strided</code> 构建的分页 KV 视图辅助函数（因此大小为 1 的页仍然保留其槽步长），以及从 Pydantic 模型构建正则表达式的 Triton 字符生成示例。Shell 技巧：<code>find python/sglang/multimodal_gen -name &quot;*.py&quot; | wc -l</code>。</p>
+<h3>第 6 层 — Response：5 个文件，<code>ResponseParser</code> 是最突出的流式解析器</h3>
+<p>Response 是最后一站，并且它证明了自己的价值：五个文件把原始模型文本转回类型化消息和工具调用。团队选择了一个单一的增量式 <code>ResponseParser</code>，它会暂留部分分隔符、发出区域打开/分块/关闭事件，并使用调用工具的 JSON schema 强制转换工具参数。三个最大的条目是那个解析器、带有锚点和字段校验的 <code>ResponseTemplate</code> 加载器，以及把模板转换为约束解码语法的结构标签构建器。第五个文件，即 Responses-API 适配器，处理 Chat Completions 无法容纳的两种传输形态——自定义文本工具和重放的加密推理。Shell 技巧：<code>grep -rn &quot;class .*Parser\|structural_tag\|load_response_template&quot; python/sglang/srt/parser | wc -l</code>。</p>
+<h2>代码</h2>
+<h3>第 1 层 — 路由：标准</h3>
+<p>路由文件为零，因此这个切片中没有自定义路由约定。</p>
+<h3>第 2 层 — 中间件：新颖</h3>
+<p>路由层为空；中间件是第一个意外所在。FastAPI/Starlette 常规的 <code>@app.middleware(&quot;http&quot;)</code> 位于 <code>BaseHTTPMiddleware</code> 上，其 <code>call_next</code> 会替换 ASGI 的 <code>receive</code>；这会破坏 <code>request.is_disconnected()</code> 和客户端中止处理。<code>patch_app_http_middleware</code> 在应用启动时运行，保存原始的 <code>app.middleware</code>，并针对 <code>&quot;http&quot;</code> 改为注册 <code>_PureASGIDispatch</code>。该类是纯 ASGI：它构建 <code>Request(scope, receive)</code>，调用用户的 dispatch，并且其 <code>call_next</code> 忽略替换后的请求，同时透传原始 <code>receive</code>，并用一个 send 包装器捕获响应状态。</p>
+<pre><code class="language-python">    async def __call__(self, scope, receive, send):
+        if scope[&quot;type&quot;] != &quot;http&quot;:
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive)
+        status_code = 500
+
+        async def call_next(_request):
+            nonlocal status_code
+
+            async def send_and_capture(message):
+                nonlocal status_code
+                if message[&quot;type&quot;] == &quot;http.response.start&quot;:
+                    status_code = message[&quot;status&quot;]
+                await send(message)
+
+            await self.app(scope, receive, send_and_capture)
+            return _SentResponse(status_code)
+
+        await self.dispatch(request, call_next)
+</code></pre>
+<p>本次爬取中没有同级中间件文件；这个在设置阶段运行的 ASGI shim 是理解这一惯用法的唯一位置。</p>
+<h3>第 3 层 — 处理器：标准</h3>
+<p>与中间件补丁相比，处理器文件是普通的模型/配置子类和辅助函数；没有需要学习的自定义请求处理器包装器。</p>
+<h3>第 4 层 — 服务：标准</h3>
+<p>由于本次爬取中没有服务文件，这里没有自定义服务约定。</p>
+<h3>第 5 层 — 数据库：标准</h3>
+<p>数据库层是大量运行时/模型支持，而不是自定义的数据访问惯用法；不要阅读全部 663 个文件并期待其中有一个 ORM。</p>
+<h3>第 6 层 — 响应：新颖</h3>
+<p>在那一大堆内容之后，响应层是第二个刻意设计的转折。这里的响应依附于 chat-completions 路径，但团队并不依赖单一序列化器；它加载由 checkpoint 定义的 <code>response_template</code>，并通过自定义区域事件解析流式文本。<code>load_response_template</code> 验证规范，并编译字面量或正则锚点，保留像 <code>can_extend</code> 这样的标志，以便解析器知道缓冲区边缘的匹配何时仍可能增长。<code>ResponseParser</code> 随后消费聊天前缀加上增量块，使用部分正则匹配来保持或提交分隔符；服务适配器派生出仅推理、工具提取和答案结束等变体，并将事件路由为 OpenAI 形状。</p>
+<pre><code class="language-python">    if literal_key in field:
+        raw = field[literal_key]
+        if isinstance(raw, str):
+            literals = [raw]
+        elif isinstance(raw, list):
+            if not raw:
+                raise ValueError(f&quot;{scope}: '{literal_key}' list must contain at least one literal&quot;)
+            if not all(isinstance(s, str) for s in raw):
+                raise ValueError(f&quot;{scope}: '{literal_key}' list must contain only strings&quot;)
+            literals = list(dict.fromkeys(raw))  # dedupe, preserve first-seen order
+        else:
+            raise ValueError(f&quot;{scope}: '{literal_key}' must be a string or list of strings, got {type(raw).__name__}&quot;)
+        if any(s == &quot;&quot; for s in literals):
+            raise ValueError(f&quot;{scope}: '{literal_key}' literals cannot be empty strings&quot;)
+        # Sort longest-first so alternation prefers the longer alternative when both could match.
+        ordered = sorted(literals, key=len, reverse=True)
+        can_extend = any(a != b and a.startswith(b) for a in literals for b in literals)
+        pattern = &quot;|&quot;.join(re.escape(s) for s in ordered)
+        return re.compile(pattern, re.DOTALL), literals, can_extend
+    if pattern_key in field:
+</code></pre>
+<p>相同的模板惯用法在 <code>response_parser.py</code>、<code>response_template_structural_tag.py</code>、<code>response_template.py</code> 和 <code>responses_adapters.py</code> 中反复出现。</p>
+<h2>追踪</h2>
+<p><strong>端点：</strong> <code>POST /v1/chat/completions</code>
+<strong>操作：</strong> API 客户端提交一个 chat completion 并等待回答——这是每个 SGLang 用户最先接触到的、兼容 OpenAI 的主力路径。</p>
+<h3>追踪</h3>
+<pre class="mermaid">flowchart LR
+Route --> Middleware --> Handler --> Service --> Database --> Response
+Response -.-> Stream
+</pre>
+<ul>
+<li>
+<p><strong>第 1 层 — 路由</strong> <em>将 URL 匹配到 Python 函数</em> —— Starlette 路由器将 <code>POST /v1/chat/completions</code> 解析到 <code>OpenAIServingChat.create_chat_completion</code>；本次抓取采样到 <strong>零个</strong> 路由文件，因此注册逻辑位于 <code>python/sglang/srt/entrypoints/http_server.py</code>，其中 <code>launch_server</code> 添加了 OpenAI 路由。此时尚未读取或写入任何内容（<code>http_server.py</code> —— 不在本次样本中）。</p>
+</li>
+<li>
+<p><strong>第 2 层 — 中间件</strong> <em>让客户端断开连接对应用可见</em> —— <code>patch_app_http_middleware</code> 将 Starlette 的 <code>@app.middleware(&quot;http&quot;)</code>（一个 <code>BaseHTTPMiddleware</code>，其 <code>call_next</code> 会替换 ASGI 的 <code>receive</code> 通道）替换为 <code>_PureASGIDispatch</code>，后者的 <code>call_next</code> 将原始 <code>receive</code> 直接交给内部应用，因此 <code>request.is_disconnected()</code> 会如实反映状态（<code>http_middleware_patch.py:53</code>，分发逻辑位于 <code>:30</code>）。仅限进程内——没有外部状态。</p>
+</li>
+<li>
+<p><strong>第 3 层 — 处理器</strong> <em>将 HTTP 转换为生成请求</em> —— <code>create_chat_completion</code> 校验 <code>ChatCompletionRequest</code>（<code>messages</code>、<code>tools</code>、<code>response_format</code>、<code>stream</code>），应用聊天模板和 tokenizer，并在调用 tokenizer 管理器之前构建 <code>GenerateReqInput</code>（规范位置为 <code>srt/entrypoints/openai/serving_chat.py</code> —— 本次样本中该路径有 0 个处理器文件）。仍然是只读。</p>
+</li>
+<li>
+<p><strong>第 4 层 — 服务</strong> <em>将工作排入引擎内部队列</em> —— <code>TokenizerManager.generate_request</code> 通过 ZMQ 将请求转发到调度器进程，调度器再将其接纳进运行中的批次（<code>srt/managers/tokenizer_manager.py</code> —— 采样到 0 个服务文件）。仍然是只读；请求只是批次中的一行。</p>
+</li>
+<li>
+<p><strong>第 5 层 — 数据库</strong> <em>运行模型并写入 KV 页——第一个外部状态边界</em> —— 模型运行器执行前向传播；每一层的 KV 缓冲区通过 <code>paged_kv_view</code> 以 <code>[num_pages, page_size, heads, dim]</code> 的形式查看，因此注意力读取的正是内核所期望的布局，而新写入的槽位是请求创建的 <strong>唯一</strong> 可变状态——共享 GPU 内存，而不是用户数据行（<code>paged_view.py:29</code>；模型类解析例如 <code>srt/models/interns2preview.py:4</code>）。这些槽位在请求完成时被释放。</p>
+</li>
+<li>
+<p><strong>第 6 层 — 响应</strong> <em>解析 token 流并塑造回复</em> —— 反 token 化后的输出经过 <code>ResponseParser</code> / <code>ResponseTemplateStreamAdapter</code>（region 事件变成 <code>content</code>、<code>reasoning_content</code>、<code>tool_calls</code>），然后 JSON 响应体或 SSE 分块发出；对于 <code>store=false</code>，<code>encode_reasoning_state</code> 将推理轨迹打包进 <code>reasoning.encrypted_content</code>，以便由 <strong>客户端</strong> 持有状态（<code>response_parser.py:140</code>、<code>response_template.py</code>、<code>responses_adapters.py:206</code>）。</p>
+</li>
+</ul>
+<h3>这条追踪揭示了什么</h3>
+<p>没有持久提交：没有订单表，没有消息行——KV 缓存是在前向传播期间写入的，之后被释放，因此 200 承诺的是“这些 token 已生成”，而不是“这条消息已存储”。中间件补丁 <em>就是</em> 中止机制：因为修补后的 <code>call_next</code> 保留 <code>receive</code> 不变，客户端挂断实际上会取消请求并释放其槽位，而原版 <code>BaseHTTPMiddleware</code> 会让断开连接不可见并泄漏 GPU 时间。处理器之后的一切都是塑造：服务器相当于“回执邮件”的东西是流式解析器，它宁可丢弃一个格式错误或被截断的工具调用，也不愿发出一个错误的调用。</p>
+<h3>变体 — 来自响应模板检查点的流式工具调用</h3>
+<p>一个使用工具的客户端请求 <code>stream: true</code>；第 3–5 层完全相同，但第 6 层改变了形态。<code>ResponseTemplateToolDetector.parse_streaming_increment</code> 在开标记匹配的瞬间（<code>_emit_tool_name</code>）发出工具 <strong>名称</strong>，并在 JSON 到达时发出参数增量；如果调用结束时没有闭合标记，<code>_is_unusable_tool_end</code> 会将其丢弃，<code>on_tool_dropped</code> 会留下一个不完整的调用，而不是伪造一个调用。</p>
+<h3>变体 — <code>store=false</code> 推理重放</h3>
+<p>一个无状态的 Responses-API 客户端重放其先前的推理和自定义工具；第 5 层从不接触任何持久化内容。第 6 层完成工作：<code>decode_reasoning_state</code> 解包压缩后的轨迹，<code>label_developer_content</code> 重新标记开发者消息，<code>namespace_function_names</code> 将 MADS 命名空间的工具名翻译回可调用名称——请求体就是数据库。</p>
+<h3>变体 — Cosmos3 多视角文本到视频请求</h3>
+<p>一个视频客户端访问多模态端点，服务层变成由多个阶段组成的流水线。<code>Cosmos3MultiviewInputStage</code> 用 ffmpeg 解码每个相机的 WSM 片段（<code>load_media_uint8_cthw</code> → <code>media_hw</code>、<code>load_video</code>），并从磁盘读取 LiDAR <code>.safetensors</code>——<strong>一次真正的外部状态读取（磁盘/网络），也是这些追踪中的第一次</strong>。接着，潜变量阶段对每个相机进行 VAE 编码，<code>Cosmos3MultiviewTransformer._forward_packed</code> 运行带掩码的跨视角注意力，空间并行解码器将高度重新拼接起来。</p>
+<h3>变体 — 被拒绝的 <code>parallel_tool_calls=False</code> 与 <code>tool_choice=&quot;auto&quot;</code></h3>
+<p>一个客户端请求了响应模板检测器无法强制执行的约束；<code>validate_structure_constraint_request</code> 在第 3 层内部抛出异常，因此第 4–6 层永远不会运行。这是系统中最廉价的失败模式——没有分配 KV 页，没有接触外部状态——这正是校验放在处理器中而不是更深层的原因。</p>
+
+</body>
+</html>

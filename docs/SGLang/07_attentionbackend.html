@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AttentionBackend</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: AttentionBackend</h1>
+<h2>一个开端问题：把 batch size 从 8 调到 16，输出成了乱码</h2>
+<p>想象你接手了一个已经跑通的推理服务。它稳定生成，日志干净。某天业务量涨了，你把并发上限从 8 提到 16，重启，压测。没有报错，没有崩溃，但生成的中文变成了乱码，偶尔还夹着上一个请求的片段。</p>
+<p>排查了半天，最后发现问题出在一个只有 17 个 int32 的数组上：<code>kv_indptr</code>。它是在启动时按&quot;最多 8 个请求&quot;预分配的，长度 9。CUDA graph 捕获时录进了它的地址。你把 batch 提到 16，重放的时候 kernel 按 16 个请求去读这个只有 9 个元素的缓冲区——读到了别人家的显存。</p>
+<p>这个 bug 不是&quot;写错了某一行&quot;，而是<strong>契约没被遵守</strong>：谁负责分配 <code>kv_indptr</code>？谁负责在重放前把它填好？谁决定这个 buffer 多大？谁保证填完之前调度器不改共享数据？</p>
+<p><code>AttentionBackend</code> 就是这份契约。它像<strong>电源插座标准</strong>：不同国家的电器内部电路千差万别，但只要插头是国标两孔，插上去就能用。<code>FlashInferMLAAttnBackend</code> 是一个满足国标的电器，<code>TritonAttnBackend</code> 是另一个。上层 <code>ModelRunner</code> 和 <code>EagerRunner</code> 不关心电器内部怎么绕线圈，只按标准插上去。</p>
+<p>读完本章，你会明白三件事：</p>
+<ol>
+<li>为什么注意力元数据的初始化被拆成<strong>三个</strong>方法，而不是一个带参数的函数；</li>
+<li><code>AttentionBackend</code> 基类上那二三十个 <code>bool</code> 类属性到底是干什么用的；</li>
+<li>调度器怎么知道&quot;attention 已经读完了，你可以改缓冲区了&quot;——也就是 <code>SharedReadEnds</code> 这套 WAR 屏障。</li>
+</ol>
+<h2>契约只有三个方法</h2>
+<p>打开 <code>python/sglang/srt/layers/attention/base_attn_backend.py:85</code>，你会看到基类定义。它的文档字符串把契约写得非常直白：</p>
+<pre><code class="language-python">def init_forward_metadata(self, forward_batch: ForwardBatch):
+    &quot;&quot;&quot;Eager entry point. Default = ``_out_graph(fb) + _in_graph(fb)``.&quot;&quot;&quot;
+    self.init_forward_metadata_out_graph(forward_batch)
+    self.init_forward_metadata_in_graph(forward_batch)
+</code></pre>
+<p>（<code>base_attn_backend.py:169</code>）</p>
+<p>这一个方法把另外两个串起来。为什么是两个？因为<strong>捕获（capture）和重放（replay）之间有一条硬边界</strong>：<code>with torch.cuda.graph(g):</code> 里面录进去的东西，只能是 GPU 上跑的、形状固定的 kernel。任何 <code>.item()</code>、<code>.cpu()</code>、<code>.tolist()</code>、动态 shape 的 <code>torch.empty()</code>，录进去都会在重放时行为未定义——轻则读到旧值，重则段错误。</p>
+<p>所以契约把元数据准备劈成两半：</p>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>跑在哪</th>
+<th>允许做什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>init_forward_metadata_out_graph(fb, in_capture=False)</code></td>
+<td><code>with graph.capture():</code> 之外</td>
+<td>读 CPU 数据、算动态 shape、建 wrapper、分配临时 workspace</td>
+</tr>
+<tr>
+<td><code>init_forward_metadata_in_graph(fb)</code></td>
+<td><code>with graph.capture():</code> 之内</td>
+<td>只能是可录制的、静态 shape 的 GPU op</td>
+</tr>
+</tbody>
+</table>
+<p>（<code>base_attn_backend.py:192</code> 与 <code>:218</code>）</p>
+<p><code>init_forward_metadata_in_graph</code> 的文档字符串里有一句像是给 CI 看的警告：</p>
+<pre><code class="language-python">&quot;&quot;&quot;Lint contract for overrides: body must NOT call ``.item()`` /
+``.cpu()`` / ``.tolist()`` / dynamic-shape ``torch.empty()``.&quot;&quot;&quot;
+</code></pre>
+<p>翻译成白话：这个函数里出现任何一个 <code>item()</code>，你的捕获图就是一具僵尸——重放时它会永远返回捕获那一刻的值。</p>
+<p><code>in_capture</code> 这个参数不是冗余的。<code>FlashInferMLAAttnBackend.init_forward_metadata_out_graph</code>（<code>python/sglang/srt/layers/attention/flashinfer_mla_backend.py</code>，行号待核）里，捕获分支会老老实实做一次 <code>seq_lens.sum().item()</code> 和 <code>seq_lens.cpu()</code> 来建 wrapper；而重放分支走的是另一条路——用 host 侧准备好的 pinned 数组喂给 wrapper，绕开任何同步。同一个方法名，两套身体。</p>
+<p>顺带一提：旧的 <code>init_forward_metadata_capture_cuda_graph</code> 和 <code>init_forward_metadata_replay_cuda_graph</code> 已经从 ABC 中被彻底删除。文档字符串写得很客气：&quot;out-of-tree backends overriding those must migrate&quot;。不客气地说就是：不迁移就别想编译过。</p>
+<h2>基类上挂满了开关</h2>
+<p><code>AttentionBackend</code> 不是一个只有抽象方法的瘦接口。它是一个<strong>胖子</strong>——上面挂了二十多个类属性，几乎每个都是 <code>bool</code>，默认值基本都是 <code>False</code>：</p>
+<pre><code class="language-python">plans_padded_extend_rows: bool = False
+supports_ragged_verify_graph: bool = False
+max_window_sub_pools: int = 1
+needs_cpu_seq_lens: bool = True
+extend_dummy_seqs_capped_by_req_pool: bool = False
+</code></pre>
+<p>（<code>base_attn_backend.py:110</code> 起）</p>
+<p>这套设计的逻辑是：<strong>新后端只 override 它关心的那几个开关，其余全部继承默认值</strong>。对比一下另一种做法——纯抽象基类，只留三个 <code>init_*</code> 方法，能力查询全走 <code>hasattr()</code>——你会立刻发现问题：<code>hasattr</code> 在热路径上是开销，而且拼错了属性名不会报错，只会永远返回 <code>False</code>。声明在基类上，拼错了 <code>AttributeError</code>，IDE 还能补全。</p>
+<p>举两个具体的开关看看它们有多&quot;具体&quot;：</p>
+<ul>
+<li><code>extend_dummy_seqs_capped_by_req_pool</code>（<code>base_attn_backend.py:253</code>）：注释写着&quot;预分配 per-seq 元数据到 req-pool 大小的后端（比如 triton 的 <code>kv_indptr</code>），dummy extend batch 必须满足 <code>batch_size &lt;= req_to_token_pool.size</code>&quot;。<code>FlashInferMLAAttnBackend</code> 把它设成了 <code>True</code>，因为它的 <code>kv_indptr</code> 就是按 <code>max_bs + 1</code> 分配的。</li>
+<li><code>data_type</code> / <code>kv_cache_dtype</code>（<code>base_attn_backend.py:136</code>）：默认 <code>None</code>。注释解释了原因——只有 MLA/MHA 的 fp8 fuse-rope 检查需要它们，但调用方希望<strong>对任何后端都能直接读，不用 <code>getattr</code></strong>，包括那些根本没设这两个字段的 hybrid wrapper。</li>
+</ul>
+<p>还有两个&quot;结构性&quot;字段值得单独提：</p>
+<pre><code class="language-python">attn_backend_list: Optional[list] = None   # wrapper 后端指向子后端
+forward_metadata: Optional[object] = None  # 本轮元数据的快照位
+</code></pre>
+<p>（<code>base_attn_backend.py:143</code> 与 <code>:148</code>）</p>
+<p>第一个是为了让 <code>HybridLinearAttnBackend</code> 这类&quot;包装器后端&quot;能被通用代码枚举出所有子后端；第二个是给 metadata glue graph（元数据粘贴图）用的——捕获前把 <code>forward_metadata</code> 快照下来，重放后恢复。<strong>这两个字段声明在基类上，是为了让通用代码能不加 <code>hasattr</code> 地读</strong>。这是同一套哲学的第三次出现。</p>
+<p>还有一个 <code>@property</code>：</p>
+<pre><code class="language-python">@property
+def kv_layers(self) -&gt; KVLayerRouter:
+    return self.token_to_kv_pool.layer_router
+</code></pre>
+<p>（<code>base_attn_backend.py:157</code>）</p>
+<p>为什么每次访问都重新派生，而不是 <code>__init__</code> 里存一份？注释给了答案：frozen-KV MTP 的 draft worker 会把自己的 backend 的 pool <strong>换成 target 的 pool</strong>，读写必须跟着换。缓存一份就等于缓存了一个过期的指针。</p>
+<h2>调度器什么时候可以改缓冲区</h2>
+<p>现在回到开头那个乱码。假设你已经把 <code>kv_indptr</code> 分配对了，还有一个问题没解决：<strong>调度器什么时候能安全地覆写 <code>seq_lens</code>？</strong></p>
+<p><code>seq_lens</code> 是一块 GPU 上的共享缓冲区。调度器每步都会往里写新的长度；attention 后端在 forward 里读它。如果调度器在 attention 还没读完的时候就把 <code>seq_lens</code> 改了，attention 就会用新的长度去读旧的 KV cache——数据竞争。</p>
+<p>这叫 WAR（Write-After-Read）冲突。解决办法是让后端自己声明&quot;我什么时候读完&quot;：</p>
+<pre><code class="language-python">class SharedReadEnds(Enum):
+    PRE_REPLAY = 1   # init_forward_metadata_out_graph 之后
+    IN_REPLAY = 2    # init_forward_metadata_in_graph 之后
+    POST_REPLAY = 3  # 元数据快照尚未实现
+    UNKNOWN = 4      # 未审计 -&gt; 整段前向的粗粒度 fence
+</code></pre>
+<p>（<code>base_attn_backend.py:71</code>）</p>
+<p>默认实现（<code>base_attn_backend.py:286</code>）非常保守：</p>
+<pre><code class="language-python">def shared_read_ends(self, fm: ForwardMode) -&gt; SharedReadEnds:
+    if fm.is_decode() or fm.is_target_verify():
+        return SharedReadEnds.IN_REPLAY
+    return SharedReadEnds.UNKNOWN
+</code></pre>
+<p>decode 和 target verify 走 CUDA graph，图一重放完，共享数据就读完了，所以敢报 <code>IN_REPLAY</code>。而 prefill 走 eager，后端可能在 forward 的任意深位置还在读 <code>seq_lens</code>，无法静态判断，只能报 <code>UNKNOWN</code>——意思是&quot;你等到整个前向结束再来问我&quot;。</p>
+<p><code>resolve_prefill_shared_read_ends</code>（<code>base_attn_backend.py:293</code>）在这之上又加了两道闸：</p>
+<pre><code class="language-python">if envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
+    return SharedReadEnds.UNKNOWN
+if forward_batch.forward_mode != ForwardMode.EXTEND:
+    return SharedReadEnds.UNKNOWN
+</code></pre>
+<p>想优化 prefill 的屏障粒度？先打开 <code>SGLANG_ENABLE_PREFILL_WAR_READ_DONE</code>，再让你的后端通过&quot;审计&quot;——override <code>_snapshot_prefill_shared_reads</code> 并证明自己没有晚于 <code>PRE_REPLAY</code> 的共享读。出厂默认走最慢但最安全的路。这个取舍我们在后面「设计取舍」里再展开。</p>
+<blockquote>
+<p>上一章 <a href="06_baserunner.html">BaseRunner</a> 里提到的 <code>maybe_publish_prefill_shared_read_done</code>，就是拿这个方法返回的枚举去决定什么时候发布&quot;大家可以改了&quot;的信号。两个组件在这里握手。</p>
+</blockquote>
+<h2>看一个真实后端怎么填肉</h2>
+<p><code>FlashInferMLAAttnBackend</code>（<code>python/sglang/srt/layers/attention/flashinfer_mla_backend.py</code>，类定义行号待核）是 MLA 模型的 FlashInfer 实现。它的构造函数干的第一件正经事，就是把所有&quot;会被录进图里&quot;的缓冲区<strong>提前分配好</strong>：</p>
+<pre><code class="language-python">max_bs = get_cuda_graph_max_batch_size(model_runner.req_to_token_pool.size)
+self.kv_indptr = torch.zeros((max_bs + 1,), dtype=torch.int32, device=...)
+</code></pre>
+<p>（<code>flashinfer_mla_backend.py</code>，行号待核）</p>
+<p>注意这里用的是 <code>get_cuda_graph_max_batch_size(...)</code>，不是 <code>req_to_token_pool.size</code>。注释解释得很清楚：DP attention / DeepEP / MegaMoE 场景下，MLP sync 会把请求数 padding 到 attn-tp 对齐，所以 dummy batch 可能比 req pool 还大。<strong>这一个 <code>+1</code> 和对齐，就是开头那个乱码 bug 的正解</strong>。</p>
+<p>接着它建了四个 wrapper：</p>
+<table>
+<thead>
+<tr>
+<th>wrapper</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>prefill_wrapper_ragged</code></td>
+<td>非分页的 ragged prefill</td>
+</tr>
+<tr>
+<td><code>prefill_wrapper_paged</code></td>
+<td>分页 MLA prefill</td>
+</tr>
+<tr>
+<td><code>prefill_wrapper_verify</code></td>
+<td>target verify（投机解码）</td>
+</tr>
+<tr>
+<td><code>decode_wrapper</code></td>
+<td>单 token decode</td>
+</tr>
+</tbody>
+</table>
+<p>四个 wrapper 共享同一块 <code>workspace_buffer</code>，这块 buffer 通过 <code>get_buffer(&quot;flashinfer_mla_workspace&quot;, ...)</code> 从进程级缓存里取，大小来自环境变量 <code>SGLANG_FLASHFIRE_WORKSPACE_SIZE</code>（<code>envs.SGLANG_FLASHINER_WORKSPACE_SIZE</code>，拼写以源码为准，待核）。这样同一个进程里多个 backend 实例不会重复吃几 GB 显存。</p>
+<p>再看一个细节：<code>decode_cuda_graph_metadata</code> 是一个以 batch size 为键的 <code>dict</code>。捕获时遇到新的 bs 就建一个新 wrapper 塞进去；重放时按当前 bs 取出来用。源码注释说明了为什么按 bs 而不是按 (bs, mode) 索引：</p>
+<blockquote>
+<p>Graph variants of one batch size share the wrapper: replay re-plans only this one, and every variant's kernels read it.</p>
+</blockquote>
+<p>翻译：同 batch size 的多个图变体（比如不同的 ragged verify 布局）共用同一个 wrapper，重放时只重新规划这一个，所有变体的 kernel 都读它。<strong>用一个对象换一次 host 侧规划，省掉重复的 begin_forward 开销。</strong></p>
+<p>最后一个有意思的地方是 mask 的处理：</p>
+<pre><code class="language-python">self.causal = _planned_causal(model_runner.model)
+</code></pre>
+<p><code>_planned_causal</code> 会遍历模型里所有的 <code>RadixAttention</code>，收集它们的 <code>attn_type</code>。如果发现模型同时混了 <code>ENCODER_ONLY</code> 和因果注意力层，直接抛异常——因为分页 MLA wrapper 在 plan 的时候只认一个 mask，混了就必错。</p>
+<h2>捕获、重放、eager 三种时序</h2>
+<p>把上面所有东西串起来，一次完整的生命周期是这样的：</p>
+<pre class="mermaid">sequenceDiagram
+    participant R as EagerRunner
+    participant B as AttentionBackend
+    participant F as FlashInfer
+    participant G as CudaGraph
+
+    Note over R,G: 捕获阶段只需一次
+    R->>B: 图外准备元数据并标记捕获
+    B->>F: 规划分页索引与包装器
+    R->>G: 开始捕获
+    R->>B: 图内准备元数据
+    B->>F: 只提交可录制的 GPU 操作
+    R->>G: 结束捕获
+
+    Note over R,G: 重放阶段每步一次
+    R->>B: 图外刷新元数据
+    R->>G: 重放图
+    G->>F: 自动重跑录制好的 kernel
+</pre>
+<p>对应到代码，<code>EagerRunner._execute_decode</code>（<code>python/sglang/srt/model_executor/runner/eager_runner.py</code>，行号待核）里有一段很能说明问题：</p>
+<pre><code class="language-python">if forward_batch.needs_forward_metadata_init():
+    if hasattr(model_runner.model, &quot;prepare_forward_batch&quot;):
+        model_runner.model.prepare_forward_batch(forward_batch)
+    model_runner.attn_backend.init_forward_metadata(forward_batch)
+</code></pre>
+<p><code>init_forward_metadata</code> 在这里是<strong>默认包装器</strong>——它串行调用 <code>out_graph</code> 再调用 <code>in_graph</code>。eager 路径没有 <code>with graph.capture():</code>，所以 <code>in_graph</code> 里的东西会当场执行一遍。这就是为什么 <code>in_graph</code> 必须写成&quot;可录制也行、直接跑也行&quot;的形式：同一份代码，两种执行环境。</p>
+<p>而在 <code>_execute_extend</code> 里有更完整的一段：</p>
+<pre><code class="language-python">model_runner.attn_backend.init_forward_metadata(forward_batch)
+shared_read_ends = model_runner.attn_backend.resolve_prefill_shared_read_ends(
+    forward_batch
+)
+maybe_publish_prefill_shared_read_done(
+    model_runner, shared_read_ends, torch.get_device_module(model_runner.device)
+)
+</code></pre>
+<p>（同上文件，行号待核）</p>
+<p>三行代码，三件事：准备元数据 → 问&quot;你读完了吗&quot; → 发布信号。这就是 WAR 屏障的完整闭环。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么是&quot;胖基类 + 一堆默认 False 的类属性&quot;，而不是&quot;瘦基类 + 能力查询对象&quot;？</strong></p>
+<p>瘦基类听起来更干净：<code>AttentionBackend</code> 只有三个抽象方法，能力全部通过 <code>backend.capabilities().supports_ragged_verify_graph</code> 查。但代价是：每次能力查询都是一次函数调用 + 一次属性访问，而这些判断散落在捕获、重放、调度器投票等热路径上；更糟的是拼错字段名不会报错，只会静默地返回 <code>False</code>，然后你在三个月后的一个偶发超时里发现它。</p>
+<p>胖基类的代价也很明显：基类文件三百多行，二十多个开关，新手第一眼看到会懵——&quot;我需要实现哪些？&quot;答案其实是&quot;绝大部分不用管&quot;。这是一种<strong>为扩展性牺牲可读性</strong>的选择，只有在&quot;后端数量会持续增长&quot;的前提下才划算。SGLang 显然赌了这一把。</p>
+<p><strong>为什么把初始化拆成三个方法，而不是一个 <code>init(phase=...)</code>？</strong></p>
+<p>拆开的好处是调用点是静态可查的：<code>in_graph</code> 的注释能写成一条 lint 规则，CI 可以 grep 这个函数体里有没有 <code>.item()</code>。一个带 <code>phase</code> 参数的统一入口做不到这件事——你没法静态判断某次调用走的是哪个分支。</p>
+<p>代价是：后端作者可能把 host 逻辑错放进 <code>in_graph</code>，而这个错误<strong>不会在启动时报错</strong>，只会在捕获后重放时表现为&quot;值永远停在捕获那一刻&quot;。这是这类 bug 最典型的失败模式，也是为什么文档字符串要用大写加粗的语气写 &quot;must NOT&quot;。</p>
+<p><strong><code>SharedReadEnds</code> 默认 <code>UNKNOWN</code> 保守到什么程度？</strong></p>
+<p>保守到 prefill 阶段整个前向都要围一道粗粒度 fence。在 DP attention + 大 batch prefill 的负载下，这意味着调度器线程会被阻塞到前向结束才能提交下一步的 batch——吞吐直接受损。所以才有 <code>SGLANG_ENABLE_PREFILL_WAR_READ_DONE</code> 这个 opt-in 开关：正确性默认兜住，性能靠审计后放开。这是<strong>正确性优先、性能靠显式声明</strong>的典型取舍，和 CUDA graph 本身&quot;要么全对要么全错&quot;的性格是一致的。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：CUDA graph 捕获为什么要求 attention metadata 初始化拆成图内和图外两段？</strong></p>
+<p>答：CUDA graph 只能录制 GPU 上形状固定的 kernel 序列。元数据准备经常需要读 host 数据——<code>seq_lens.sum().item()</code> 要一次设备到主机同步，<code>seq_lens.cpu()</code> 要一次拷贝，这些操作无法被录制，录进去重放时会永远返回捕获时刻的值。所以契约把逻辑分成 <code>out_graph</code>（图外，允许 CPU 交互和动态 shape）和 <code>in_graph</code>（图内，只能是纯 GPU 静态 op），再用 <code>init_forward_metadata</code> 这个默认包装器在 eager 路径上把它们串起来。边界在于：<code>in_graph</code> 里一旦混进 <code>.item()</code> 或动态 <code>torch.empty()</code>，bug 不会在启动时暴露，只在重放时表现为&quot;数据陈旧&quot;。</p>
+<p>常见错误答案：&quot;因为图内不能调用 Python。&quot; —— 不对，图内可以调用 Python，只是 Python 里发起的 GPU 操作必须是可录制且静态 shape 的。真正被禁的是<strong>同步点</strong>和<strong>动态形状分配</strong>。</p>
+<p><strong>Q2：<code>kv_indptr</code> 为什么按 <code>max_bs + 1</code> 分配，而这个 <code>max_bs</code> 又要走 <code>get_cuda_graph_max_batch_size</code> 而不是直接用 <code>req_to_token_pool.size</code>？</strong></p>
+<p>答：<code>kv_indptr</code> 的语义是&quot;第 i 个请求的 KV 起始偏移&quot;，要覆盖 batch 里第 0 到第 bs 个位置，所以长度是 <code>max_bs + 1</code>。不能直接用 req pool 大小的原因是：DP attention、DeepEP、MegaMoE 这些并行策略下，MLP sync 会把请求数 padding 到 attn-tp（以及 context parallel）的对齐宽度，dummy batch 因此可能比 req pool 还大。<code>get_cuda_graph_max_batch_size</code> 就是把这个 padding 算进去的函数。边界在于：这种后端要显式把 <code>extend_dummy_seqs_capped_by_req_pool</code> 设成 <code>True</code>，告诉通用代码&quot;我的 extend dummy batch 不能超过 req pool&quot;。</p>
+<p>常见坑：把 <code>max_bs + 1</code> 写成 <code>max_bs</code>，然后在小 batch 下一切正常，一上并发就踩到下一个请求的元数据。</p>
+<p><strong>Q3：<code>AttentionBackend</code> 为什么把 <code>data_type</code> 和 <code>kv_cache_dtype</code> 声明在基类上、默认 <code>None</code>，而不是让需要它们的后端自己加属性？</strong></p>
+<p>答：因为调用方（比如 trtllm_mla 的 fuse-rope 路径）希望<strong>对任何后端都能直接读这两个字段</strong>，包括那些根本不关心的后端，也包括 <code>HybridLinearAttnBackend</code> 这种不设字段的包装器。如果不在基类声明，调用方就得写 <code>getattr(backend, &quot;kv_cache_dtype&quot;, None)</code>——这在热路径上是额外开销，而且拼错字段名不会报错。声明在基类上让&quot;读不到的字段&quot;变成一个有明确语义的 <code>None</code>，而不是一个静默的 <code>AttributeError</code> 兜底。同样的哲学还出现在 <code>attn_backend_list</code> 和 <code>forward_metadata</code> 上。</p>
+<p>常见错误答案：&quot;因为这样类型检查能过。&quot; —— 部分对，但真正的收益是运行期语义：<code>None</code> 表示&quot;这个后端不使用该概念&quot;，而不是&quot;我不知道&quot;。</p>
+<p><strong>Q4：调度器怎么知道 attention 已经读完共享缓冲区了？</strong></p>
+<p>答：靠后端自己声明的 <code>shared_read_ends(forward_mode)</code>，返回一个 <code>SharedReadEnds</code> 枚举，按&quot;读得有多晚&quot;排序：<code>PRE_REPLAY</code> &lt; <code>IN_REPLAY</code> &lt; <code>POST_REPLAY</code> &lt; <code>UNKNOWN</code>。默认实现对 decode 和 target verify 返回 <code>IN_REPLAY</code>（图一重放完就读完了），对 prefill 返回 <code>UNKNOWN</code>（保守，等到整个前向结束）。prefill 想优化粒度必须先打开 <code>SGLANG_ENABLE_PREFILL_WAR_READ_DONE</code>，再 override <code>_snapshot_prefill_shared_reads</code> 证明自己没有晚读。<code>resolve_prefill_shared_read_ends</code> 拿到结果后，<code>maybe_publish_prefill_shared_read_done</code> 据此发布信号，调度器的 WAR 屏障才开始放行。边界在于：报得太早 = 数据竞争；报得太晚 = 吞吐下降。</p>
+<p>常见坑：以为 <code>UNKNOWN</code> 是&quot;没实现&quot;的意思。它其实是&quot;未审计，按最坏情况处理&quot;——一个语义明确的保守档位。</p>
+<p><strong>Q5：如果让你新增一个 Triton 后端，你需要实现哪些东西？</strong></p>
+<p>答：最小集是 <code>init_forward_metadata_out_graph</code> 和 <code>init_forward_metadata_in_graph</code> 两个方法（或者 override <code>init_forward_metadata</code> 保留独立 eager 实现）。然后按需 override 类属性：如果 <code>kv_indptr</code> 按 req pool 大小预分配，设 <code>extend_dummy_seqs_capped_by_req_pool = True</code>；如果不读 <code>seq_lens_cpu</code> / <code>seq_lens_sum</code>，设 <code>needs_cpu_seq_lens = False</code> 省掉一次主机拷贝；如果支持投机解码的 ragged verify，设 <code>supports_ragged_verify_graph = True</code>。构造函数里要预分配所有会被录进图的缓冲区，并在 <code>ServerArgs</code> 的 <code>ATTENTION_BACKEND_CHOICES</code> 里注册名字（见 <a href="01_serverargs.html">ServerArgs</a> 里 <code>add_attention_backend_choices</code> 那段）。最后，如果你想让 prefill 的 WAR 屏障更细，还得 override <code>shared_read_ends</code>——但这是可选项，不做也不会错。</p>
+<p>常见错误答案：&quot;继承 ABC 然后实现所有抽象方法。&quot; —— 这个基类几乎没有 <code>@abstractmethod</code>，它靠的是<strong>默认值 + 文档契约</strong>，而不是编译器强制。你得自己读注释。</p>
+<hr />
+<p>现在你已经知道&quot;元数据什么时候准备、图什么时候捕获、数据什么时候读完&quot;这三件事怎么对上。但还有一个问题悬着：这些 backend 实例<strong>是谁创建的</strong>？谁在启动时读 <code>ServerArgs</code> 里的 <code>--attention-backend</code> 字段，决定该 new 出 <code>FlashInferMLAAttnBackend</code> 还是别的？谁把这个实例挂到 <code>ModelRunner</code> 身上，又把它一路传到每个 <code>RadixAttention</code> 层的？答案在下一章：<a href="08_tpmodelworker.html">TpModelWorker</a>。</p>
+<nav class="bottom"><span><a href="06_baserunner.html">← BaseRunner</a></span><span><a href="08_tpmodelworker.html">TpModelWorker →</a></span></nav>
+</body>
+</html>

@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — llama.cpp</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — llama.cpp</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（src/llama-kv-cache-dsa-iswa.cpp, src/llama-kv-cache-dsa-iswa.h, src/llama-kv-cache-dsa.cpp, src/llama-kv-cache-dsa.h, src/llama-kv-cache-dsv4.h, src/llama-kv-cache-iswa.cpp, src/llama-kv-cache-iswa.h, src/llama-kv-cache-msa.cpp…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<blockquote>
+<p>先看用户/产品视角：用户发来一条消息，系统先按模型训练时的格式拼提示词，再把提示词切成 token、放进小批，查表变成向量，跑 RWKV 层，最后吐出词表上的分数（logits）；采样器和 detokenizer 再把它变成下一个词和可读文字。<strong>这份片段能坐实到 logits，采样/detokenize 没给实现。</strong><br />
+变量：<code>T</code>=token 数，<code>B</code>=序列数，<code>U</code>=ubatch 数，<code>E=n_embd</code>，<code>V=n_vocab</code>。</p>
+</blockquote>
+<p><strong>主线：RWKV/ARWKV 文本生成</strong></p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>输入装载 / 聊天模板</td>
+<td><code>list[message] → prompt string</code></td>
+<td>GLUE</td>
+<td>选 <code>llama-cpp-rwkv-world.jinja</code> 的 <code>System/User/Assistant</code> 模板，而不是通用 ChatML；提示词格式和 RWKV 训练语料绑定。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>预处理 / tokenize + ubatch 切分</td>
+<td><code>prompt string → T×(token_id,pos,seq_id) → U×llama_ubatch</code></td>
+<td>GLUE</td>
+<td>tokenizer 本身不在片段里；可见的团队选择是先 <code>split_simple</code>、失败再 <code>split_equal</code>，不固定切最大 batch。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Encoder / RWKV body</td>
+<td><code>token ids → [E,n_seq_tokens,n_seqs]</code>（<code>build_inp_embd</code>），再经 <code>n_layer</code> 层 <code>[E,T,B] → [E,T,B]</code></td>
+<td>NEURAL NET</td>
+<td>用 RWKV 的 time-mix/channel-mix 线性注意力，而不是标准 Transformer self-attention + KV cache。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Decoder/head</td>
+<td><code>[E,T] → [V,T] logits</code></td>
+<td>NEURAL NET</td>
+<td><code>build_lora_mm(model.output, cur)</code> 直接把隐藏状态投到词表，不在 head 里做 softmax 或 argmax。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>解码策略 / sampling（片段未展示）</td>
+<td><code>[V,T] logits → next token id</code></td>
+<td>GLUE</td>
+<td>模型图只吐 <code>res-&gt;t_logits</code>，把 greedy/top-p 等采样留给外部 sampler 链，运行时能换策略。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Tokenizer/label map / detokenize（片段未展示）</td>
+<td><code>token id(s) → text</code></td>
+<td>GLUE</td>
+<td>片段里没有 detokenizer；团队把 token 到可读文字的映射留在图外，而不是塞进模型图。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>旁路：checkpoint</strong><br />
+<code>llama_model_loader</code> 把 GGUF 文件映射/读成 <code>tok_embd</code>、<code>time_mix_*</code>、<code>output</code> 等张量；这是权重上桌，不是用户输入经过的阶段。</p>
+<p><strong>旁支：KV cache / memory placement</strong><br />
+<code>llama_kv_cache_dsa_iswa</code>、<code>llama_kv_cache_iswa</code>、<code>llama_kv_cache_msa</code> 做的是 <code>llama_ubatch → slot_info → K/V cells</code> 的插槽管理；对 Transformer 模型是 GLUE 阶段，但对上面 RWKV 主线不是必经阶段。团队选择按注意力类型拆多个 cache，而不是一个万能 cache。</p>
+<p><strong>旁支：wavtokenizer-dec</strong><br />
+<code>token ids → tok_embd → conv1d/posnet/convnext → audio features</code>，是音频 token 解码器，输出不是文本，也没有文本采样器。</p>
+<p><strong>底层</strong><br />
+<code>ggml/src/ggml-et/et-kernels/src/mul_mat_*</code> 是第 3/4 行内部矩阵乘的实现，不是新阶段。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p><strong>Card 1（输入加载/批处理）：<code>src/llama-kv-cache-iswa.cpp</code> 的 <code>init_batch</code> 先把一次 batch 拆成 ubatch，拆不动就直接失败。</strong><br />
+用户看到的是“这条请求能不能跑”；这里不解析文本，只接收已经 token 化/嵌入好的 batch。输入是 <code>llama_batch_allocr</code> 里的 <code>n_tokens</code> 个 token，输出是 <code>std::vector&lt;llama_ubatch&gt;</code> 以及 <code>sinfos_base/sinfos_swa</code>（DSA 版还多 <code>sinfos_mla/sinfos_lid</code>），每个 ubatch 后面会对应一组缓存格子。<code>unified</code> 模式先试 <code>split_simple</code>，失败再退到 <code>split_equal</code>；如果 <code>balloc.get_n_used() &lt; balloc.get_n_tokens()</code>，返回 <code>LLAMA_MEMORY_STATUS_FAILED_PREPARE</code>，请求被拒绝（<code>llama-kv-cache-iswa.cpp:115</code>、<code>llama-kv-cache-dsa-iswa.cpp:129</code>）。SWA 缓存强制按 256 对齐（<code>llama-kv-cache-iswa.cpp:73</code>、<code>llama-kv-cache-dsa-iswa.cpp:53</code>），这是性能常量，不是模型权重的一部分。DSA 版做同样的两段式拆分，保证 full-attention 和 SWA 两半拿到同一批 ubatch。</p>
+<p><strong>Card 2（预处理/缓存落位）：<code>src/llama-kv-cache-dsa.cpp</code> 把 indexer 强行改成单 key head，<code>slot_info</code> 决定每个 token 写到哪个 cell。</strong><br />
+这张卡补上了上一张没有的“把 ubatch 映射到具体缓存格子”的能力；原始图像/音频的 resize 或 mean/std 归一化不在这批文件里，这里预处理的是 token→cell 的落位。<code>llama_kv_cache::prepare()</code> 返回 <code>slot_info_vec_t</code>；每个 <code>slot_info</code> 里 <code>idxs</code> 是 <code>std::vector&lt;uint32_t&gt;</code>，形状可理解为 <code>[n_stream][n_tokens]</code> 的 cell 编号（<code>llama-kv-cache.h:33-42</code>）。DSA 的 lightning indexer 使用 MQA，代码把 <code>n_head_kv_arr</code> 全填成 1，并把 <code>n_embd_head_k_full</code> 设为 <code>indexer_head_size</code>（<code>llama-kv-cache-dsa.cpp:45-46</code>）；如果 <code>indexer_kpool &gt; 0</code>，宽度再乘 2 并把 rope pattern 清零（<code>:50-52</code>）。MSA 用两份同步 cache，<code>get_n_pos()</code> 把位置桶补到 256 的倍数（<code>llama-kv-cache-msa.cpp:264</code>）；DSV4 则在 raw/SWA token cache 之外再加 compressed K-only block cache（<code>llama-kv-cache-dsv4.h:84-88</code>）。这些常量决定了缓存布局，换掉就必须重新验证对齐和索引，不能当成普通超参。</p>
+<p><strong>Card 3（编码器/主干）：<code>src/models/rwkv7-base.cpp</code> 的 time-mix 把序列压成循环状态，硬编码 <code>-0.606531</code> 和 <code>1e-12</code>。</strong><br />
+这张卡补上了上一张没有的“把 token 变成上下文向量”的能力；对用户来说，它决定模型能不能记住前文。输入是 <code>build_inp_embd</code> 得到的 <code>(n_embd, n_seq_tokens, n_seqs)</code> 张量（<code>src/models/rwkv7.cpp:132</code>），每层先做 token shift，再</p>
+<h2>3. Trace one clip through the code</h2>
+<p>对用户来说，输入是一句聊天文本，输出是“下一个 token 的概率分布”；下面选普通文本 prompt 作为代表（这是 llama.cpp 最常见路径；仓库里也有音频 <code>wavtokenizer</code> 解码器，但那是专用分支）。这批 <code>llama_kv_cache_*</code> 文件是 attention 模型的 plumbing；这里用 RWKV 文本模型追踪 <code>token → logits</code>，因为它的图代码在片段里完整可见。<code>n_tokens</code> 是 token 数，<code>n_embd</code> 是每个 token 的向量宽度，<code>n_vocab</code> 是词表大小。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Step</th>
+<th>Card</th>
+<th>What runs</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>套聊天模板，变成一段 prompt</td>
+<td>input/preprocess</td>
+<td><code>messages</code> 经模板拼成 <code>User: 你好\n\nAssistant:</code>；对用户是一句自然语言，对下一层是一串 UTF-8 字节，调用方 tokenizer 再切成 <code>[n_tokens]</code> 个整数 token id（tokenizer 不在这些片段里）。</td>
+<td><code>models/templates/llama-cpp-rwkv-world.jinja:14</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>从 checkpoint 取 embedding 表并查表</td>
+<td>checkpoints/encoder</td>
+<td><code>tok_embd</code> 的形状是 <code>[n_embd, n_vocab]</code>；<code>build_inp_embd(model.tok_embd)</code> 用每个 token id 取一行，得到 <code>[n_embd, n_tokens]</code> 的向量表。</td>
+<td><code>src/models/rwkv7.cpp:49,132</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>归一化并整理成 3D</td>
+<td>encoder</td>
+<td><code>build_norm(..., LLM_NORM, 0)</code> 做 token norm，再 <code>ggml_reshape_3d</code> 成 <code>[n_embd, n_seq_tokens, n_seqs]</code>；这里把“很多 token”排成“每个序列一段”。</td>
+<td><code>src/models/rwkv7.cpp:133,145</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>读上一 token 的状态并拼接</td>
+<td>encoder</td>
+<td><code>build_rwkv_token_shift_load</code> 取出旧 <code>token_shift</code>，<code>ggml_concat(att_shift, view(att_norm, n_seq_tokens-1))</code> 生成 <code>x_prev</code>；形状回到 <code>[n_embd, n_seq_tokens, n_seqs]</code>，相当于把“前一个 token”接到当前序列前面。</td>
+<td><code>src/models/rwkv7.cpp:147,157</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>跑 WKV time-mix 并更新 recurrent state</td>
+<td>encoder</td>
+<td><code>build_rwkv7_time_mix</code> 算出 <code>r/w/k/v/a</code>，reshape 到 <code>[head_size, head_count, n_tokens]</code>，调 <code>ggml_rwkv_wkv7(..., wkv_state)</code> 得 <code>[n_embd, n_tokens]</code> 隐藏状态；同时用 <code>ggml_cpy</code> 把新 <code>wkv_state</code> 写回 recurrent memory。</td>
+<td><code>src/models/rwkv7-base.cpp:29,106,110</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>过 channel mix / FFN 并加残差</td>
+<td>encoder</td>
+<td><code>build_rwkv7_channel_mix</code> 做 <code>relu</code>、平方、线性门控，再 <code>ggml_add(cur, ffn_inp)</code> 加回残差；每个 token 的隐藏向量仍是 <code>[n_embd, n_tokens]</code>。</td>
+<td><code>src/models/rwkv7.cpp:192</code>、<code>src/models/rwkv7-base.cpp:8</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>最终 norm + 输出头，得到词表打分</td>
+<td>decoder/head</td>
+<td><code>build_norm(output_norm, ..., LLM_NORM, -1)</code> 得 <code>[n_embd, n_tokens]</code>，<code>build_lora_mm(model.output, cur)</code> 乘 <code>[n_embd, n_vocab]</code> 权重，得到 <code>[n_vocab, n_tokens]</code> 的 logits，并赋给 <code>res-&gt;t_logits</code>。</td>
+<td><code>src/models/rwkv7.cpp:202,207,210</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>调用方从 logits 抽下一个 token</td>
+<td>decoding</td>
+<td>图在 <code>res-&gt;t_logits = cur</code> 处把 <code>[n_vocab, n_tokens]</code> 交给调用方；sampler 取最后一个位置的 <code>[n_vocab]</code> 分布选一个 token id，detokenizer 再变回文字（sampler/detokenizer 不在本片段，属于 caller 边界）。</td>
+<td><code>src/models/rwkv7.cpp:210</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 的主线是形状契约：<code>[n_tokens]</code> 的整数 token 先变成 <code>[n_embd, n_tokens]</code> 的稠密向量，再进入 <code>[head_size, head_count, n_tokens]</code> 的 recurrent 计算，最后压成 <code>[n_vocab, n_tokens]</code> 的打分表；每一步只改变一个维度，调试时就能在 handoff 上定位问题。权重是 checkpoint 里稳定的 <code>[n_embd, n_vocab]</code> 表，运行时状态（<code>wkv_state</code>/KV cache）是可变的 plumbing，模型数学只占一小段，大量代码在搬 tensor、切 ubatch、对齐位置和序列。对用户来说，最终只看到 sampler 选出的一个 token，但背后是这些 shape 和 buffer 在流水线上精确交接。</p>
+
+</body>
+</html>

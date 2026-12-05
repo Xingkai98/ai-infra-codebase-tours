@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BaseModelLoader</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: BaseModelLoader</h1>
+<p>想象你刚租下一间空房子，网上订的家具到了——十几个箱子，一张清单写着“A 箱是客厅沙发，B 箱是卧室床架……”。你不能把整箱东西往门口一倒就完事，得先有房间，再按房间顺序把每件家具搬到位。</p>
+<p>vLLM 启动模型时干的事，本质就是这个流程：一边是散落在磁盘或 HuggingFace 仓库里的权重文件，一边是刚被 <code>create_model</code> 构造成的一张空骨架。<strong><code>BaseModelLoader</code> 就是这套“按清单搬家”的抽象</strong>。</p>
+<p>第1章 <a href="01_vllmconfig.html">VllmConfig</a> 把开业计划收拢成一张总单；这张单里有一份 <code>LoadConfig</code>（记录权重格式、下载目录、是否多线程等），沿着 Executor / Worker 一路传下来，最终在 Worker 初始化时落到一个具体的 <code>BaseModelLoader</code> 子类手里。本章就跟着这份 <code>LoadConfig</code>，看看权重的搬家过程。</p>
+<hr />
+<h2>它到底负责什么</h2>
+<p>先看 <code>BaseModelLoader</code> 的骨架。它继承 <code>ABC</code>，把流程切成三层：</p>
+<pre><code class="language-python">class BaseModelLoader(ABC):
+    def __init__(self, load_config: LoadConfig):
+        self.load_config = load_config
+
+    @abstractmethod
+    def download_model(self, model_config: ModelConfig) -&gt; None: ...
+
+    @abstractmethod
+    def load_weights(self, model: nn.Module, model_config: ModelConfig) -&gt; None: ...
+</code></pre>
+<p>（<code>vllm/model_executor/model_loader/base_loader.py:24</code>，待核行号）</p>
+<p>三个关键点：</p>
+<ol>
+<li><strong>只依赖 <code>LoadConfig</code> 构造</strong>，所以同一份配置可以在多处一致地创建 loader。</li>
+<li><strong><code>download_model</code> 和 <code>load_weights</code> 都是 abstract</strong>：不同权重格式对“下载什么”和“怎么读”有完全不同的答案，交给子类决定。</li>
+<li><strong>不负责“构建模型骨架”本身</strong>——这是父类 <code>load_model</code> 统一处理的事。</li>
+</ol>
+<p>这个分工很重要：<strong>骨架的构建对所有格式都一样，只有“权重从哪来、怎么读”不一样</strong>。</p>
+<p>基类还提供了两个生命周期钩子 <code>on_sleep</code> / <code>on_wake_up</code>（<code>base_loader.py</code>，待核行号）：前者在 <code>Worker.sleep</code> 释放显存前调用，后者在 <code>Worker.wake_up</code> 后调用。默认是 no-op，由需要持有外部状态的 loader 覆写。以及 <code>get_external_weight_memory</code>，用于外部进程托管权重（比如外部权重服务）时报告显存占用。这两组接口和搬家主流程关系不大，先记住存在即可。</p>
+<hr />
+<h2>模板方法：<code>load_model</code> 的五个阶段</h2>
+<p><code>load_model</code> 是所有 loader 共享的主流程，代码在 <code>vllm/model_executor/model_loader/base_loader.py:120</code> 附近（待核），拆开看是 5 步。</p>
+<p><strong>阶段 1：挑一个落地的设备</strong></p>
+<pre><code class="language-python">load_device = (
+    device_config.device if load_config.device is None else load_config.device
+)
+target_device = torch.device(load_device)
+</code></pre>
+<p>默认用 <code>DeviceConfig.device</code>（比如 <code>cuda:0</code>），但 <code>LoadConfig.device</code> 可以覆盖。这个开关给了一个实用能力：<strong>在 GPU 上跑，但从 CPU 加载</strong>——模型骨架先建在 CPU，再由 <code>load_weights</code> 决定何时搬到目标设备。</p>
+<p><strong>阶段 2：构建空壳</strong></p>
+<pre><code class="language-python">with set_default_torch_dtype(model_config.dtype):
+    with target_device:
+        model = self.create_model(vllm_config, model_config, prefix)
+</code></pre>
+<p><code>set_default_torch_dtype</code> 把整个 <code>create_model</code> 周期里的默认 dtype 锁在 <code>ModelConfig.dtype</code> 上，避免每个子层各自猜。<code>with target_device:</code> 告诉 PyTorch “接下来 new 出来的参数默认放这”。</p>
+<p>此时权重还没有值，只有一层层的 <code>nn.Module</code> 空壳，参数形状对、名字对、设备对。</p>
+<p><strong>阶段 3：把权重灌进去</strong></p>
+<pre><code class="language-python">self.load_weights(model, model_config)
+</code></pre>
+<p>一个虚方法，子类实现。<code>DefaultModelLoader</code> 从 safetensors / pt 里逐 shard 读、按参数名落位；其他 loader 可能从共享内存（<code>ShardedStateLoader</code>）、从 GGUF、从 bitsandbytes 格式读。这是整章最值得展开的部分，下一节细看。</p>
+<p><strong>阶段 4：后处理</strong></p>
+<pre><code class="language-python">process_weights_after_loading(model, model_config, target_device)
+</code></pre>
+<p>很多 kernel 要求的“权重最终格式”不是文件里存的，而是加载完现场算的（反量化、权重重排、量化 scale 拼接等）。这一步把 raw 权重变成 kernel 能直接吃的形状。</p>
+<p>在它之前会先 <code>gc.collect()</code> + <code>torch.accelerator.empty_cache()</code>，把缓存分配器里的碎片退回驱动，避免后处理时的临时分配把显存撑到两倍。</p>
+<p><strong>阶段 5：绑定 loader，返回</strong></p>
+<pre><code class="language-python">model = model.eval()
+bind_model_loader(model, self)
+return model
+</code></pre>
+<p><code>bind_model_loader</code> 在 <code>base_loader.py</code> 底部用 <code>WeakKeyDictionary</code>（弱引用字典）记录“这个 model 是哪个 loader 加载的”。为什么用弱引用？因为 model 可能很大，如果 loader 反过来强引用 model 会让它不能及时释放——<code>_MODEL_LOADERS</code> 是全局表，<code>WeakKeyDictionary</code> 让 model 被回收时条目自动消失。</p>
+<p>之后 <code>get_bound_model_loader(model)</code> 就能找到对应 loader，用于后续 <code>reload_model</code>、<code>on_sleep</code> / <code>on_wake_up</code>。</p>
+<hr />
+<h2>逐格式：DefaultModelLoader 怎么选 iterator</h2>
+<p><code>BaseModelLoader</code> 只说“我要读权重”，<code>DefaultModelLoader</code> 负责在具体格式里挑真正干活的 iterator。</p>
+<p>第一步是 <code>_prepare_weights</code>（<code>vllm/model_executor/model_loader/default_loader.py:105</code> 附近，待核），由 <code>LoadConfig.load_format</code> 决定“允许下载哪些文件、用什么解释器读”：</p>
+<pre><code class="language-python">if load_format == &quot;hf&quot;:
+    allow_patterns = [&quot;*.safetensors&quot;, &quot;*.bin&quot;]
+elif load_format in (&quot;safetensors&quot;, &quot;fastsafetensors&quot;, &quot;instanttensor&quot;):
+    use_safetensors = True
+    allow_patterns = [&quot;*.safetensors&quot;]
+elif load_format == &quot;mistral&quot;:
+    use_safetensors = True
+    allow_patterns = [&quot;consolidated*.safetensors&quot;]
+</code></pre>
+<p>这段代码的意思是：<strong>先由 <code>load_format</code> 推断出“按什么文件名去仓库里捞”</strong>，再把 <code>allow_patterns</code> 交给 <code>download_weights_from_hf</code>。如果本地已有（<code>is_local</code> 为真），就跳过下载直接扫本地目录。</p>
+<p>几个容易踩的坑也在这里处理：</p>
+<ul>
+<li><strong>Mistral 格式和普通 HF 冲突</strong>：<code>load_format=&quot;auto&quot;</code> 会先探测有没有 <code>consolidated*.safetensors</code>，有就按 <code>mistral</code> 处理，避免同时拿走两套分片。</li>
+<li><strong>重复分片</strong>：<code>filter_duplicate_safetensors_files</code> 按 <code>model.safetensors.index.json</code> 过滤，防止一个模型同时有 <code>model-00001-of-00002.safetensors</code> 和 <code>consolidated.safetensors</code> 时被念两遍。</li>
+</ul>
+<p>第二步是 <code>_get_weights_iterator</code>（同文件稍后，待核），根据 <code>use_safetensors</code> 再挑真正的 iterator。看 safetensors 这一支：</p>
+<pre><code class="language-python">elif use_safetensors:
+    if self.load_config.load_format == &quot;fastsafetensors&quot;:
+        weights_iterator = fastsafetensors_weights_iterator(...)
+    else:
+        weights_iterator = safetensors_weights_iterator(...)
+</code></pre>
+<p><code>np_cache_weights_iterator</code>（针对 <code>.bin</code>）和 <code>pt_weights_iterator</code>（针对 <code>.pt</code>）在相邻分支里，逻辑结构一样。</p>
+<p><code>safetensors_weights_iterator</code> 默认用 mmap 映射文件，一次只把当前 shard 需要的页拉到内存里。所以即使模型有 200GB，进程的 RSS 也只需要一个 shard 的活跃页 + PyTorch 分配器高水位。这就是为什么默认格式推荐 safetensors：<strong>懒加载页换取显存和主机内存峰值可控</strong>。</p>
+<p><code>fastsafetensors</code> 是另一个库提供的迭代器，走的是批量 GPU 直接接收路径，牺牲一点通用性换加载吞吐；<code>multi_thread_safetensors_weights_iterator</code> 则开 8 个线程并发读不同 shard——本地 NVMe 上有效，远端 NFS 上可能反而相互踩 I/O。</p>
+<p><strong><code>load_weights</code> 最终长什么样？</strong> 大致是：</p>
+<pre><code class="language-python">def load_weights(self, model, model_config):
+    weights_to_load = {name for name, _ in model.named_parameters()}
+    loaded = model.load_weights(self._get_all_weights(model_config, model))
+</code></pre>
+<p>模型侧的 <code>load_weights</code> 是每个 model 类自己实现的（比如 <code>LlamaModel</code> 里通过 <code>WeightsMapper</code> 把 HF 的 <code>.q_proj/.k_proj/.v_proj</code> 映射到 vLLM 的 <code>.qkv_proj</code>）。这一步才是“摆到正确位置”的核心——<strong>loader 只负责按名字吐 tensor，模型只负责按名字接收</strong>。</p>
+<hr />
+<h2>一张图看清整个搬家过程</h2>
+<pre class="mermaid">sequenceDiagram
+    participant W as Worker
+    participant L as Loader
+    participant H as HFRepo
+    participant M as Model
+
+    W->>L: 传入 LoadConfig 构造 loader
+    W->>L: 调用 load_model
+    L->>M: create_model 构建空骨架
+    L->>H: 准备文件清单并下载
+    H-->>L: 分片文件路径
+    L->>M: load_weights 逐个参数落位
+    L->>M: 后处理并绑定 loader
+    L-->>W: 返回就绪模型
+</pre>
+<p>参与者全程不超过 5 个，箭头标签是自然语言描述。</p>
+<hr />
+<h2>为什么要把 download 和 load 拆开</h2>
+<p>一个很自然的疑问：既然下载完就马上加载，为什么不合成一步？因为这两件事<strong>生命周期不同</strong>：</p>
+<ol>
+<li><strong>下载可以提前</strong>。<code>vllm download</code> 子命令走的就是 <code>download_model</code>，把模型所有分片先拉到本地缓存。之后启动服务时就无须联网（<code>HF_HUB_OFFLINE=1</code> 也不影响）。</li>
+<li><strong>加载可以重复</strong>。<code>sleep(level=2)</code> 之后显存中的权重被释放，<code>wake_up</code> 后需要 <code>reload_model</code> 重新灌一遍。这时 <code>download_model</code> 不需要再跑，只要 <code>load_weights</code> 一遍即可。</li>
+<li><strong>下载失败和加载失败的错误信息完全不同</strong>：401 是 token 问题，shape mismatch 是权重和结构对不上，分开能让日志更清楚。</li>
+</ol>
+<p>代价是：如果用户既没提前下载、又不想用 HF cache，第一次启动会同时走下载和加载——时间上是两个动作串行。这是可以接受的，因为下载被 <code>huggingface_hub</code> 的 cache 层优化过，重复启动不会真的重复下载。</p>
+<hr />
+<h2>其他 loader 的家族图谱</h2>
+<p>只看 <code>DefaultModelLoader</code> 会以为“加载就是从 safetensors 读”——其实不是。<code>LoadConfig.load_format</code> 有好几种值，分别对应不同 loader：</p>
+<ul>
+<li><code>ShardedStateLoader</code>：读 vLLM 自己的分片格式，用共享内存或零拷贝，适合从另一个 vLLM 进程热迁移权重。</li>
+<li><code>BitsAndBytesModelLoader</code>：直接在 4-bit 量化格式上建模型，加载时反量化。</li>
+<li><code>GGUFModelLoader</code>：GGUF 格式（llama.cpp 生态）。</li>
+<li><code>TensorizerLoader</code>：Tensorizer 流式格式，适合超大模型。</li>
+<li><code>RunAIStreamerLoader</code>：Run:ai Model Streamer，流式读，适合权重放在高延迟存储上。</li>
+</ul>
+<p>它们都继承 <code>BaseModelLoader</code>，所以共享 <code>load_model</code> 的主流程，各自只实现 <code>download_model</code> 和 <code>load_weights</code>。这就是抽象基类的价值：<strong>新的权重格式只要实现两个方法就能接入整个 vLLM 的启动链</strong>，不用改 Executor / Worker / Engine。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么用模板方法而不是把 flow 交给每个 loader？</strong><br />
+如果每个 loader 自己写“先建骨架、再读权重、再后处理”，后处理（<code>process_weights_after_loading</code>）和 gc 的时机就对不齐——有些格式加载完要立刻释放中间 tensor，有些不需要。统一在 <code>load_model</code> 里做，能保证显存峰值和回收时机一致，对不同格式是可比的。</p>
+<p>代价是：<strong>框架强行规定了顺序</strong>，想加一步（比如加载完立刻做一次 CUDA graph warmup）就必须改基类，不能只改某一个 loader。</p>
+<p><strong>为什么用 <code>WeakKeyDictionary</code> 记录 loader？</strong><br />
+因为 loader 和 model 是互相引用的：loader 状态被 sleep/wake_up 需要，model 也需要知道自己的 loader 才能 reload。强引用会让任何一边单独删除时另一边都释放不掉。<code>WeakKeyDictionary</code> 让 model 是弱引用键，model 一旦被回收，条目自动消失。</p>
+<p>代价是：如果某个 debug 变量长时间持有 model，<code>weakref.finalize</code> 只有等所有强引用都消失才触发；这在 debug 场景下会让显存看起来“泄漏”了很久。</p>
+<p><strong>为什么 <code>download_model</code> 和 <code>load_weights</code> 拆成两个 abstract 方法？</strong><br />
+见上一节。好处是预下载、可重入加载；坏处是单个 loader 要正确实现两个生命周期，测试成本比合成一个方法略高。</p>
+<p><strong>什么情况会撑爆？</strong><br />
+<code>DefaultModelLoader._prepare_weights</code> 在 <code>is_local=False</code> 且没有 index 文件时，会去扫 <code>**/*.safetensors</code>（递归 glob）。<strong>对于把 checkpoint 放在网络文件系统上的用户，这一步可能很慢</strong>；更糟的情况是同时匹配到备份文件或无关文件，直接把文件数炸到几万个。正确的做法是用 <code>model.safetensors.index.json</code>，或者显式指定 <code>load_format=&quot;safetensors&quot;</code> 配合 <code>allow_patterns_overrides</code>。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>BaseModelLoader</code> 为什么把加载拆成 <code>create_model</code> 和 <code>load_weights</code> 两步？</strong></p>
+<p>骨架 → 填肉的顺序有两个好处：(a) 结构一旦确定，同一份结构可以对接任意格式的权重，这是支持多种格式的基础；(b) online quantization 可以在这两步之间插入——骨架还是 FP16，加载时逐层量化，量化配置在 <code>load_weights</code> 里就能生效，而不是等全部加载完再重建。代价是 create_model 时必须知道模型参数的所有名字和形状（否则 load 时无法核对），有些来自自定义代码的模型需要额外实现 <code>WeightsMapper</code> 才能对齐 HF 名字。</p>
+<p>常见错误回答：“因为两个函数名不一样”——这只描述现象，没解释为什么是这两层。</p>
+<p><strong>Q2：为什么默认用 safetensors，不用 <code>.bin</code>？</strong></p>
+<p>safetensors 有两个结构性优势：(1) header 里带 offset，支持 mmap 懒加载，RSS 只需单个 shard 的活跃页；(2) 不跑 pickle，从不受信任的仓库下载时没有任意代码执行风险。<code>.bin</code> 走 <code>torch.load</code>，需要 pickle unpickle 整个 shard，显存和主机内存峰值明显更高。</p>
+<p>常见错误回答：“safetensors 更快”——快不是根本，根本是 mmap 和免 pickle 带来的两个不同维度的好处。</p>
+<p><strong>Q3：<code>_prepare_weights</code> 里的 <code>load_format=&quot;auto&quot;</code> 是怎么选的？</strong></p>
+<p>先探测模型仓库里有没有 <code>consolidated*.safetensors</code>——有就走 <code>mistral</code>，否则走 <code>hf</code>（先 safetensors 再 bin）。之所以先 mistral，是因为 Mistral 官方发布的 <code>consolidated</code> 文件和传统 HF <code>model-*.safetensors</code> 是互斥的两套分片，同时选会被读到重复权重。<code>filter_duplicate_safetensors_files</code> 就是这里的兜底。</p>
+<p>常见错误回答：“auto 就是默认用 safetensors”——不完全对，<code>auto</code> 会被 mistral 格式劫持。</p>
+<p><strong>Q4：<code>bind_model_loader</code> 为什么用弱引用？</strong></p>
+<p>因为 loader 和 model 互相引用；如果用强引用，任何一方单独失效时另一方都不会被回收。<code>WeakKeyDictionary</code> 让 model 作为弱键，一旦模型不再被使用，条目自动消失，loader 也随之可被回收。这保证 reload/sleep/wake_up 等生命周期操作在显存紧张时不会被 loader 拖住。</p>
+<p>常见错误回答：“防止内存泄漏”——太笼统，说出来是“防止 loader 和 model 互相引用导致谁也释放不掉”才有分数。</p>
+<p><strong>Q5：如果模型权重被 <code>sleep(level=2)</code> 释放，再 <code>wake_up</code> 时会重新走 <code>download_model</code> 吗？</strong></p>
+<p>不会。<code>download_model</code> 是“文件在不在本地”的检查，<code>sleep</code> 释放的是 GPU 显存里的权重 tensor，磁盘上的 shard 还在。<code>wake_up</code> 调的是 <code>reload_model</code>（<code>base_loader.py</code>，待核行号），从磁盘重新 <code>load_weights</code>。这也解释了为什么 <code>sleep</code> 之后立刻 <code>wake_up</code> 不需要联网。</p>
+<p>常见错误回答：“wake_up 会重新下载”——<code>sleep</code> 不会删缓存，只有 <code>download_model</code> 对应的下载目录会被反复使用。</p>
+<hr />
+<h2>小结与下一章</h2>
+<p>你现在应该能自己说出这条链：<code>LoadConfig</code> 决定格式 → <code>BaseModelLoader.load_model</code> 固定五步 → <code>create_model</code> 构建骨架 → 子类 <code>load_weights</code> 按格式读权重并落位 → <code>process_weights_after_loading</code> 把 raw 权重变成 kernel 能吃的形状 → <code>bind_model_loader</code> 记下“这个模型是谁加载的”。</p>
+<p>但模型结构里最吃性能的部分其实是注意力，它决定了 KV cache 的布局、FlashAttention / varlen 等 kernel 的选择。loader 把权重搬到位之后，<code>AttentionBackend</code> 必须回答“在当前硬件上这次推理能用哪种 attention 实现”。这就是下一章 <a href="03_attentionbackend.html">AttentionBackend</a> 要展开的内容。</p>
+<nav class="bottom"><span><a href="01_vllmconfig.html">← VllmConfig</a></span><span><a href="03_attentionbackend.html">AttentionBackend →</a></span></nav>
+</body>
+</html>

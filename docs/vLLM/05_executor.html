@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Executor</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 5: Executor</h1>
+<p>想象你面前有 8 张 GPU，一个请求刚进队列。Scheduler 说“这一轮要算 32 个 token”，<code>WorkerBase</code> 说“我只会在我这一张卡上跑前向”。那么问题来了：<strong>是谁把同一份调度指令送到 8 张卡上，又是谁把 8 份结果收回来，只留下真正有用的那份？</strong></p>
+<p>不是 <code>LLMEngine</code>，它是前厅经理；也不是 <code>WorkerBase</code>，它是灶台前的厨师。真正站在后厨中间、拿着订单喊“1 号灶、2 号灶、3 号灶，一起开火”的，是本章的主角：<code>Executor</code>。</p>
+<p>第 1 章 <a href="01_vllmconfig.html">VllmConfig</a> 已经把“开几家店、摆几个灶台”写进总单；第 4 章 <a href="04_workerbase.html">WorkerBase</a> 已经说明每张卡上的厨师怎么干活。本章补上中间那一层：<strong>后厨主管如何管一个或多个 Worker，如何分发执行、如何收齐菜品。</strong></p>
+<h2>一、先选一个后厨主管</h2>
+<p><code>Executor</code> 不是凭空出现的。<code>LLMEngine.from_engine_args</code> 在拿到 <code>VllmConfig</code> 之后，第一件事就是问：</p>
+<blockquote>
+<p>这次开业，用哪种后厨管理方式？</p>
+</blockquote>
+<p>代码就在 <code>vllm/v1/engine/llm_engine.py:213</code>（待核）：</p>
+<pre><code class="language-python">vllm_config = engine_args.create_engine_config(usage_context)
+executor_class = Executor.get_class(vllm_config)
+</code></pre>
+<p>注意，这里拿到的是 <strong>class</strong>，不是实例。真正创建实例是在 <code>LLMEngine</code> 的构造函数里。为什么先要 class？因为 <code>Executor</code> 是一个抽象基类，它下面有多个实现：单进程、单节点多进程、Ray、外部启动器等。选哪个，由 <code>parallel_config.distributed_executor_backend</code> 决定。</p>
+<p><code>Executor.get_class</code> 的分发逻辑在 <code>vllm/v1/executor/abstract.py:64</code>（待核）。简化后是这样：</p>
+<pre><code class="language-python">if backend == &quot;ray&quot;:
+    executor_class = RayExecutorV2
+elif backend == &quot;mp&quot;:
+    executor_class = MultiprocExecutor
+elif backend == &quot;uni&quot;:
+    executor_class = UniProcExecutor
+elif backend == &quot;external_launcher&quot;:
+    executor_class = ExecutorWithExternalLauncher
+</code></pre>
+<p>这张映射表很重要。它意味着：<strong>Executor 的选择是配置阶段决定的，不是运行时每步临时决定的。</strong> 你在命令行里写 <code>--distributed-executor-backend mp</code>，就等于告诉 vLLM：“这次用单节点多进程后厨主管。”</p>
+<p>除了字符串，<code>get_class</code> 还支持直接传一个 <code>Executor</code> 子类，或者传一个可解析的类路径字符串。这样做的好处是：vLLM 自己可以内置几种常用后端，同时给高级用户留下“自定义后厨主管”的入口。代价是，你必须自己保证自定义类真的继承自 <code>Executor</code>，否则在 <code>get_class</code> 里会直接抛 <code>TypeError</code>。</p>
+<p>选好 class 之后，<code>Executor.__init__</code> 做一件很朴素的事：把 <code>VllmConfig</code> 里的各个子配置挂到自己身上，然后调用子类的 <code>_init_executor()</code>。</p>
+<p><code>vllm/v1/executor/abstract.py:112</code>（待核）附近的结构大致是：</p>
+<pre><code class="language-python">self.vllm_config = vllm_config
+self.model_config = vllm_config.model_config
+self.parallel_config = vllm_config.parallel_config
+...
+self._init_executor()
+</code></pre>
+<p><code>_init_executor</code> 是抽象方法。也就是说，基类只负责“主管上任前先拿到总单”，具体怎么招人、怎么开对讲机、怎么建消息队列，由每个子类自己决定。<code>UniProcExecutor</code> 几乎可以直接在本进程里调用 worker；<code>MultiprocExecutor</code> 要 fork/spawn 出一排 worker 进程；<code>RayExecutorV2</code> 则把 worker 放到 Ray actor 里。</p>
+<p>这就像后厨主管的任命：总部只给你一张总单和一句“去把后厨管起来”，至于你是骑电动车去分店，还是用对讲机喊话，还是让中央厨房统一配送，由你这家店的模式决定。</p>
+<h2>二、主管的核心工具：collective_rpc</h2>
+<p>后厨主管最常用的动作是什么？不是自己炒菜，而是<strong>喊话</strong>。</p>
+<p>“1 号灶，检查设备。”
+“所有灶台，报一下还剩多少内存。”
+“全员注意，这一轮前向开始。”</p>
+<p><code>Executor</code> 把这套“对全体 Worker 喊话”的抽象叫 <code>collective_rpc</code>。它在 <code>vllm/v1/executor/abstract.py:174</code>（待核）的定义是：</p>
+<pre><code class="language-python">def collective_rpc(
+    self,
+    method: str | Callable[[WorkerBase], _R],
+    timeout: float | None = None,
+    args: tuple = (),
+    kwargs: dict | None = None,
+    non_block: bool = False,
+) -&gt; list[_R] | Future[list[_R]]:
+</code></pre>
+<p>先别被签名吓到。把它拆成四件事：</p>
+<ol>
+<li><strong>喊什么</strong>：<code>method</code> 可以是 Worker 上的方法名，比如 <code>&quot;determine_available_memory&quot;</code>，也可以是一个可调用对象。</li>
+<li><strong>等多久</strong>：<code>timeout</code> 是超时时间。控制面 RPC 如果卡死，不能让整个引擎永远等下去。</li>
+<li><strong>带什么参数</strong>：<code>args</code> 和 <code>kwargs</code> 会原样传给每个 Worker。</li>
+<li><strong>要不要阻塞</strong>：<code>non_block=False</code> 时等所有 Worker 返回；<code>non_block=True</code> 时先拿一个 <code>Future</code>，稍后再取结果。</li>
+</ol>
+<p>关键点在注释里：<strong><code>collective_rpc</code> 推荐只传控制消息，不要拿它传大数据。</strong> 这不是性能上的小建议，而是设计边界。你可以用它问“每张卡还剩多少显存”，但不应该用它把几百 MB 的 KV cache 或 logits 在进程间搬来搬去。真正的数据面通信，应该走共享内存、NCCL、或者专门的 KV connector。</p>
+<p>为什么？因为 <code>collective_rpc</code> 的实现通常要序列化参数、走消息队列、再反序列化。传一个整数很快，传一个巨大 tensor 就会把控制面堵死。后厨主管用对讲机喊“3 号桌加辣”很合适，用对讲机念一整本菜谱就不合适了。</p>
+<p><code>collective_rpc</code> 返回的是一个列表：每个 Worker 一个结果。这个设计很直观，但用起来要小心。比如 <code>determine_available_memory</code> 会返回每张卡的可用显存列表；<code>get_kv_cache_layer_configs</code> 会返回每个 worker 的 KV cache 层配置。可如果只是要一次前向的输出，我们通常只关心输出 rank 的那一份。</p>
+<p>所以 <code>Executor</code> 在 <code>collective_rpc</code> 之上又包了一层专用方法。<code>vllm/v1/executor/abstract.py:225</code>（待核）附近的 <code>execute_model</code> 是：</p>
+<pre><code class="language-python">output = self.collective_rpc(
+    &quot;execute_model&quot;, args=(scheduler_output,), non_block=non_block
+)
+return output[0]
+</code></pre>
+<p>它只取返回列表的第 0 项。抽象层用这个约定表示“本步的 <code>ModelRunnerOutput</code> 从这里拿”。具体多进程执行器会通过 response queue 的顺序、<code>output_rank</code> 和聚合逻辑，让这个位置对应真正该返回的结果。读具体子类时，别只看基类这一行，要看它怎么安排返回值。</p>
+<p>同理，<code>sample_tokens</code> 也是先 <code>collective_rpc(&quot;sample_tokens&quot;, ...)</code>，再取第 0 项。<code>take_draft_token_ids</code> 则取第 0 项作为 draft token ids。你会发现一个模式：<strong>控制面方法返回“每个 worker 的列表”，执行面方法只取“本步需要的那一份”。</strong></p>
+<h2>三、一次前向到底怎么走</h2>
+<p>把镜头拉近，看一次 <code>execute_model</code> 的完整路径。假设现在是 2 个 worker，TP=2。</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as EngineCore
+    participant X as Executor
+    participant W0 as Worker0
+    participant W1 as Worker1
+    E->>X: Run one model step
+    X->>W0: Send scheduler output
+    X->>W1: Send scheduler output
+    W0-->>X: Return model output
+    W1-->>X: Return model output
+    X-->>E: Aggregate and return output
+</pre>
+<p>这张图里，<code>EngineCore</code> 是餐厅经理，<code>Executor</code> 是后厨主管，两个 <code>Worker</code> 是灶台。经理把这一轮的 <code>SchedulerOutput</code> 交给主管；主管把它分给每个灶台；每个灶台用自己的模型权重和 KV cache 跑前向；主管收齐结果，返回给经理。</p>
+<p>注意，<strong>Executor 不执行模型</strong>。它不碰 <code>LlamaAttention.forward</code>，不碰 <code>Sampler</code>，也不碰 tokenizer。它只做三件事：分发、等待、汇总。真正的矩阵乘法在 <code>WorkerBase.execute_model</code> 里，最终落到 <code>ModelRunner</code> 和 GPU kernel 上。</p>
+<p>在 <code>MultiprocExecutor</code> 里，这套分发不是用普通 <code>multiprocessing.Queue</code> 逐个发，而是用共享内存广播。<code>vllm/v1/executor/multiproc_executor.py:130</code>（待核）附近，<code>_init_executor</code> 创建了：</p>
+<pre><code class="language-python">self.rpc_broadcast_mq = MessageQueue(
+    self.world_size,
+    self.local_world_size,
+    max_chunk_bytes=max_chunk_bytes,
+    connect_ip=mq_connect_ip,
+)
+scheduler_output_handle = self.rpc_broadcast_mq.export_handle()
+</code></pre>
+<p><code>MessageQueue</code> 负责把 <code>SchedulerOutput</code> 广播给所有本地 worker。每个 worker 还有自己的 response message queue，用来把 <code>ModelRunnerOutput</code> 送回主管。主管这边用 <code>FutureWrapper</code> 维护一个 FIFO 队列，保证“先发出去的请求，先收回来”。</p>
+<p><code>FutureWrapper</code> 的细节很有意思。它不是简单地在主线程里 <code>recv()</code>，而是把每个待收结果包装成一个 <code>Future</code>。当你调用 <code>.result()</code> 时，它会先把队列里排在前面的 future 一个个处理掉，直到轮到自己。这样做的好处是：<strong>异步接口和同步接口可以共存</strong>。你可以用 <code>non_block=True</code> 先拿 future，也可以直接等结果，底层收包顺序不会被破坏。</p>
+<p>再看 worker 的启动。<code>MultiprocExecutor</code> 会为每个 local rank 创建 <code>WorkerProc</code>，然后调用 <code>WorkerProc.wait_for_ready(unready_workers)</code> 等所有 worker 完成 <code>init_device()</code>。这一步在 <code>vllm/v1/executor/multiproc_executor.py:210</code>（待核）附近。为什么必须等所有 worker ready？因为 worker 初始化时会做 device sync，如果主管先往下走，后面广播的 <code>SchedulerOutput</code> 可能发到一个还没准备好的进程。</p>
+<p>worker 进程里跑的是 <code>WorkerWrapperBase</code>，它负责懒加载真正的 <code>WorkerBase</code> 子类。你在第 4 章 <a href="04_workerbase.html">WorkerBase</a> 看到的 <code>execute_model</code>、<code>sample_tokens</code>、<code>determine_available_memory</code>，就是通过 <code>collective_rpc</code> 被远程调用的。<code>WorkerWrapperBase.init_worker</code> 还会做插件加载、平台 Triton kernel 覆盖、worker extension 注入等事情。这些都属于“厨师上岗前的准备”，不是每轮前向都做。</p>
+<p>还有一个容易忽略的角色：<code>output_rank</code>。在多进程执行器里，不是每个 worker 的返回值都同等重要。对 TP 来说，每个 rank 可能都有部分结果；对 PP 来说，只有最后一个 stage 的输出 rank 持有最终 logits。<code>MultiprocExecutor</code> 在初始化末尾会计算 <code>self.output_rank = self._get_output_rank()</code>。<code>execute_model</code> 的返回值安排、<code>sample_tokens</code> 的采样位置，都跟这个 rank 有关。读源码时，如果你只看基类的 <code>output[0]</code>，可能会误以为“0 号 worker 永远是对的”；实际实现会通过 response queue 的顺序和子类逻辑，把正确的输出 rank 放到该放的位置。</p>
+<h2>四、Executor 不只负责前向</h2>
+<p>如果你只把 <code>Executor</code> 理解成“批量调用 <code>execute_model</code>”，那就低估它了。它其实管着 Worker 的整个生命周期。启动阶段，<code>Executor</code> 要做一长串控制面 RPC：</p>
+<ol>
+<li><code>determine_available_memory()</code>：问每张卡还剩多少显存，返回 <code>list[int]</code>。</li>
+<li><code>get_kv_cache_layer_configs()</code>：问每个 worker 的 KV cache 层配置。</li>
+<li><code>get_supported_kv_cache_layouts()</code>：问每个 worker 支持哪些 KV cache layout。</li>
+<li><code>set_kv_cache_layout(...)</code>：把全局选定的 layout 下发给所有 worker。</li>
+<li><code>initialize_from_config(kv_cache_configs)</code>：在各 worker 上初始化 KV cache。</li>
+<li><code>compile_or_warm_up_model()</code>：编译/预热模型，捕获 CUDA graph。</li>
+<li><code>extend_kv_cache(num_blocks)</code>：如果启用了可扩展 KV cache，提交最终块数。</li>
+</ol>
+<p>这些方法在 <code>vllm/v1/executor/abstract.py:128</code>（待核）之后一字排开。它们有一个共同点：<strong>都是低频控制面操作</strong>。启动时做一次，或者 sleep/wake 时做一次，不是每个 decode step 都做。</p>
+<p>其中 <code>compile_or_warm_up_model</code> 的返回值处理很能说明 Executor 的“汇总”职责。它收集每个 worker 的 <code>CompilationTimes</code>，然后取最大值写回主进程的 <code>vllm_config.compilation_config.compilation_time</code>。为什么取最大？因为 TP&gt;1 时，编译发生在 worker 进程里，主进程自己的配置根本没被更新；而用户看到的编译时间应该是“最慢那个 worker 花了多久”。这就是后厨主管的典型动作：不是自己炒菜，而是把各灶台的耗时汇总成一张总报表。</p>
+<p>还有健康检查。<code>probe_forward()</code> 会让每个 worker 跑一次 dummy forward，并等待设备完成。它不直接抛异常，而是把错误作为字符串返回，让 Executor 收集所有 rank 的错误后再统一抛。为什么？因为如果某个 rank 先抛异常，其他 rank 的 reply 可能还堵在队列里，下一次 RPC 就会错位。这种“先收齐、再报错”的细节，是分布式控制面很容易踩坑的地方。</p>
+<p>DP（data parallel）场景下还有一个特殊动作：<code>execute_dummy_batch()</code>。当某些 DP rank 没有真实请求时，它们也要参与集合通信，否则别的 rank 会卡在 all-reduce 上。<code>LLMEngine.step()</code> 里会在 <code>should_execute_dummy_batch</code> 为真时调用 <code>engine_core.execute_dummy_batch()</code>。这看起来像“空转”，其实是为了让后厨所有灶台保持同一个节奏。你可以把它理解成：没有订单的灶台也要跟着喊一声“收到”，否则传菜口会对不上号。</p>
+<h2>五、三种后厨模式</h2>
+<p><code>Executor.get_class</code> 里的分支，其实对应三种典型部署形态。</p>
+<p><strong>UniProcExecutor</strong>：单进程、单 worker。所有东西都在一个 Python 进程里，没有 IPC，没有消息队列，调试最方便。适合单卡、离线调试、或者你想在 notebook 里直接打断点看模型。代价是无法利用多卡，也无法把 worker 故障隔离开。</p>
+<p><strong>MultiprocExecutor</strong>：单节点多进程。每个 worker 一个进程，通过共享内存广播 <code>SchedulerOutput</code>，通过 response queue 收结果。它是单机多卡的主力。优点是进程隔离、可以用满多张卡、控制面开销比 Ray 小；代价是启动慢、调试难、worker 挂了要重启进程。它还会启动一个后台 monitor thread 监控 worker 健康，失败时触发 <code>failure_callback</code>。</p>
+<p><strong>RayExecutorV2</strong>：用 Ray 做编排。worker 是 Ray actor，可以跨节点调度，也可以利用 Ray 的弹性伸缩。优点是跨节点、资源管理成熟；代价是多一层外部依赖，Ray 的序列化和调度开销也要算进去。对单机多卡来说，它通常不是最轻的选择。</p>
+<p>此外还有 <code>ExecutorWithExternalLauncher</code>，用于“外部启动器”模式：vLLM 不自己拉起 worker，而是由外部系统（比如 Kubernetes operator、torchrun 风格的 launcher）负责启动，Executor 只负责连接和协调。这种模式把“招人”和“管人”拆开了，适合已经有成熟编排系统的团队。</p>
+<p>选哪种？一句话：<strong>单卡调试用 uni，单机多卡用 mp，跨节点弹性用 ray，已有外部编排用 external_launcher。</strong> 这不是绝对规则，但能覆盖大多数场景。</p>
+<h2>设计取舍</h2>
+<p><code>Executor</code> 的第一层取舍，是<strong>抽象出统一的 <code>collective_rpc</code>，还是让每个后端直接暴露自己的 API</strong>。统一抽象的好处是上层 <code>EngineCore</code> 不用关心底层是进程、Ray actor 还是外部启动器；代价是抽象层只能表达“对全体 worker 做同一件事”，遇到“只对某个 rank 做特殊操作”时，就要靠 <code>output_rank</code>、<code>non_block</code>、<code>timeout</code> 这些参数打补丁。自定义后端如果语义偏离太多，就会写得很别扭。</p>
+<p>第二层取舍，是<strong>控制面与数据面分离</strong>。<code>collective_rpc</code> 只传控制消息，数据面走共享内存、NCCL 或 KV connector。这样控制面不会被大 tensor 堵死，但代价是系统里多了一套“数据怎么走”的规则。初学者容易把 <code>SchedulerOutput</code> 和 <code>ModelRunnerOutput</code> 也当成“数据面”，其实它们更像是“订单”和“回执”：体积不大，但每一步都要传。真正的 KV cache 和隐藏状态，留在 worker 本地或者走专门的通信通道。</p>
+<p>第三层取舍，是<strong>同步 RPC 为主，异步 Future 为辅</strong>。同步接口好理解、好调试；异步接口能重叠控制面和计算。<code>MultiprocExecutor</code> 用 <code>FutureWrapper</code> 维护 FIFO，既支持阻塞取结果，也支持非阻塞轮询。代价是实现复杂度上升：你要保证 future 的顺序、异常传播、超时清理，还要处理 worker 挂掉时队列里残留的 future。高负载下，如果某个 worker 变慢，整个 FIFO 队列都会被拖住；这时候 <code>timeout</code> 和 failure callback 就是刹车片。</p>
+<p>第四层取舍，是<strong>worker 进程隔离</strong>。多进程能防止一个 worker 的 CUDA OOM 把整个引擎带崩，也能让每个 worker 独立初始化设备；代价是启动开销、显存重复、调试困难。单进程 <code>UniProcExecutor</code> 没有这些问题，但也没有隔离性。vLLM 选择把两种模式都保留，让用户按场景选，而不是强行二选一。</p>
+<h2>面试视角</h2>
+<p><strong>问题 1：Executor 和 WorkerBase 的区别是什么？</strong></p>
+<p>答：<code>Executor</code> 是调度与通信层，管理一个或多个 Worker，负责把 <code>SchedulerOutput</code> 分发下去、把 <code>ModelRunnerOutput</code> 收上来；<code>WorkerBase</code> 是单设备执行单元，真正持有模型权重、KV cache 和 GPU 设备。Executor 不跑模型，Worker 才跑模型。Executor 关心“怎么分发、怎么收齐”，Worker 关心“这一张卡上怎么算”。边界在于：Executor 可以不知道模型结构，但必须知道并行拓扑和输出 rank。</p>
+<p>常见误区：把 Executor 当成“多卡版的 Worker”。实际上 Executor 自己不做前向，它只是后厨主管，不是厨师。</p>
+<p><strong>问题 2：<code>distributed_executor_backend</code> 是怎么决定用哪个 Executor 的？</strong></p>
+<p>答：<code>VllmConfig</code> 在 <code>__post_init__</code> 里确定 <code>distributed_executor_backend</code>，然后 <code>Executor.get_class</code> 根据它做映射：<code>ray</code> 对应 <code>RayExecutorV2</code>，<code>mp</code> 对应 <code>MultiprocExecutor</code>，<code>uni</code> 对应 <code>UniProcExecutor</code>，<code>external_launcher</code> 对应 <code>ExecutorWithExternalLauncher</code>。如果传的是类或类路径字符串，就做子类校验或动态解析。这个选择发生在引擎初始化阶段，不是每个 step 重新选。边界是：自定义 Executor 必须继承 <code>Executor</code>，否则直接报错。</p>
+<p>常见误区：以为可以在运行时随意切换 backend。实际上它和进程模型、并行拓扑、资源编排强绑定，切 backend 通常意味着重启引擎。</p>
+<p><strong>问题 3：<code>MultiprocExecutor</code> 怎么把一次前向分给多个 worker？</strong></p>
+<p>答：它用 <code>MessageQueue</code> 做广播，把 <code>SchedulerOutput</code> 通过共享内存发给所有本地 worker；每个 worker 有自己的 response message queue，把 <code>ModelRunnerOutput</code> 送回主管；主管用 <code>FutureWrapper</code> 维护 FIFO，保证收发顺序。<code>execute_model</code> 最终只取本步需要的输出，而不是把所有 rank 的完整结果都拼起来。边界是：控制面消息不能太大，真正的大数据走数据面通道。</p>
+<p>常见误区：以为每一步都把完整 logits 从每张卡拷回 CPU。实际上只有输出 rank 的采样结果需要回来，其他 rank 的中间结果通过 TP/PP 通信在设备间解决。</p>
+<p><strong>问题 4：<code>collective_rpc</code> 的 <code>non_block</code> 和 <code>timeout</code> 有什么用？</strong></p>
+<p>答：<code>non_block=True</code> 让调用方先拿到一个 <code>Future</code>，可以继续做别的事，稍后再取结果；<code>timeout</code> 防止某个 worker 卡死导致整个控制面永久阻塞。它们主要服务于生命周期操作和健康检查，而不是每个 decode step 的必须路径。边界是：<code>non_block</code> 不改变底层收包顺序，<code>FutureWrapper</code> 仍然按 FIFO 处理；如果 worker 真的挂了，timeout 只是让你早点发现，不会自动修好 worker。</p>
+<p>常见误区：把 <code>collective_rpc</code> 当成高性能数据通道，传大 tensor。它适合控制消息，不适合数据面。</p>
+<p><strong>问题 5：为什么 Executor 要关心 PP、TP、DP？</strong></p>
+<p>答：因为不同并行策略下，“谁有最终输出”和“谁必须参与集合通信”不一样。TP 需要每个 rank 都参与 all-reduce；PP 只有最后一个 stage 持有最终 logits，所以有 <code>output_rank</code>；DP 在没有真实请求时也要跑 dummy batch，保证集合通信不卡死。<code>MultiprocExecutor</code> 初始化时会检查 <code>world_size == tp_size * pp_size * pcp_size</code>，还会计算 <code>output_rank</code>。边界是：Executor 不需要懂模型层怎么切，但它必须懂进程拓扑怎么排。</p>
+<p>常见误区：以为 Executor 只负责“多卡”，和并行策略无关。实际上它是并行拓扑的执行侧协调者，拓扑错了，它第一时间就会 assert。</p>
+<p>现在，后厨主管已经把订单分到每张卡，也把结果收回来了。但还有一个问题没解决：每个 worker 在跑前向时，KV cache 到底放在哪里、怎么分配、怎么复用？Executor 只负责“让 worker 跑起来”，真正管理这些缓存块的是下一章的主角：<a href="06_kvcachemanager.html">KVCacheManager</a>。</p>
+<nav class="bottom"><span><a href="04_workerbase.html">← WorkerBase</a></span><span><a href="06_kvcachemanager.html">KVCacheManager →</a></span></nav>
+</body>
+</html>

@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产品意图 — TensorRT-LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>产品意图 — TensorRT-LLM</h1>
+<p><em>从代码反推的产品故事。</em></p>
+<h2>卖点</h2>
+<blockquote>
+<p>它是 ChatGPT，但被打包成一个可安装的引擎，让你在自己的 NVIDIA 图形处理器上运行，配有手写的数学例程和请求调度器，因此一个大模型可以拆分到多个处理器上，并同时回答许多对话。</p>
+</blockquote>
+<h2>痛点</h2>
+<blockquote>
+<p>Maya 是一名研究生，正在为她的实验室构建一个聊天机器人。她把链接发给了十二位实验室伙伴，然后眼看着第一条回复用了二十秒，而且当三个人同时输入时，演示崩溃了。她真正的竞争对手并不是另一个 AI 工具；而是她用来安排谁能使用这个机器人的共享电子表格，以及那条写着“请一次只让一个人用”的群聊消息。</p>
+</blockquote>
+<h2>它处于什么位置</h2>
+<h3>它放弃了什么</h3>
+<ul>
+<li>你无法在 AMD、Intel、Apple 或 CPU 硬件上运行它，因此混合硬件集群需要第二个引擎来服务非 NVIDIA 机器。</li>
+<li>你得到的是 NVIDIA 的优先级，而不是你的，因为单一所有者可以在没有社区讨论的情况下添加或移除功能。</li>
+<li>贡献更繁重：每个文件都需要 NVIDIA 版权头、DCO 签署，以及通常带有内部工单 ID 的 PR 标题。</li>
+<li>安装按设计就是重量级的，README 固定 CUDA 13.4.1 和 torch 2.14.0，而不是承诺可在任何地方直接 pip 安装。</li>
+</ul>
+<h3>它换来了什么</h3>
+<ul>
+<li>你获得的速度来自针对某一确切芯片代际的手写内核，例如 cpp/tensorrt_llm/kernels/ 下的预构建 sm100 attention 二进制文件。</li>
+<li>你得到的是起点而不是白纸，因为 examples/configs/database/ 保存了每个模型、GPU、输入/输出长度和并发度对应的帕累托优化设置。</li>
+<li>你获得旗舰新模型的第 0 天支持，因为单一所有者可以按照合作伙伴的发布时间来安排工程师。</li>
+<li>你有一位资助者愿意为缓慢、不起眼的内核工作付费，因为更快的推理能卖出它运行的硬件。</li>
+<li>你最先获得最新芯片特性，例如 NVFP4、机架级专家并行，以及分离式 prefill/decode 服务。</li>
+</ul>
+<h3>为什么现有厂商无法复制这一点</h3>
+<p>vLLM 和 SGLang 获胜的方式是承诺一个引擎能在你已有的任何硬件上运行，而这个承诺由多家相互竞争的芯片厂商买单，它们为自己的芯片贡献并维护移植。把大量工程投入仅限 sm100 的手写内核和按 GPU 的配置数据库，意味着要为 AMD、Intel 和 Trainium 重复这项工作，或者彻底违背承诺，而让那些移植保持活力的外部贡献者会离开。它们的发布节奏还必须与庞大的插件和模型生态系统保持兼容，因此它们无法进行那种让 TensorRT-LLM 在 1.0 版本将引擎替换为 PyTorch 原生运行时的彻底重写。正是为它们赢得大众市场的广度，阻止了它们专注于单一芯片。</p>
+<pre class="mermaid">flowchart LR
+  A["Runs on everything"] --> B["Many vendors contribute"]
+  B --> C["Must stay general"]
+  C --> D["Tuned per chip"]
+</pre>
+<h3>并排对比</h3>
+<p><strong>维度</strong></p>
+<ul>
+<li><strong>可在任何 GPU 上运行</strong>：该软件可在 AMD、Intel、Apple 或纯 CPU 硬件上运行，而不仅仅是 NVIDIA 显卡。</li>
+<li><strong>针对芯片手工调优</strong>：工程师为每一确切 GPU 代际手写特殊的低级代码，而不是信任通用编译器生成快速代码。</li>
+<li><strong>现成调优</strong>：项目为每个模型、GPU 和流量模式提供经过测试的设置，因此你可以复制配置，而不是自己猜测标志。</li>
+<li><strong>一家公司决定</strong>：单一公司拥有代码，可以在不询问社区的情况下改变计划、移除功能或重写内部实现。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>产品</th>
+<th>可在任何 GPU 上运行</th>
+<th>针对芯片手工调优</th>
+<th>现成调优</th>
+<th>一家公司决定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>TensorRT-LLM</strong></td>
+<td><strong>否</strong>。README 将其描述为“在 NVIDIA GPU 上高效地”优化推理，并且内核树按 NVIDIA 架构提供单独的预构建二进制文件（cpp/tensorrt_llm/kernels/decoderMaskedMultiheadAttention/cubin，trtllmGenKernels/fmha/cubin）。</td>
+<td><strong>深度</strong>。Attention、MoE 和 GEMM 内核按 GPU 代际以预构建 cubin 形式提交，外加专用的 tensorrt_llm/_torch/kernels/blackwell/ 树，而 CMake 辅助函数 filter_source_cuda_architectures 会构建按架构区分的变体。</td>
+<td><strong>是</strong>。examples/configs/database/ 提供跨模型、GPU、输入/输出长度和并发度的帕累托优化服务配置，并在 AGENTS.md 中记录为起点，而不是手工调优。</td>
+<td><strong>是</strong>。每个源文件都带有 NVIDIA 版权头，CONTRIBUTING.md 要求 DCO 签署，PR 标题带有类似 [TRTLLM-5516] 的内部工单 ID；README 按 NVIDIA 自己的时间表设置了 3 个月弃用窗口。</td>
+</tr>
+<tr>
+<td><strong>vLLM</strong></td>
+<td><strong>是</strong>。在一个仓库中通过单独硬件后端支持 NVIDIA、AMD、Intel、Google TPU 和 CPU。</td>
+<td><strong>部分</strong>。大多数热路径来自 FlashInfer 和 Triton，另有较少的自研 CUDA 内核，而不是按代际手工构建的二进制文件。</td>
+<td><strong>否</strong>。你需要自己设置 max-num-seqs、gpu-memory-utilization 和类似标志；它不附带类似按 GPU、按工作负载的配置数据库。</td>
+<td><strong>否</strong>。由社区治理，贡献者来自多家相互竞争的芯片厂商，路线图没有单一所有者。</td>
+</tr>
+<tr>
+<td><strong>SGLang</strong></td>
+<td><strong>是</strong>。至少可在 NVIDIA 和 AMD GPU 上运行，并由外部贡献者添加更多加速器。</td>
+<td><strong>部分</strong>。内核主要是 Triton 和 FlashInfer 调用，加上少量项目特定内核，而不是预构建的按芯片二进制文件。</td>
+<td><strong>否</strong>。附带合理默认值，但你仍需要为自己的工作负载选择批大小和内存比例。</td>
+<td><strong>否</strong>。由社区和初创公司资助，拥有开放的贡献者基础，而不是单一所有者。</td>
+</tr>
+<tr>
+<td><strong>Hugging Face TGI</strong></td>
+<td><strong>是</strong>。从同一服务器代码库面向 NVIDIA、AMD ROCm、Intel Gaudi 和 AWS Inferentia/Trainium。</td>
+<td><strong>部分</strong>。为分页 attention 和 MoE 路径提供自定义 CUDA，但模型的大部分依赖外部内核。</td>
+<td><strong>否</strong>。你需要自己选择批大小和量化标志；没有随附的按模型、按 GPU 调优数据库。</td>
+<td><strong>是</strong>。由 Hugging Face 开发和发布，由它设定路线图和发布节奏。</td>
+</tr>
+<tr>
+<td><strong>llama.cpp</strong></td>
+<td><strong>是</strong>。从同一代码库在 CPU、Apple Silicon 和许多 GPU 厂商上运行，是消费级硬件的默认选择。</td>
+<td><strong>薄</strong>。内核按指令集（AVX2、NEON）手写，但不是按确切 GPU 型号或芯片代际手写。</td>
+<td><strong>否</strong>。你选择量化文件和上下文长度；适合你机器的最佳设置留给你自己决定。</td>
+<td><strong>否</strong>。纯社区项目，没有公司拥有路线图或发布。</td>
+</tr>
+</tbody>
+</table>
+<h2>隐藏在代码中</h2>
+<h3>MCP 工具使用集成</h3>
+<p><em>tensorrt_llm/scaffolding/contrib/mcp/mcp_controller.py, mcp_task.py, mcp_worker.py</em></p>
+<p>该引擎正被定位为 MCP 智能体背后的执行层，而不仅仅是兼容 OpenAI 的文本端点。工具使用和外部上下文正在成为一等服务关注点。</p>
+<h3>脚手架式测试时推理控制器</h3>
+<p><em>tensorrt_llm/scaffolding/contrib/DeepConf/deep_conf_controller.py, Dynasor/dynasor_controller.py, TreeInference/tree_controllers.py</em></p>
+<p>推理时计算编排是一个有意为之的押注：产品希望拥有多样本、树搜索和控制器循环，而不仅是单次前向传播。</p>
+<h3>OpenAI Responses API 兼容性</h3>
+<p>_tensorrt_llm/serve/responses_utils.py, tests/unittest/llmapi/apps/<em>test_openai_responses.py</em></p>
+<p>面向使用较新的 Responses API 而不仅是 Chat Completions 的智能体客户端。即插即用兼容性是吸引智能体框架采用的护城河。</p>
+<h3>KV cache 感知的分离式自动扩缩容</h3>
+<p><em>tensorrt_llm/serve/cluster_storage.py, disagg_auto_scaling.py, metadata_server.py, openai_disagg_server.py</em></p>
+<p>将 KV cache 视为集群状态，并将自动扩缩容视为缓存感知的编排问题。这是面向大型分离式服务集群的基础设施，而不仅是单节点推理。</p>
+<h3>Mamba 与线性注意力内核</h3>
+<p>_tensorrt_llm/<em>torch/modules/mamba/<em>, tensorrt_llm/_torch/modules/fla/</em></em></p>
+<p>为长上下文推理成本不再取决于二次注意力的后 Transformer 架构做准备。这是对模型架构变迁的对冲。</p>
+<h3>内部 Claude 技能目录</h3>
+<p><em>.claude/skills/trtllm-visualgen-bench/, skills/*/SKILL.md, scripts/check_skill_naming_convention.py, signed skill.oms.sig</em></p>
+<p>团队正在将可重复的智能体工作流和基准打包为签名技能。这暗示面向智能体的工具正在成为产品工件，而不仅是内部文档。</p>
+<h3>LTX-2 视频生成后端</h3>
+<p>_tensorrt_llm/<em>torch/visual_gen/models/ltx2/, LICENSE LTX-2 部分, .gitattributes 视频博客媒体</em></p>
+<p>视觉生成不是附带演示；视频模型支持表明下一个工作负载是扩散/视频，在那里可以复用相同的内核与并行栈。</p>
+<h2>有意缺失</h2>
+<h3>没有内置的 Web 聊天 UI</h3>
+<p><em>没有前端应用目录；只有 examples/apps/chat.py 和 fastapi_server.py；trtllm-serve 暴露 OpenAI 兼容的 REST。</em></p>
+<p>保持产品为推理引擎，并让服务前端相互竞争。风险：首次运行演示比 Ollama 或 LM Studio 更难；用户必须自带 UI。</p>
+<h3>没有多租户认证</h3>
+<p><em>在 tensorrt_llm/serve/openai_server.py 中没有 User/Tenant/API-key 管理路由；部署预期位于外部网关之后。</em></p>
+<p>避免拥有身份、RBAC 和租户隔离，这些范围大且涉及安全责任。风险：不能安全地直接暴露；企业买家必须添加网关。</p>
+<h3>没有计费或配额引擎</h3>
+<p><em>tensorrt_llm/usage/ 是匿名产品遥测，不是按客户计量；没有支付、配额或订阅表/路由。</em></p>
+<p>不涉足 SaaS 计费和用量强制；运营方集成 LiteLLM/Stripe 风格的计量。风险：没有开箱即用的商业托管路径。</p>
+<h3>没有训练或微调栈</h3>
+<p><em>仓库聚焦于推理/评估/基准测试（tensorrt_llm/evaluate/、trtllm-bench）；没有优化器/训练循环或训练器入口点。</em></p>
+<p>推理专家，不是训练框架；微调属于 NeMo/PyTorch。风险：需要自定义模型的用户会离开该栈去训练。</p>
+<h3>没有内置分析仪表盘</h3>
+<p>_存在指标收集器和 Prometheus 集成（tensorrt_llm/metrics/collector.py、<em>test_openai_prometheus.py），但没有仪表盘 UI 或已保存视图。</em></p>
+<p>与 Prometheus/Grafana 集成，而不是拥有可视化。风险：对于非平台团队，开箱即用的可观测性不完整。</p>
+<h3>没有 RAG 或向量数据库</h3>
+<p><em>没有向量索引/存储、嵌入数据库或检索路由；只有 LLM 和多模态服务路径。</em></p>
+<p>将检索保持在推理引擎之外，在那里它可以独立演进。风险：一体化竞争对手捆绑了 RAG，因此应用团队需要更多粘合工作。</p>
+
+</body>
+</html>

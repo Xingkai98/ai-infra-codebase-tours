@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ggml_backend_t</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: ggml_backend_t</h1>
+<p>你在一台带 M3 芯片的 MacBook 上跑一个 8B 模型。CPU 有 8 个核，GPU 也有自己的核。一个 36 层的 Transformer，每层有几十条算子——矩阵乘、RMSNorm、RoPE、KV cache 写入、softmax。终端的 <code>llama-server</code> 告诉你每秒能生成 30 个 token。</p>
+<p>问题来了：这 36 层里，到底哪几条算子跑在 GPU 上？哪几条留给 CPU？如果某个算子 GPU 后端没实现，谁负责兜底？GPU 算到一半的结果，怎么搬到 CPU 上继续算？</p>
+<p>答案就是本章的主角 <strong><code>ggml_backend_t</code></strong>。它不是一个“设备”对象，而更像一位<strong>工人</strong>：有手艺（能执行哪些算子）、有工作台（自己的线程池或 CUDA stream）、有自己的仓库（buffer type）。一张计算图（第 7 章《<a href="07_llm_graph_context.html">llm_graph_context</a>》画好的蓝图）会被拆成若干段工作，分派给这几位工人；交接时，物料（中间张量）要从一个人的仓库搬到另一个人的仓库。</p>
+<blockquote>
+<p>本章行号基于当前仓库快照，可能随重构漂移；函数名和文件名是稳定锚点。下面引用均来自给定源码片段。</p>
+</blockquote>
+<h2>8.1 先把三个名词分清楚：reg、dev、backend</h2>
+<p>新手第一次翻开 <code>ggml/include/ggml-backend.h</code> 会被三个 typedef 撞一脸：<code>ggml_backend_t</code> 在 <code>ggml/include/ggml-backend.h:27</code>，<code>ggml_backend_reg_t</code> 在 <code>ggml/include/ggml-backend.h:29</code>，<code>ggml_backend_dev_t</code> 在 <code>ggml/include/ggml-backend.h:30</code>。</p>
+<p>它们只差一个词，但职责完全不同。用盖工厂来打比方：</p>
+<ul>
+<li><strong><code>ggml_backend_reg_t</code></strong>：<strong>厂牌</strong>。代表一个后端插件，比如“CPU 厂”、“CUDA 厂”、“Metal 厂”。它的作用是<strong>登记设备</strong>——一个 CUDA 厂可能登记 2、4、8 张显卡。<code>llama_backend_init()</code> 在 <code>src/llama.cpp:122</code>，其中会检查 <code>ggml_backend_reg_count()</code> 并在需要时调用 <code>ggml_backend_load_all()</code>，见 <code>src/llama.cpp:132</code> 和 <code>src/llama.cpp:133</code>。</li>
+<li><strong><code>ggml_backend_dev_t</code></strong>：<strong>机器</strong>。厂牌下的一台具体设备，带属性：名字、描述、总显存、空闲显存、是 GPU 还是 iGPU 还是纯 CPU。设备属性结构在 <code>ggml/include/ggml-backend.h:169</code> 开始定义；设备类型枚举在 <code>ggml/include/ggml-backend.h:139</code>。你只读它的“名牌”，不让它干活。</li>
+<li><strong><code>ggml_backend_t</code></strong>：<strong>工人</strong>。真正会执行 <code>ggml_cgraph</code> 的执行流。同一个机器上你能雇多个工人（多个 CUDA stream、多个 CPU 线程池），这就是为什么它是“stream”而不是“device”。（“多个 CUDA stream”的具体实现待核。）</li>
+</ul>
+<p>判断标准很简单：<strong>你只能把 <code>ggml_cgraph</code> 塞给 <code>ggml_backend_t</code></strong>。执行图的公开入口是 <code>ggml_backend_graph_compute</code>，声明在 <code>ggml/include/ggml-backend.h:109</code>；<code>dev</code>/<code>reg</code> 还承担设备初始化、buffer type 提供和查询等职责，不能说“只能查属性/设备清单”。</p>
+<p>一个旁证是 <code>llama_supports_gpu_offload()</code>：它在 <code>src/llama.cpp:102</code>，只通过 <code>ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU)</code> 等设备查询回答“有没有 GPU”，见 <code>src/llama.cpp:106</code>，并不需要先创建 backend。</p>
+<h2>8.2 后端的本质：一张函数表</h2>
+<p>看 CPU 后端的实现（<code>ggml/src/ggml-cpu/ggml-cpu.cpp</code>），你会发现它几乎全是函数指针。接口表定义在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:193</code>：</p>
+<pre><code class="language-c">static const struct ggml_backend_i ggml_backend_cpu_i = {
+    /* .get_name                = */ ggml_backend_cpu_get_name,
+    /* .free                    = */ ggml_backend_cpu_free,
+    /* .graph_plan_create       = */ ggml_backend_cpu_graph_plan_create,
+    /* .graph_compute           = */ ggml_backend_cpu_graph_compute,
+    /* ... （其余字段，例如 set_tensor_async、event_record 等） */
+};
+</code></pre>
+<p><code>ggml_backend_i</code>（interface）就是一份<strong>工作说明书</strong>：会不会异步传张量、怎么执行图、怎么起事件。CPU 后端把 <code>set_tensor_async</code> 填成 <code>NULL</code>，见 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:196</code>——因为它就是内存本身，数据本来就在这儿，不需要“上传”。CUDA / Metal 后端则会把这些槽位填满（具体实现待核）。</p>
+<p>真正被 <code>ggml_backend_t</code> 指向的那个 <code>struct ggml_backend</code> 在 <code>ggml_backend_cpu_init</code> 里被构造出来，初始化入口在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:217</code>，简化后长这样：</p>
+<pre><code class="language-cpp">ggml_backend_t cpu_backend = new ggml_backend {
+    /* .guid    = */ ggml_backend_cpu_guid(),
+    /* .iface   = */ ggml_backend_cpu_i,
+    /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
+    /* .context = */ ctx,
+};
+</code></pre>
+<p>这段构造在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:234</code>。四个字段各司其职：<code>guid</code> 是身份指纹（想判断“这是不是 CPU 后端”，比较 guid，不必字符串比较；<code>ggml_backend_is_cpu</code> 在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:249</code> 就是用 <code>ggml_guid_matches</code>），<code>iface</code> 是上面那张函数表，<code>device</code> 回指自己所属的机器，<code>context</code> 存放后端私有的运行时状态。</p>
+<p>对 CPU 来说，<code>context</code> 就是这么一个结构（<code>ggml/src/ggml-cpu/ggml-cpu.cpp:99</code>）：</p>
+<pre><code class="language-cpp">struct ggml_backend_cpu_context {
+    int                 n_threads;
+    ggml_threadpool_t   threadpool;
+    uint8_t *           work_data;
+    size_t              work_size;
+    ggml_abort_callback abort_callback;
+    bool                use_ref;
+};
+</code></pre>
+<p><code>n_threads</code> 决定开多少线程，<code>work_data</code> 是算子临时用的 scratch 缓冲区（第一次算的时候按需扩容，之后复用），<code>abort_callback</code> 让你能中途取消。<strong>看，一个 backend 就是“一张函数表 + 一份私有状态”</strong>。谁都可以实现：新加一个 NPU 后端，只要填满这张表、提供设备、注册到 registry，<code>llama.cpp</code> 立即就能用它。</p>
+<h2>8.3 CPU 后端长什么样：从初始化到执行图</h2>
+<p>CPU 后端的 <code>graph_compute</code> 是所有后端里最“素”的，函数在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:170</code>：</p>
+<pre><code class="language-cpp">struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx-&gt;n_threads, cpu_ctx-&gt;threadpool);
+if (cpu_ctx-&gt;work_size &lt; cplan.work_size) { /* 扩容 work_data */ }
+cplan.work_data = (uint8_t *) cpu_ctx-&gt;work_data;
+return ggml_graph_compute(cgraph, &amp;cplan);
+</code></pre>
+<p>三段：<strong>规划</strong>（按当前线程数生成执行计划，算出需要多少 scratch，见 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:173</code>）、<strong>扩容</strong>（scratch 不够就 realloc，见 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:175</code>）、<strong>执行</strong>（把 <code>work_data</code> 挂到 <code>cplan</code> 后调用 <code>ggml_graph_compute</code>，见 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:184</code> 和 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:190</code>）。GPU 后端的 <code>graph_compute</code> 长得完全不一样——它会遍历节点、录一段 command buffer / CUDA graph、提交，然后 <code>synchronize</code> 或等 event（具体实现待核）。但<strong>对外接口一模一样</strong>：吃一个 <code>ggml_cgraph</code>，吐一个 <code>ggml_status</code>。</p>
+<p>这就是后端抽象的全部价值：<code>ggml_backend_graph_compute(backend, cgraph)</code> 这一行调用，在 CPU 上是 8 个线程做矩阵乘，在 CUDA 上是 launch 一堆 kernel，在 Metal 上是 Encoder → Commit。调用方不需要知道区别。</p>
+<h2>8.4 内存也归后端管：buffer type 和 buffer</h2>
+<p>一个后端不仅要会算，还要会<strong>分配内存</strong>——而且是“符合自己口味”的内存。GPU 的计算 kernel 只认显存，你不能给它一块 <code>malloc</code> 出来的内存。</p>
+<p>所以每个 <code>ggml_backend_t</code> 都绑定一个<strong>默认 buffer type</strong>，通过 <code>ggml_backend_get_default_buffer_type()</code> 取到，声明在 <code>ggml/include/ggml-backend.h:84</code>。分配 buffer 的入口是 <code>ggml_backend_alloc_buffer()</code>，声明在 <code>ggml/include/ggml-backend.h:85</code>；按 buffer type 分配则是 <code>ggml_backend_buft_alloc_buffer()</code>，声明在 <code>ggml/include/ggml-backend.h:38</code>。</p>
+<ul>
+<li>CPU 后端：主机内存（<code>ggml_backend_cpu_buffer_type()</code>）。</li>
+<li>Metal 后端：<code>MTL0</code>（shared）或 <code>MTL0_Private</code>（private），按下标区分不同 GPU。（具体实现待核。）</li>
+<li>CUDA 后端：device memory。（具体实现待核。）</li>
+</ul>
+<p><strong>buffer type</strong> 是分配策略，<strong>buffer</strong> 是具体的分配。前者回答“这块内存多大对齐、<code>is_host</code>、<code>get_alloc_size</code>”，后者是真实的地址和 size。<code>ggml/src/ggml-alloc.c</code> 里的 <code>ggml_tallocr</code>（tensor allocator）就是用 buffer type 提供的信息把模型中每个张量摆进 buffer 里的：<code>ggml_tallocr_new</code> 在 <code>ggml/src/ggml-alloc.c:59</code>，分配单个张量在 <code>ggml/src/ggml-alloc.c:74</code>，而真正的 buffer 创建最终会走到 <code>ggml_backend_buft_alloc_buffer</code>，例如 <code>ggml/src/ggml-alloc.c:430</code>。</p>
+<p>回到第 2 章《<a href="02_llama_model_loader.html">llama_model_loader</a>》：加载器问“这个权重放哪台机器”，答案是问这个后端要一个 <code>buft</code>，然后用 <code>ggml_backend_buft_alloc_buffer</code> 开一块。这就是为什么加载阶段必须先知道模型要用哪些后端——<strong>在后端确定之前，连“内存从哪来”都答不上来</strong>。</p>
+<p>有时一个后端会自带多种 buffer type。Metal 就是 shared + private 两套；CUDA 有默认的显存，加上 pinned host memory。（这些后端细节待核。）llama.cpp 的 <code>llama_model_loader</code> 里那张 <code>ctx_map</code>（按 buft 分桶的 <code>ggml_context</code> 表）就是为了承载这种多样性——<strong>同一个张量集合，可以分散在不同的 buffer type 里</strong>。这种按 buft 建 context 的模式在 LoRA 适配器代码里也能看到：<code>src/llama-adapter.cpp:41</code> 建 <code>ctx_map</code>，最终在 <code>src/llama-adapter.cpp:84</code> 用 <code>ggml_backend_alloc_ctx_tensors_from_buft</code> 分配。</p>
+<h2>8.5 调度器：把一张图切给多个后端</h2>
+<p>到现在为止我们只谈“一个后端”。真实的 llama.cpp 往往是 2~4 个后端并行：2 张 GPU 各自分担一半层，CPU 兜底做 KV cache 之外的杂活。谁来拆分这张图？</p>
+<p>答案是 <strong><code>ggml_backend_sched_t</code></strong>（backend scheduler）。头文件注释在 <code>ggml/include/ggml-backend.h:285</code> 说明它负责多后端协同、compute buffer 分配、张量到后端的指派以及后端间复制。它的工作流程大致是：</p>
+<ol>
+<li>收下一张 <code>ggml_cgraph</code>。</li>
+<li>遍历每个节点，问每个后端 <code>ggml_backend_supports_op(backend, node)</code>，声明在 <code>ggml/include/ggml-backend.h:113</code>：
+<ul>
+<li>输入张量已经部署在某个后端的 buffer 里 → 优先给这个后端。</li>
+<li>只有某个后端支持这个算子 → 给它。</li>
+<li>多个后端都能算 → 按注册顺序或 offload 策略选一个。
+（调度器内部 tie-break 细节待核。）</li>
+</ul>
+</li>
+<li>相邻同后端的节点合成一段；跨后端的边界自动插入 <code>ggml_backend_tensor_copy_async</code>，声明在 <code>ggml/include/ggml-backend.h:121</code>。</li>
+<li>一次性把每段工作排到对应后端，最后 <code>ggml_backend_sched_synchronize</code> 汇总，声明在 <code>ggml/include/ggml-backend.h:382</code>。</li>
+</ol>
+<p>创建调度器的签名在 <code>ggml/include/ggml-backend.h:355</code>，预留最坏情况图的接口 <code>ggml_backend_sched_reserve</code> 在 <code>ggml/include/ggml-backend.h:360</code>，计算入口 <code>ggml_backend_sched_graph_compute</code> 在 <code>ggml/include/ggml-backend.h:380</code>。头文件示例也展示了 <code>ggml_backend_sched_new</code>、<code>ggml_backend_sched_reserve</code>、<code>ggml_backend_sched_graph_compute</code> 的典型用法，见 <code>ggml/include/ggml-backend.h:297</code>、<code>ggml/include/ggml-backend.h:306</code>、<code>ggml/include/ggml-backend.h:311</code>。</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as Context
+    participant S as Scheduler
+    participant G as GPU Backend
+    participant C as CPU Backend
+
+    U->>S: Submit a batch graph
+    S->>S: Walk nodes and assign each to a backend
+    S->>G: Upload missing input tensors
+    S->>G: Run matrix multiply
+    G-->>S: Hidden state tensor
+    S->>C: Copy hidden state to CPU
+    S->>C: Run final logits
+    C-->>U: Return result
+</pre>
+<p>注意两个细节：</p>
+<p><strong>第一，<code>supports_op</code> 和 <code>offload_op</code> 是两回事。</strong> <code>supports_op</code> 回答“能不能”，声明在 <code>ggml/include/ggml-backend.h:113</code>；<code>offload_op</code> 回答“值不值”，声明在 <code>ggml/include/ggml-backend.h:115</code>。一个小算子（比如一个 1×1 的 scale）GPU 也能算，但为了它搬一次显存比在 CPU 上直接算还慢，<code>offload_op</code> 就会把它留给 CPU。这是一个<strong>性能开关</strong>，不是正确性开关。</p>
+<p><strong>第二，<code>ggml_backend_event_t</code> 让复制可以异步。</strong> 当 GPU 还在算第 20 层时，CUDA 侧可以先录制一个 event；CPU 等 event 一到就直接读结果。llama.cpp 的 <code>llama_context</code> 在 header 里存了 <code>ev_layer_inp_written / ev_layer_inp_read</code> 这一对 event，见 <code>src/llama-context.h:472</code> 附近，用来做跨上下文的 hidden state 接力——和第 6 章《<a href="06_llama_kv_cache.html">llama_kv_cache</a>》里的流水线是同一个思路。</p>
+<p><strong>第三，调度器是很“死板”的：一次 reserve，多次复用。</strong> 它假设你知道最坏情况的图有多大，然后一次性分配好所有后端上的 compute buffer。所以 <code>llama_context</code> 里有个 <code>sched_need_reserve</code> 标志，见 <code>src/llama-context.h:408</code>——一旦模型、batch 大小、attention 类型变了，必须重新 reserve。</p>
+<h2>8.6 在 llama.cpp 里，后端是怎么被接起来的</h2>
+<p>回顾一下 <code>llama_context</code> 的构造顺序（<code>src/llama-context.h</code>）：</p>
+<ol>
+<li><code>llama_prepare_model_devices</code>（<code>src/llama.cpp:158</code>）根据 <code>params.devices</code> 或自动探测，把 <code>model-&gt;devices</code> 填好——可能是 <code>[GPU0, GPU1, CPU]</code>，也可能是用 <code>ggml_backend_meta_device(...)</code> 包起来的“张量并行”虚拟设备。源码里创建 Meta device 的分支可见 <code>src/llama.cpp:176</code> 附近。</li>
+<li>对每个 device 调 <code>ggml_backend_dev_init(dev, nullptr)</code>，拿到一个 <code>ggml_backend_t</code>，推进 <code>backends</code> 向量；这段循环在 <code>src/llama-context.cpp:478</code> 和 <code>src/llama-context.cpp:479</code>。CPU 后端单独存一份到 <code>backend_cpu</code>，因为它是兜底，必须一直在；成员定义在 <code>src/llama-context.h:434</code>，初始化在 <code>src/llama-context.cpp:515</code>，随后也被加入 <code>backends</code>，见 <code>src/llama-context.cpp:519</code>。</li>
+<li>把每个后端的 <code>buft</code> 取出来，组成 <code>backend_buft</code>；再组成 <code>backend_ptrs</code>——<strong><code>backend_ptrs</code>/<code>backend_buft</code> 传给 <code>ggml_backend_sched_new</code>；<code>backend_buf_exp_size</code> 用于其他 reserve/分配路径</strong>。成员定义分别在 <code>src/llama-context.h:449</code>、<code>src/llama-context.h:450</code>、<code>src/llama-context.h:451</code>；构造时清空这三个向量的位置在 <code>src/llama-context.cpp:565</code>、<code>src/llama-context.cpp:566</code>、<code>src/llama-context.cpp:567</code>。调度器创建接口签名在 <code>ggml/include/ggml-backend.h:355</code>。</li>
+<li>建调度器，调 <code>sched_reserve</code>，用一张最坏情况的图把显存布局一次性定下来。<code>sched_reserve</code> 成员声明在 <code>src/llama-context.h:59</code>，底层 reserve 接口在 <code>ggml/include/ggml-backend.h:360</code>。</li>
+<li>每次 <code>graph_compute</code> 就把 <code>process_ubatch</code> 里构建的图（第 7 章产物）交给调度器。<code>process_ubatch</code> 声明在 <code>src/llama-context.h:157</code>，调度器计算入口在 <code>ggml/include/ggml-backend.h:380</code>。</li>
+</ol>
+<p>有一个只有 llama.cpp 才需要的钩子值得单独提：<code>sched_copy_experts</code>，声明在 <code>src/llama-context.h:316</code>，注释说明它是 <code>ggml_backend_sched</code> 的 copy callback，只复制 <code>MUL_MAT_ID</code> 实际用到的专家并更新 MoE cache。MoE 模型的 <code>MUL_MAT_ID</code> 会动态挑选专家，调度器默认会把<strong>整个专家权重</strong>从 CPU 搬到 GPU——太贵了。这个 callback 只搬 <code>ids</code> 里实际用到的那些 expert 行（“把一次几十 MB 的复制压到几百 KB”这一具体数量级待核）。<strong>这就是“调度器 + 后端”架构里唯一需要定制的地方：理解你的图，然后告诉调度器“这个节点请用这种方式搬”</strong>。相关回调设置接口也在 <code>ggml/include/ggml-backend.h:393</code> 和 <code>ggml/include/ggml-backend.h:396</code>。</p>
+<p>至此，8 章的流水线完全闭合：</p>
+<ul>
+<li>第 1 章《<a href="01_gguf_context.html">gguf_context</a>》：拆箱单。</li>
+<li>第 2 章《<a href="02_llama_model_loader.html">llama_model_loader</a>》：仓库管理员。</li>
+<li>第 3 章《<a href="03_llama_vocab.html">llama_vocab</a>》：翻译官。</li>
+<li>第 4 章《<a href="04_llama_model.html">llama_model</a>》：装好的大脑。</li>
+<li>第 5 章《<a href="05_llama_batch.html">llama_batch</a>》：原料篮。</li>
+<li>第 6 章《<a href="06_llama_kv_cache.html">llama_kv_cache</a>》：短期记忆。</li>
+<li>第 7 章《<a href="07_llm_graph_context.html">llm_graph_context</a>》：施工蓝图。</li>
+<li>第 8 章《<a href="08_ggml_backend_t.html">ggml_backend_t</a>》：施工队。</li>
+</ul>
+<p>从磁盘上 4 GB 的字节，到一个 token 一个 token 吐出来——每一层都有它专属的抽象。</p>
+<h2>设计取舍</h2>
+<p><strong>第一，为什么分三级（reg / dev / backend），而不是一个对象打天下？</strong> 如果只有 “backend”，那么“列举所有 GPU 供用户选择”和“创建计算流”就粘在一起了——你在终端里 <code>--list-devices</code> 时不想真的分配一块显存，也不需要 CUDA context。三级拆开让<strong>查询</strong>（reg → dev）和<strong>执行</strong>（dev → backend）互不干扰。头文件里 <code>ggml_backend_dev_t</code> 和 <code>ggml_backend_t</code> 分开定义，见 <code>ggml/include/ggml-backend.h:30</code> 与 <code>ggml/include/ggml-backend.h:27</code>；设备枚举和 backend 初始化也各有入口。代价是插件作者要多写两个结构体；对使用方，多一层 <code>ggml_backend_dev_t → ggml_backend_t</code> 的间接。这也解释了为什么 <code>llama_supports_gpu_offload</code> 只需要列 dev 就能回答——<strong>不创建 backend 也能判断有没有 GPU</strong>，见 <code>src/llama.cpp:102</code>。</p>
+<p><strong>第二，为什么 interface 是 C 函数指针表，不是 C++ 虚类？</strong> 三个原因：ABI 稳定（跨编译器发行 .so/.dll 不会因为 vtable 布局崩掉）、<strong>能动态加载</strong>（<code>ggml_backend_load</code> 从 .so 里加载 registry，声明在 <code>ggml/include/ggml-backend.h:274</code>；<code>ggml_backend_load_all</code> 在 <code>ggml/include/ggml-backend.h:278</code>）、<strong>跨语言可绑</strong>（Python / Rust binding 可以直接 bind 这张表）。代价是每次算子派发多一次间接跳转；但每个 <code>ggml_cgraph</code> 节点动辄几十微秒到毫秒级，函数指针那几纳秒无关紧要。<strong>真正有影响的是那些“一百万个微小算子”的图</strong>——这就是为什么小算子会通过 <code>offload_op</code> 被留在 CPU 上，避免跨后端复制的开销，接口见 <code>ggml/include/ggml-backend.h:115</code>。</p>
+<p><strong>第三，为什么每个后端有独立的 buffer type，而不是共用一个统一堆？</strong> 统一堆听起来美好，但 GPU 显存和 CPU 内存的物理位置、对齐要求、是否 host-visible 完全不同。分类型让<strong>模型加载阶段就能规划</strong>：哪块权重放哪个 buft、显存够不够、<code>no_alloc</code> 模式下只模拟不分配地算一遍峰值。buffer type 的分配和查询接口集中在 <code>ggml/include/ggml-backend.h:37</code> 到 <code>ggml/include/ggml-backend.h:45</code>，<code>ggml_tallocr</code> 的初始化在 <code>ggml/src/ggml-alloc.c:59</code>。代价是张量跨 buft 复制时必须显式 <code>ggml_backend_tensor_copy</code>，不能“顺手”改指针。<strong>如果 buft 的 <code>device</code> 和当前后端不一致，<code>supports_buft</code> 会直接拒绝</strong>——相关接口见 <code>ggml/include/ggml-backend.h:114</code>；这也是很多“张量莫名在 CPU 上” bug 的根源。</p>
+<p><strong>第四，为什么 <code>supports_op</code> 和 <code>offload_op</code> 分离？</strong> 如果合成一个，就会犯“能算 = 划算”的错。Metal 能算 <code>SOFT_MAX_BACK</code>，但如果 KV cache 已经在 GPU 上，为了一个反向传播去跨后端反而得不偿失（具体后端支持矩阵待核）。分离后，“性能开关”可以独立调优，测试也更容易（<code>supports_op</code> 只关心正确性）。两个接口分别在 <code>ggml/include/ggml-backend.h:113</code> 和 <code>ggml/include/ggml-backend.h:115</code>。</p>
+<p><strong>第五，调度器为什么是“先 reserve 再复用”？</strong> 因为 LLM 的计算图形状在 token 级别上是可预测的——最大 batch 大小、最大序列长度都已知。一次性 reserve 所有后端 compute buffer，可以避免每步都 malloc。<code>llama_context</code> 里的 <code>sched_reserve</code> 声明在 <code>src/llama-context.h:59</code>，<code>sched_need_reserve</code> 在 <code>src/llama-context.h:408</code>。代价是<strong>动态形状</strong>（比如灵活动态的 attention mask）会让 reserve 失效，必须 <code>sched_need_reserve = true</code> 再走一遍。<strong>负载下最脆弱的地方就在这里</strong>：一个不同 shape 的请求混进同一个 scheduler，会触发整条流水线重新 reserve，然后一串 op 重新分配显存——这就是为什么生产部署上往往按上下文长度把请求路由到不同的 <code>llama_context</code> 实例（生产路由策略待核）。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>ggml_backend_t</code>、<code>ggml_backend_dev_t</code>、<code>ggml_backend_reg_t</code> 三者是什么关系？能互换使用吗？</strong></p>
+<p>机制：reg 是插件/工厂，负责登记设备；dev 是设备，回答“你叫什么、有多少内存、是不是 GPU”；backend 是从 dev 出来的执行流，持有一个 interface 表 + 私有 context。三者定义分别在 <code>ggml/include/ggml-backend.h:29</code>、<code>ggml/include/ggml-backend.h:30</code>、<code>ggml/include/ggml-backend.h:27</code>。三者不能互换：调用 <code>ggml_backend_graph_compute</code> 只接受 backend，声明在 <code>ggml/include/ggml-backend.h:109</code>；<code>ggml_backend_dev_get_props</code> 只接受 dev，声明在 <code>ggml/include/ggml-backend.h:192</code>。边界：<code>ggml_backend_load_all()</code> 必须先跑，否则 dev 列表为空；<code>llama_backend_init</code> 里的处理见 <code>src/llama.cpp:132</code> 和 <code>src/llama.cpp:133</code>。</p>
+<p>常见错误：以为一个 dev 只能有一个 backend——<strong>错</strong>。同一个 GPU 可以开多个 backend（比如双 stream 并行推理），只要你的线程安全边界管得住。（多 stream 具体实现待核。）</p>
+<p><strong>Q2：调度器如何决定把某个算子放在哪个后端？</strong></p>
+<p>机制：遍历 <code>ggml_cgraph</code> 节点，先看输入张量已在哪个 buffer，优先跟随那个后端；否则遍历所有 <code>backend_ptrs</code> 问 <code>supports_op</code>；再叠加 <code>offload_op</code> 过滤；剩下的按注册顺序或主 GPU 选择。头文件说明其选择依据包括“支持该操作的后端”和“预分配张量所在位置”，见 <code>ggml/include/ggml-backend.h:285</code> 附近的注释；<code>supports_op</code> 与 <code>offload_op</code> 的公开接口分别在 <code>ggml/include/ggml-backend.h:113</code> 和 <code>ggml/include/ggml-backend.h:115</code>。边界：<strong>如果所有后端都不支持这个算子，调度器会直接报错</strong>——这就是为什么新模型架构需要新算子时要等 CUDA/Metal 后端跟进（具体报错路径待核）。</p>
+<p>常见错误：以为 <code>supports_op == true</code> 就一定选它——<code>offload_op</code> 会拦。</p>
+<p><strong>Q3：为什么 <code>ggml_backend_t</code> 不是 <code>ggml_backend_dev_t</code>（为什么要有“流”这层）？</strong></p>
+<p>机制：一个设备能承载多条独立的执行流（CUDA stream、CPU 线程池），每条都有自己的 scratch buffer、自己的同步。LLM 推理里常见“prefill 一遍 + decode 一遍”流水线，或者多请求共享同一设备，此时需要多条流。边界：每条 backend 有独立的 <code>work_data</code>，显存占用翻倍；如果显存不够开两条流，就得退回一条。CPU 后端的 <code>work_data</code> 与 <code>work_size</code> 在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:99</code> 的 context 结构里，<code>graph_compute</code> 里按需扩容的逻辑在 <code>ggml/src/ggml-cpu/ggml-cpu.cpp:175</code>。</p>
+<p>常见错误：把 backend 直接当 device 用，多个线程共享一个 backend——<strong>CPU backend 的 <code>work_data</code> 不是线程安全的</strong>，并发写会互相踩。</p>
+<p><strong>Q4：跨后端复制张量的开销从哪来，怎么评估？</strong></p>
+<p>机制：<code>ggml_backend_tensor_copy_async(src_backend, dst_backend, src, dst)</code> 走的是“源后端 D2H + 目的端 H2D”，或者直接点对点（如果是同一 registry 内的设备）。接口声明在 <code>ggml/include/ggml-backend.h:121</code>，注释说明“若 async 不支持则自动回退同步复制”。开销 = 张量字节数 / 有效带宽，加上两端同步的往返。边界：对一个 8B 模型的 hidden state（<code>[4096]</code> 个 float，16 KB）复制一次几微秒；但如果换成一个 expert 权重（几百 MB），就是毫秒级的事——所以聪明人会把这个复制降到只搬真正用到的行。<code>sched_copy_experts</code> 的注释说明它只复制 <code>MUL_MAT_ID</code> 用到的专家，见 <code>src/llama-context.h:316</code>。</p>
+<p>常见错误：用 <code>ggml_backend_tensor_copy</code> 在 CPU 与 GPU 之间同步复制，然后在主线程里等——<strong>应该用 async + event</strong>，让 CPU 去干别的。异步复制接口在 <code>ggml/include/ggml-backend.h:121</code>，事件接口在 <code>ggml/include/ggml-backend.h:129</code> 到 <code>ggml/include/ggml-backend.h:133</code>。</p>
+<p><strong>Q5：如果模型一部分在 GPU 一部分在 CPU，性能拐点在哪？</strong></p>
+<p>机制：定义“复制比” $r = \frac{\text{跨后端字节数}}{\text{总计算字节数}}$。当 $r$ 很低（大部分时间在 GPU 上算）时，性能接近纯 GPU；当 $r$ 高（每层都要搬权重）时，PCIe 带宽成为瓶颈，性能可能比纯 CPU 还差。边界：经验值——<strong>跨后端复制超过 30% 的权重，通常就划不来了</strong>（该经验阈值待核）。这也是为什么 <code>-ngl</code> 参数按“层”而不是按“张量”分配：整层的权重放在同一后端，避免层内的乒乓复制。</p>
+<p>常见错误：只看 <code>n_gpu_layers</code> 的数值，不看实际分配到哪儿——<strong>MoE 模型里每层专家张量可能占大半</strong>，<code>n_gpu_layers</code> 相同，ramp 完全不一样。</p>
+<h2>8.9 结语：从 4GB 文件到一次前向</h2>
+<p>你敲下 <code>llama-server -m model.gguf</code> 到模型开口说话，这中间跨过了 8 个抽象层：</p>
+<ul>
+<li><strong>gguf_context</strong> 读装箱单；</li>
+<li><strong>llama_model_loader</strong> 搬家具；</li>
+<li><strong>llama_vocab</strong> 把文字变 token；</li>
+<li><strong>llama_model</strong> 固定结构；</li>
+<li><strong>llama_batch</strong> 打包输入；</li>
+<li><strong>llama_kv_cache</strong> 记住历史；</li>
+<li><strong>llm_graph_context</strong> 画蓝图；</li>
+<li><strong>ggml_backend_t</strong> 让蓝图变成计算。</li>
+</ul>
+<p>每一层都不复杂，但合起来很难。<code>ggml_backend_t</code> 是最后一块拼图——它证明了一件事：<strong>把“在哪算”和“怎么算”分开，硬件就能被更好地利用</strong>。这台 Mac 上大部分时间 GPU 在算，遇到不支持的小算子退回 CPU，跨设备复制降到最少——这套工程细节，正是 llama.cpp 能在从树莓派到 8 卡 H100 上跑起来的原因。</p>
+<p>如果你想继续往下走，两个方向可以挖：一是 <strong>ggml 本身的 kernel 实现</strong>（<code>ggml/src/ggml-cpu</code>、<code>ggml-cuda</code>），看一个 <code>MUL_MAT</code> 怎么从量化权重里解压并做 SIMD；二是 <strong>调度策略的调参</strong>（<code>src/llama-context.h</code> 里的 <code>sched_params</code>，定义在 <code>src/llama-context.h:300</code>），看 <code>max_nodes</code>、<code>parallel</code>、<code>op_offload</code> 怎么在不同硬件上权衡。无论哪条路，你今天建立的这套“数据—模型—图—后端”的心智模型，都是起点。</p>
+<nav class="bottom"><span><a href="07_llm_graph_context.html">← llm_graph_context</a></span><span></span></nav>
+</body>
+</html>

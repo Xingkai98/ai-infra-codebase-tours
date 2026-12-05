@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: LLM</h1>
+<p>先想象一个场景。你在 notebook 里敲下三行代码：</p>
+<pre><code class="language-python">from tensorrt_llm import LLM
+
+llm = LLM(model=&quot;meta-llama/Llama-3.1-8B&quot;)
+</code></pre>
+<p>然后你去泡了杯咖啡，回来发现第一行还在转圈。等它终于返回，你再敲：</p>
+<pre><code class="language-python">out = llm.generate(&quot;Hello, my name is&quot;, sampling_params)
+print(out.outputs[0].text)
+</code></pre>
+<p>这次不到一秒就出结果了。第二个 prompt 更快。你开始疑惑：为什么<strong>创建</strong>比<strong>使用</strong>慢这么多？这个 <code>llm</code> 对象里到底装了什么？我传一个字符串进去，中间发生了什么？</p>
+<p>这一章就回答这三个问题。<code>LLM</code> 是整个框架面向用户的<strong>整机</strong>：你按下「生成」按钮，里面的引擎、调度器、缓存管理器自己协同，你不需要知道有几个锅、几口灶。但作为一个要读懂这套代码的人，你得知道按下按钮之后，电是怎么走的。</p>
+<h2>三行代码，五层楼</h2>
+<p><code>LLM</code> 这个类的定义藏在 <code>tensorrt_llm/llmapi/llm.py</code> 里，但它在包门口被显式导出，就在 <code>tensorrt_llm/llmapi/__init__.py:13</code>：</p>
+<pre><code class="language-python">from .llm import LLM, RequestOutput
+</code></pre>
+<p>同一行还导出了 <code>RequestOutput</code>，这就是你上面 <code>out</code> 的类型。注意第 6 行还有一句 <code>from .._torch.async_llm import AsyncLLM</code> —— 后面我们讲「同步 vs 异步」时会回到它。</p>
+<p>从 <code>LLM</code> 往下，是一条清晰的分层链：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>类</th>
+<th>干什么</th>
+<th>对应章节</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td><code>LLM</code></td>
+<td>门面：构造 + 生成入口 + 结果包装</td>
+<td>本章</td>
+</tr>
+<tr>
+<td>2</td>
+<td><code>GenerationExecutor</code></td>
+<td>请求的提交、生命周期、错误上报</td>
+<td><a href="04_generationexecutor.html">GenerationExecutor</a></td>
+</tr>
+<tr>
+<td>3</td>
+<td><code>WaitingQueue</code></td>
+<td>谁先被调度、谁继续排队</td>
+<td><a href="05_waitingqueue.html">WaitingQueue</a></td>
+</tr>
+<tr>
+<td>4</td>
+<td><code>ModelEngine</code></td>
+<td>加载权重、管显存、驱动 forward</td>
+<td><a href="06_modelengine.html">ModelEngine</a></td>
+</tr>
+<tr>
+<td>5</td>
+<td><code>ScheduledModelRunner</code></td>
+<td>一次 forward 具体怎么排布</td>
+<td><a href="07_scheduledmodelrunner.html">ScheduledModelRunner</a></td>
+</tr>
+</tbody>
+</table>
+<p>再往下是 <code>AttentionMetadata</code>、<code>KVCacheManager</code>，那是第 8、9 章的事。你现在只需要记住一件事：<strong><code>LLM</code> 本身不做推理</strong>。它一行模型代码都没有，它是一个把「用户语言」翻译成「引擎语言」的翻译官。</p>
+<p>打个比方：去餐厅吃饭，你不会走进后厨告诉厨师「先热锅到 180 度，再下葱姜」。你只看菜单、点菜、等上菜。<code>LLM</code> 就是那个服务员 —— 它把「一份微辣的宫保鸡丁」翻译成后厨能懂的工单，然后负责把菜端回来。</p>
+<h2>构造阶段：为什么第一行要等那么久</h2>
+<p><code>LLM(model=...)</code> 这一行的重量，跟它看起来的长度完全不成比例。它大致做四件事：</p>
+<p><strong>第一，把参数冻结成 <code>LlmArgs</code>。</strong> 你只传了 <code>model</code>，剩下几十个字段（<code>max_batch_size</code>、<code>max_num_tokens</code>、KV cache 配额、量化方式、解码路径）全部走默认值。这个「总配置对象」在第 1 章 <a href="01_llmargs.html">LlmArgs</a> 里已经讲透了，这里不重复，只要记住：<code>LLM</code> 构造时读一次，之后整个进程共享这一套容量假设。</p>
+<p><strong>第二，建执行器。</strong> <code>LLM</code> 内部持有一个 <code>GenerationExecutor</code> 实例。这个抽象基类定义在 <code>tensorrt_llm/executor/executor.py:79</code>：</p>
+<pre><code class="language-python">class GenerationExecutor(ABC):
+    def __init__(self,
+                 num_postprocess_workers: int = 0,
+                 postprocess_tokenizer_dir: Optional[str] = None,
+                 is_llm_executor: Optional[bool] = None):
+</code></pre>
+<p>它有两个实现：<code>GenerationExecutorProxy</code>（单进程，直接调引擎）和 <code>GenerationExecutorWorker</code>（多进程，通过 MPI 把 TP/PP 切到多张卡上）。选哪个，取决于你的 <code>tp_size</code> 和是否跨节点。这个选择发生在构造期，一旦定下来，运行时就不再改。</p>
+<p><strong>第三，加载权重。</strong> 几十 GB 的 safetensors 从磁盘读到显存，可能还要做量化转换（FP8、NVFP4）。这一步是纯 I/O + 计算，没有捷径。</p>
+<p><strong>第四，warmup 和 CUDA Graph 捕获。</strong> 这往往是最被低估的一段。引擎会先用假数据跑几次 forward，把 kernel 的 autotune 结果定下来，把不同 batch shape 的 CUDA Graph 一个个录下来。录一个 graph 要跑一次完整的 forward，录几十个 shape 就是几十次。你在 <code>ModelEngine</code> 里能看到专门的 <code>_size_cuda_graphs()</code> 和 <code>_compile_model()</code> 步骤，它们全在构造函数里同步执行。</p>
+<p>所以「第一次慢」不是 bug，是<strong>刻意的设计</strong>：把所有不确定的、会抖动的、会 JIT 编译的东西，全部挤到启动期一次性付清，换取运行期的确定性延迟。这就是为什么第二个请求只要 0.3 秒。</p>
+<h2>入口：一个字符串怎么变成一次推理</h2>
+<p><code>generate</code> 的签名比你想象的宽容。它接受单个 prompt 或一批 prompt，接受单个 <code>SamplingParams</code> 或一批：</p>
+<pre><code class="language-python">out = llm.generate(
+    [&quot;Hello&quot;, &quot;Hi there&quot;],
+    sampling_params=SamplingParams(max_tokens=32),
+)
+</code></pre>
+<p>这里的 <code>SamplingParams</code> 是第 2 章 <a href="02_samplingparams.html">SamplingParams</a> 的主角。注意它和 <code>LlmArgs</code> 的根本区别：<code>LlmArgs</code> 是<strong>进程级</strong>的，构造时读一次；<code>SamplingParams</code> 是<strong>请求级</strong>的，跟着每一条 prompt 穿过整个流水线。同一个 <code>llm</code> 对象，A 请求要 <code>temperature=0</code>，B 请求要 <code>top_p=0.95</code>，互不干扰。</p>
+<p>内部发生了三次翻译：</p>
+<ol>
+<li><strong>文本 → token ids。</strong> <code>LLM</code> 持有 tokenizer，把字符串切成整数序列。这一步在 CPU 上，很快。</li>
+<li><strong>token ids + SamplingParams → <code>GenerationRequest</code>。</strong> 这是一个纯数据对象，把 prompt、采样参数、优先级、LoRA 请求、多模态参数全部打包。</li>
+<li><strong><code>GenerationRequest</code> → <code>GenerationResult</code>。</strong> 通过 <code>executor.submit(request)</code> 提交，立刻返回一个 future 风格的句柄。</li>
+</ol>
+<p>关键点：<code>submit</code> 是<strong>立刻返回</strong>的。它不会等模型跑完，只是把请求塞进队列然后交还控制权。真正让 <code>generate</code> 阻塞的，是后面那句 <code>future.result()</code>。</p>
+<h2>出口：RequestOutput 长什么样</h2>
+<p><code>generate</code> 返回的 <code>RequestOutput</code> 是一个薄薄的包装层。你通常只用三个字段：</p>
+<ul>
+<li><code>outputs[0].text</code> —— 解码后的字符串</li>
+<li><code>outputs[0].token_ids</code> —— 原始 token 序列，做评测时更有用</li>
+<li><code>outputs[0].finish_reason</code> —— 是 <code>stop</code>（遇到 EOS）、<code>length</code>（撞到 <code>max_tokens</code>）还是 <code>cancelled</code></li>
+</ul>
+<p>如果你传的是<strong>一批</strong> prompt，返回的是<strong>列表</strong>，顺序和输入一一对应。这个顺序保证不是白来的：内部每个请求都带一个 <code>request_id</code>，结果收集时按 id 归位（细节在第 4 章 <a href="04_generationexecutor.html">GenerationExecutor</a> 里讲）。</p>
+<h2>一次请求的完整旅程</h2>
+<p>把上面几段拼起来，就是这张图。注意参与者只有五个 —— 真实的链路更长，但再往下就进入第 6 章的地盘了。</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant L as LLM
+    participant E as Executor
+    participant Q as WaitingQueue
+    participant M as ModelEngine
+    U->>L: Pass prompts and sampling params
+    L->>E: Submit generation request
+    E->>Q: Enqueue waiting request
+    Q->>M: Admit a scheduled batch
+    M->>M: Run forward and sample tokens
+    M-->>E: Return token stream
+    E-->>L: Wrap as request output
+    L-->>U: Return generated text
+</pre>
+<p>一步步读：</p>
+<p><strong>「Submit generation request」</strong> —— <code>LLM</code> 把 <code>GenerationRequest</code> 交给执行器。此时请求还没进 GPU，只是一个 Python 对象。</p>
+<p><strong>「Enqueue waiting request」</strong> —— 执行器把请求放进等待队列。队列的抽象基类在 <code>tensorrt_llm/_torch/pyexecutor/scheduler/waiting_queue.py:114</code>：</p>
+<pre><code class="language-python">class WaitingQueue(ABC):
+    &quot;&quot;&quot;Abstract base class for waiting queues.&quot;&quot;&quot;
+
+    @abstractmethod
+    def add_request(self, request: RequestQueueItem) -&gt; None:
+</code></pre>
+<p>默认实现是 FCFS（先来先服务），也支持优先级队列。这一层的存在意味着：<strong>你提交的 100 条 prompt 不是同时上 GPU 的</strong>，它们会被切成若干批，一批一批地过。</p>
+<p><strong>「Admit a scheduled batch」</strong> —— 调度器看当前 KV cache 还剩多少空间、<code>max_num_tokens</code> 还剩多少预算，从队列里挑一批能塞下的请求。这就是为什么 throughput 上不去时，问题往往不在模型，而在 <code>LlmArgs</code> 里的容量规划（回到第 1 章 <a href="01_llmargs.html">LlmArgs</a> 的讨论）。</p>
+<p><strong>「Run forward and sample tokens」</strong> —— <code>ModelEngine</code> 驱动一次 forward，采出一个 token，然后循环，直到每条请求都命中停止条件。这一层就是第 6 章 <a href="06_modelengine.html">ModelEngine</a> 要展开的。</p>
+<p><strong>「Return token stream」</strong> —— 可以是逐 token 流式返回，也可以攒齐了一次性返回。默认是攒齐。</p>
+<p><strong>「Wrap as request output」</strong> —— 执行器把内部结果包装成 <code>RequestOutput</code>，<code>LLM</code> 再原样交给你。</p>
+<h2>同步入口，异步内核</h2>
+<p>有一个细节值得单独拎出来讲，因为它解释了「为什么 <code>LLM</code> 这么简单，但 <code>AsyncLLM</code> 也存在」。</p>
+<p>看 <code>GenerationExecutor.generate</code> 的实现逻辑：它并不是自己写了一套同步推理，而是<strong>把每个 prompt 都变成一次 <code>generate_async</code>，把返回的 future 收进列表，最后统一 <code>future.result()</code> 阻塞等待</strong>。换句话说：</p>
+<blockquote>
+<p>同步 API 是异步 API 上面一层薄薄的 <code>join</code>。</p>
+</blockquote>
+<p>这就是为什么 <code>generate</code> 传 100 条 prompt 时，它们<strong>会并发地进入队列</strong>，而不是一条一条串行提交。批处理的并行度由调度器决定，不由你循环的写法决定。</p>
+<p>但代价也很直白：<code>generate</code> 一旦返回，所有请求都已结束。你在中途没法「先拿到第一条结果就去做别的事」—— 那需要 <code>AsyncLLM</code>，或者流式模式。</p>
+<h2>设计取舍</h2>
+<p><strong>1. 门面模式（Facade）：把五个组件藏成一个。</strong> <code>LLM</code> 存在的全部意义，就是让初学者写三行代码就能跑。代价是<strong>错误信息的深度</strong>：当 GPU OOM 时，你看到的 stack trace 会横跨 <code>llm.py</code> → <code>executor.py</code> → <code>worker.py</code> → C++ binding，最底层的「KV cache block 分配失败」可能被包了三层 <code>raise</code> 才冒出来。调试时通常要开 <code>TLLM_LOG_LEVEL=INFO</code> 才能看到真正的原因。这是典型的「易用性换可观测性」。</p>
+<p><strong>2. 构造期做重活。</strong> 权重加载、autotune、CUDA Graph 捕获全部挤在 <code>__init__</code> 里。收益是运行期没有 JIT 抖动，P99 延迟可预测 —— 这对在线服务是刚需。代价是冷启动动辄几十秒到几分钟，容器编排必须配 readiness probe，否则流量会在模型还没 warmup 完时打进来，直接 5xx。</p>
+<p><strong>3. 同步优先，异步可用。</strong> 默认暴露同步的 <code>LLM</code>，因为 90% 的脚本、评测、notebook 场景就是「给一批 prompt，要一批答案」。<code>AsyncLLM</code> 放在 <code>_torch</code> 子包里（<code>tensorrt_llm/llmapi/__init__.py:6</code>），不主动推给新手。代价是：新手写 Web 服务时容易用 <code>LLM</code> + 线程池硬扛，结果是每个线程各持一个 <code>LLM</code> 实例 —— 显存直接爆。正确的做法是一个 <code>AsyncLLM</code> 服务所有并发请求。</p>
+<p><strong>4. 隐式批处理。</strong> 用户传 N 条 prompt，内部怎么分批、每批多大，用户看不见也管不着（除非下沉到 <code>SchedulingParams</code>）。这降低了心智负担，但也意味着「为什么我的 P99 比 P50 高 10 倍」这类问题，用户只能靠日志和指标去猜。</p>
+<p><strong>负载下会怎样？</strong> 当请求速率超过引擎吞吐，<code>WaitingQueue</code> 会持续增长。因为 <code>generate</code> 是阻塞的，调用方线程池会被逐个占满，表现出来就是「服务没挂，但所有请求都超时」。此时唯一有效的旋钮是 <code>LlmArgs</code> 里的容量参数（<code>max_batch_size</code>、<code>max_num_tokens</code>）和调度策略 —— 又是第 1 章那套东西。门面挡住了复杂度，也挡住了旋钮。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>LLM</code> 和 <code>AsyncLLM</code> 的区别是什么？为什么要有两个？</strong></p>
+<p>答：<code>LLM</code> 是同步门面，<code>generate()</code> 会阻塞到所有结果返回；<code>AsyncLLM</code> 暴露可 await 的接口，能在单进程里服务成百上千并发请求而不占线程。两者底层是同一套 <code>GenerationExecutor</code>，同步版只是在异步版之上加了一层 <code>join</code>。取舍在于：同步版心智负担低、调试直观，但每个并发请求需要一个线程，且线程安全边界模糊；异步版吞吐高得多，但要求调用方理解事件循环。边界是：单机脚本、离线评测用 <code>LLM</code>；在线服务和网关用 <code>AsyncLLM</code>。</p>
+<blockquote>
+<p>常见误区：以为 <code>LLM</code> 是「单请求」的、<code>AsyncLLM</code> 是「多请求」的。其实 <code>LLM</code> 也能一次传一批 prompt，只是它在内部批完之后才统一返回。</p>
+</blockquote>
+<p><strong>Q2：<code>llm.generate()</code> 传 100 条 prompt，内部是一次 forward 还是 100 次？</strong></p>
+<p>答：都不是。它先把 100 条全部提交进 <code>WaitingQueue</code>，然后调度器按 KV cache 预算和 token 预算把它们切成若干批，每批做一次 forward，批内 100 条中的一部分并行推进。总 forward 次数取决于 <code>max_batch_size</code> 和序列长度分布，可能是 25 次、可能是 50 次。判据是：如果显存够大、序列都短，批次数就少，吞吐高；如果序列长短差异大，长序列会把短序列拖住，批次数变多。边界在于 <code>max_num_tokens</code> —— 它是硬上限，超了就必须拆批。</p>
+<blockquote>
+<p>常见误区：以为「传一个 list 就是 batch inference」，于是拿 <code>generate</code> 的耗时除以 N 去估算单条延迟。这是错的，因为批内请求互相争抢算力。</p>
+</blockquote>
+<p><strong>Q3：为什么 <code>LLM(...)</code> 构造这么慢？可以优化吗？</strong></p>
+<p>答：慢在四件事上：权重从磁盘读进显存、量化转换、kernel autotune、以及 CUDA Graph 捕获（每个待支持的 batch shape 都要真跑一次 forward）。可以优化的方向有三个：一是减少捕获的 shape 数量（通过收窄 <code>max_batch_size</code>、<code>max_num_tokens</code>），二是用预编译的 engine 缓存跳过 autotune，三是把小模型/低负载场景下的 graph 捕获关掉。代价是运行期可能重新出现 JIT 抖动。边界是：如果你的服务是长期驻留的，启动慢完全值得；如果是 serverless 按需拉起，冷启动就是致命伤。</p>
+<p><strong>Q4：<code>LLM</code> 对象是线程安全的吗？</strong></p>
+<p>答：不是。<code>LLM</code> 内部持有一个 <code>GenerationExecutor</code>，后者维护队列、错误队列、shutdown 标志，没有任何锁保护（<code>executor.py</code> 里虽然在 health check 处提到 <code>queue.Queue</code> 本身线程安全，但 <code>doing_shutdown</code>、<code>_fatal_error</code> 这些字段不是）。多个线程同时调 <code>llm.generate()</code> 属于未定义行为。正确做法是每个线程/进程一个 <code>LLM</code>（显存翻倍，通常不可接受），或者改用 <code>AsyncLLM</code> 在单线程事件循环里处理并发。边界是：如果你只在一个线程里用，无论调多少次都是安全的。</p>
+<blockquote>
+<p>常见误区：在 FastAPI 的 <code>def</code>（非 <code>async def</code>）路由里直接调 <code>llm.generate()</code>，以为 FastAPI 的线程池会帮你隔离。实际是多个线程共享同一个 <code>LLM</code>，随机崩。</p>
+</blockquote>
+<p><strong>Q5：想在生成过程中取消某个请求，怎么做？</strong></p>
+<p>答：<code>LLM</code> 的同步接口做不到 —— <code>generate</code> 一旦调用，中途没有句柄可拿。需要走 <code>generate_async</code> 拿到 <code>GenerationResult</code>，它支持 <code>abort()</code>；或者用 <code>AsyncLLM</code> 配合 <code>asyncio.Task.cancel()</code>。取消后执行器会调 <code>abort_request(request_id)</code>，把请求从 <code>WaitingQueue</code> 里摘掉，若已在跑则在下一次调度边界丢弃。代价是：已经消耗的 KV cache 不一定立刻释放，高负载下频繁取消会加剧显存碎片。边界是：取消是「尽力而为」，不保证立即生效。</p>
+<h2>下一章</h2>
+<p>到此为止，<code>LLM</code> 在你眼里应该已经从一个黑盒变成了一扇门 —— 它挡在前面，后面是一条从队列到引擎到 kernel 的流水线。</p>
+<p>但门后面第一个真正的组件还没登场：那个负责「接收请求、维护生命周期、把错误从后台线程捞出来重新抛给你」的家伙，是 <code>GenerationExecutor</code>。它是唯一同时看得见用户侧和引擎侧的类，也是整个框架里错误处理最密集的地方 —— 什么时候该重试、什么时候该整个进程退出、什么时候只是单条请求失败。下一章我们拆它。</p>
+<p>→ <a href="04_generationexecutor.html">GenerationExecutor</a></p>
+<nav class="bottom"><span><a href="02_samplingparams.html">← SamplingParams</a></span><span><a href="04_generationexecutor.html">GenerationExecutor →</a></span></nav>
+</body>
+</html>

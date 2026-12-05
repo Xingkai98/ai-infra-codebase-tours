@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama_model_loader</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: llama_model_loader</h1>
+<p>你敲下 <code>llama-server -m Qwen3-8B-Q4_K_M.gguf</code>，终端开始打点：<code>....</code> 一路滚到 100%，几十秒后模型开口说话。这 4 GB 字节在这段时间里到底被谁搬动了？</p>
+<p>第 1 章《<a href="01_gguf_context.html">gguf_context</a>》已经回答了一半：文件里有一张装箱单，写着每个张量叫什么、什么形状、位于文件第几个字节。但装箱单不会自己把家具搬进屋。真正动手的是本章的主角 <strong><code>llama_model_loader</code></strong>。它扮演仓库管理员：拿着清单，一件件核对货号与尺寸，决定这件货该上哪个货架（普通内存还是显存），然后亲手搬过去。中途只要发现某件货的“地址 + 长度”已经超出仓库的墙，它会立刻停下并报错——而不是等你半夜推理时才发现地板塌了。</p>
+<h2>2.1 它在流水线上的位置</h2>
+<p><code>llama_model_loader</code> 不是“加载函数的全部”，而是加载流程里那个<strong>唯一持有文件句柄和元数据的人</strong>。上层 <code>llama_model_load</code> 把它建出来，然后连续问它三次问题：</p>
+<pre><code class="language-cpp">llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits,
+                      file, params.load_mode, params.check_tensors, params.no_alloc,
+                      params.load_mtp, params.kv_overrides, params.tensor_buft_overrides);
+ml.print_info();                      // ① 打印张量数、字节数、量化类型
+model-&gt;load_hparams(ml);              // ② 读超参数，只碰 KV
+model-&gt;load_vocab(ml);                // ③ 读词表，只碰 KV
+model-&gt;load_tensors(ml);              // ④ 真正搬权重
+</code></pre>
+<p>这四步的顺序很重要：<strong>先只读元数据，再读张量</strong>。因为“第 5 层的 Q 权重应该有多大”这件事，本身要由超参数算出来。没有 <code>n_embd</code> 和 <code>n_head</code>，你就不知道该去清单上找 <code>[4096, 4096]</code> 还是 <code>[4096, 1024]</code>。</p>
+<p>这三个阶段的消费方分别是第 4 章的模型结构、第 3 章的词表和 <code>GGML</code> 张量本身。注意 <code>ml</code> 是<strong>同一个对象</strong>贯穿全程——它不是“读一遍文件的新手”，而是一个持续在岗的管理员。（这段流水线在 <code>src/llama.cpp</code> 的 <code>llama_model_load</code> 里，具体行号「待核」。）</p>
+<h2>2.2 构造函数：上岗第一天的盘点</h2>
+<p>构造函数的第一件事不是读权重，而是<strong>给文件里的每一个张量建档</strong>。建档逻辑就写在 <code>llama_tensor_weight</code> 的构造函数里，短得惊人：</p>
+<pre><code class="language-cpp">const int tensor_idx = gguf_find_tensor(gguf_ctx, ggml_get_name(tensor));
+if (tensor_idx &lt; 0) { throw std::runtime_error(&quot;tensor ... not found&quot;); }
+
+offs = gguf_get_data_offset(gguf_ctx) + gguf_get_tensor_offset(gguf_ctx, tensor_idx);
+if (offs + ggml_nbytes(tensor) &lt; offs || offs + ggml_nbytes(tensor) &gt; file-&gt;size()) {
+    throw std::runtime_error(&quot;... model is corrupted or incomplete&quot;);
+}
+</code></pre>
+<p>（<code>src/llama-model-loader.h:40</code>、<code>src/llama-model-loader.h:44</code>、<code>src/llama-model-loader.h:45</code>）</p>
+<p>这里有三层意思，每一层都值得停一下：</p>
+<ol>
+<li><strong>偏移是两段相加</strong>。GGUF 里记录的张量偏移是相对于数据区起点的，不是相对于文件起点。所以必须先加 <code>gguf_get_data_offset</code>。这是新手最容易写错的一行。</li>
+<li><strong><code>offs + nbytes &lt; offs</code> 是在防整数溢出</strong>。如果文件被截断或元数据被篡改，<code>offs</code> 可能是个接近 <code>SIZE_MAX</code> 的值，加完就绕回小数字，直接判“没越界”。这个比较是仓库管理员的最后一根安全带。</li>
+<li><strong>检查发生在“建档”时，而不是“搬运”时</strong>。这就是 fail-fast：宁可启动时报一句 <code>model is corrupted or incomplete</code>，也不要等跑到第 17 层时才段错误。</li>
+</ol>
+<p>这些档案最终被放进一个按名字索引的表里：</p>
+<pre><code class="language-cpp">std::map&lt;std::string, llama_tensor_weight, weight_name_comparer&gt; weights_map;
+</code></pre>
+<p>（<code>src/llama-model-loader.h:126</code>）</p>
+<p>注意第三个模板参数——一个自定义比较器。它用 <code>sscanf(a.c_str(), &quot;blk.%d.&quot;, &amp;a_layer)</code> 把张量名里的层号抠出来（<code>src/llama-model-loader.h:56</code>），先按层号排，再按字典序排。为什么要多此一举？因为后面按顺序读盘时，<strong>同一层的张量在文件里往往也是相邻的</strong>，按层排序能让读取更接近顺序 IO，而不是在 4 GB 文件里反复横跳。这是一个典型的“用一行 <code>sscanf</code> 换磁盘寻道次数”的小把戏，代价是它对命名格式有硬假设——如果哪天模型不再用 <code>blk.N.</code> 前缀，排序就退化成纯字典序，只损失性能不损失正确性。</p>
+<h2>2.3 把元数据翻译成超参数：get_key 家族</h2>
+<p>第二类职责是把清单上的 KV 对变成结构体字段。loader 暴露了一整族模板方法：</p>
+<pre><code class="language-cpp">template&lt;typename T&gt; bool get_key(const std::string &amp; key, T &amp; result, bool required = true);
+template&lt;typename T&gt; bool get_key(enum llm_kv kid, T &amp; result, bool required = true);
+</code></pre>
+<p>（<code>src/llama-model-loader.h:209</code>、<code>src/llama-model-loader.h:212</code>）</p>
+<p>两个重载分别接受<strong>字符串键</strong>和<strong>枚举键</strong>。枚举版本来自 <code>LLM_KV</code>，把 <code>LLM_KV_VOCAB_SIZE</code> 翻译成 <code>llama.vocab_size</code> 这样的实际名字——把“键名拼写”这个易错点集中到一处。第三个参数 <code>required</code> 是关键：设为 <code>false</code> 时，键不存在会返回 <code>false</code> 而不是抛异常，让调用方能写“二选一”的兼容逻辑。真实用例在 Llama 架构里：</p>
+<pre><code class="language-cpp">uint32_t n_vocab = 0;
+ml.get_key(LLM_KV_VOCAB_SIZE, n_vocab, false)
+    || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, n_vocab, false);
+</code></pre>
+<p>（<code>src/models/llama.cpp:5</code>）</p>
+<p>读作：“先看有没有显式的 <code>vocab_size</code>；没有的话，数一数 tokenizer 数组有多长。”这就是仓库管理员的日常——清单版本不统一时，用备用字段兜底，而不是直接崩。</p>
+<p>顺带一提，构造参数里有 <code>kv_overrides</code>（<code>src/llama-model-loader.h:127</code>）。它允许命令行强行覆盖某些超参数，比如把 <code>n_ctx_train</code> 改大。设计上它只影响“读出来的值”，不影响文件本身——loader 是只读的。</p>
+<h2>2.4 create_tensor：本章的心脏</h2>
+<p>真正好玩的是第三阶段。模型代码不再“读文件”，而是像点菜一样报名字：</p>
+<pre><code class="language-cpp">tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, &quot;weight&quot;), {n_embd, n_vocab}, 0);
+
+output = create_tensor(tn(LLM_TENSOR_OUTPUT, &quot;weight&quot;), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+if (output == NULL) {
+    output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, &quot;weight&quot;), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+}
+</code></pre>
+<p>（<code>src/models/llama.cpp:37</code>、<code>src/models/llama.cpp:41</code>、<code>src/models/llama.cpp:45</code>）</p>
+<p><code>create_tensor</code> 的签名在 <code>src/llama-model-loader.h:240</code>，它干五件事：</p>
+<ol>
+<li><strong>拼名字</strong>。<code>tn(LLM_TENSOR_TOKEN_EMBD, &quot;weight&quot;)</code> 生成 <code>token_embd.weight</code>；带层号的会生成 <code>blk.0.attn_q.weight</code>。</li>
+<li><strong>拿元数据</strong>。用 <code>get_tensor_meta</code> 去清单里查——查不到，且调用方标了 <code>TENSOR_NOT_REQUIRED</code>，就返回 <code>nullptr</code>；否则抛异常。</li>
+<li><strong>校验形状</strong>。<code>check_tensor_dims</code>（<code>src/llama-model-loader.h:234</code>）把清单里记录的 <code>ne[]</code> 和代码期望的形状逐一比对。这一步是“尺寸对不对”的答案所在：如果文件是 4096 维而代码以为是 5120 维，说明你的 GGUF 和这份代码不匹配，越早发现越好。</li>
+<li><strong>挑货架</strong>。根据名字后缀（<code>_exps</code> 走专家权重、<code>output</code> 走输出层、其余走普通层）和 <code>tensor_buft_overrides</code>，决定这个张量该进哪种 buffer type。用户传 <code>-ngl 99</code> 时，这一层就把大部分层判给 GPU buffer。</li>
+<li><strong>分配并登记</strong>。在对应的 <code>ggml_context</code> 里建张量，累加 <code>n_elements</code> / <code>n_bytes</code>。</li>
+</ol>
+<p>第 4 步的“挑货架”不是每个张量单独调一次 <code>malloc</code>。loader 维护了一张按 buffer type 分组的 map：</p>
+<pre><code class="language-cpp">struct ctx_key { ggml_backend_buffer_type_t buft; bool lazy; };
+std::map&lt;ctx_key, ggml_context_ptr, ctx_key_comparator&gt; ctx_map;
+</code></pre>
+<p>（<code>src/llama-model-loader.h:165</code>）</p>
+<p>也就是说：<strong>同一个 backend 的所有权重，最终会被塞进同一个大 buffer</strong>。这是性能上的关键决定——GPU 上每次分配都要和驱动打交道，几百个张量各分一次会慢得离谱；合并成十几个大分配，启动时间能差出好几倍。</p>
+<p>还有一个细节藏在 <code>matmul_weight_bufts</code>（<code>src/llama-model-loader.h:168</code>）：量化张量的 scale 必须和它的矩阵权重放在<strong>同一种 buffer</strong> 上，否则算子跑起来会因为跨设备访问变慢。所以 loader 要额外记住“这个名字的权重用了哪个 buft”，供后续 scale 张量按图索骥。</p>
+<h3>flags：一个 int 里塞下的六种例外</h3>
+<p><code>create_tensor</code> 的最后一个参数是位标志，定义在 <code>src/llama-model-loader.h:65</code> 起：</p>
+<table>
+<thead>
+<tr>
+<th>标志</th>
+<th>含义</th>
+<th>典型场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>TENSOR_NOT_REQUIRED</code></td>
+<td>找不到就返回 <code>nullptr</code></td>
+<td>可选 bias、旧版模型没有的 norm</td>
+</tr>
+<tr>
+<td><code>TENSOR_DUPLICATED</code></td>
+<td>复用已有张量的数据</td>
+<td>tied embedding</td>
+</tr>
+<tr>
+<td><code>TENSOR_SKIP</code></td>
+<td>建个空壳占位，不读数据</td>
+<td>训练时才用的槽位</td>
+</tr>
+<tr>
+<td><code>TENSOR_ALLOW_RESHAPE</code></td>
+<td>形状不同但元素数相同就接受</td>
+<td>转置过的权重</td>
+</tr>
+<tr>
+<td><code>TENSOR_READ_LAZY</code></td>
+<td>按行按需读（<code>src/llama-model-loader.h:70</code>）</td>
+<td>PLE / engrams 这类巨大的 embedding</td>
+</tr>
+<tr>
+<td><code>TENSOR_NO_SCALE</code></td>
+<td>这个权重没有量化 scale</td>
+<td>已经是 F32 的张量</td>
+</tr>
+</tbody>
+</table>
+<p><code>TENSOR_DUPLICATED</code> 出现在上面那段代码里不是巧合：Llama 系模型经常把输入 embedding 和输出投影绑成同一块权重（tied embeddings）。文件里只有一份 <code>token_embd.weight</code>，但模型需要两个指针。管理员的做法不是复制 4 亿个浮点数，而是<strong>两个名字指向同一份数据</strong>——省内存，也省一次读盘。</p>
+<h2>2.5 真正的搬运：load_all_data</h2>
+<p>元数据、形状、货架都定好之后，才轮到搬货。入口是 <code>load_all_data</code>（<code>src/llama-model-loader.h:267</code>），它按 buffer 逐个处理，中间通过 <code>load_data_range</code>（<code>src/llama-model-loader.h:264</code>）取数据。取数据有两条路径：</p>
+<ul>
+<li><strong>mmap 路径</strong>：文件被映射进地址空间，<code>load_data_range</code> 直接返回映射里的指针，然后通过 <code>set_tensor_data</code> 把这段字节拷到设备 buffer。零次 <code>fread</code>，但会触发缺页中断。</li>
+<li><strong>read 路径</strong>：不开 mmap 时，<code>load_data_range</code> 把数据读进一块临时 buffer 再拷走。多一次内存拷贝，但页面不会被内核长期占用。</li>
+</ul>
+<p><code>use_mmap</code> / <code>use_direct_io</code> 就是构造时根据 <code>params.load_mode</code> 定下的（<code>src/llama-model-loader.h:80</code>）。选择 mmap 之后，进程的 RSS 不会暴涨，页缓存还能被同一台机器上的第二个进程共享——这是本地跑多个 llama-server 实例时省内存的主要原因。代价是首次推理要付缺页的账，所以 <code>src/llama.cpp</code> 里那句“loading time will be recalculated after the first eval”并非随手一写。</p>
+<p>搬运过程中 loader 一直在更新 <code>size_done</code> / <code>size_data</code> 两个计数（<code>src/llama-model-loader.h:139</code>），进度回调就是靠这两个数算出百分比。你终端里那一串点，本质上是这两个 size_t 的比值。</p>
+<p>下面这张图把整个生命周期串起来：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as Caller
+    participant L as Loader
+    participant G as GGUF
+    participant M as WeightMap
+    participant B as Backend
+
+    U->>L: Construct loader with the file name
+    L->>G: Read key value pairs and tensor table
+    G-->>L: Names shapes types and offsets
+    L->>M: Record name offset and size for every tensor
+    M-->>L: Report any tensor that falls outside the file
+    U->>L: Ask for each layer tensor by name
+    L->>M: Look up the recorded weight
+    M-->>L: Return offset and size
+    L->>B: Allocate one host buffer per buffer type
+    L->>B: Stream bytes into the tensor
+    B-->>U: Weights ready in memory
+</pre>
+<h2>2.6 出问题时的线索</h2>
+<p>管理员还负责“事后追责”。<code>print_info()</code> 会打印张量数、总字节数、量化类型（<code>ftype_name()</code>，<code>src/llama-model-loader.h:274</code>）。更细的线索是这几个字段：</p>
+<pre><code class="language-cpp">size_t n_tensors_moved = 0;
+std::string first_tensor_moved_name;
+ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
+</code></pre>
+<p>（<code>src/llama-model-loader.h:171</code> 起）</p>
+<p>它们记录“有多少张量因为目标 backend 不支持这个算子，被迫换了个货架”。如果你看到 <code>n_tensors_moved</code> 很大，说明模型的部分权重没按预期落到 GPU 上——这正是排查“为什么显存没用满但速度很慢”的第一现场。同时 <code>print_info()</code> 输出的 <code>n_created</code> 与 <code>n_tensors</code> 若不一致，通常意味着某些 <code>TENSOR_NOT_REQUIRED</code> 的张量确实不在文件里，属于正常；但如果差了成百上千个，就要怀疑 GGUF 和代码版本对不上。</p>
+<p>至此，loader 的工作结束了：一个填满的 <code>weights_map</code>、一组分配好的 backend buffer、一份校验过形状的张量清单。它把这三样交给第 4 章的 <code>llama_model</code>，然后退场。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么把边界检查放在建档时，而不是读取时？</strong>
+放在读取时的好处是启动快——不用遍历全表。但代价是错误暴露得太晚：用户可能已经等了 30 秒，读到第 20 层才崩。当前设计选择在构造 <code>llama_tensor_weight</code> 时就对每个张量做一次 <code>offs + nbytes</code> 判断（<code>src/llama-model-loader.h:45</code>），成本是几万次整数加法（相对 4 GB IO 可以忽略），换来的是“损坏文件在第 0 秒就报错”。这个取舍在移动端尤其明显——SD 卡上的 GGUF 被截断是真实存在的场景。</p>
+<p><strong>为什么用字符串键而不是张量索引？</strong>
+用索引更快、更省内存。但 GGUF 是自描述格式，不同架构的张量集合差异巨大，代码必须能“按需取”。如果按索引，模型代码就要硬编码“第 37 号是第 5 层的 Q 权重”——这会让新架构的适配工作变成噩梦。代价是名字比较和哈希开销：几万个张量每次查找都要比字符串，<code>weights_map</code> 因此在 <code>llama-model-loader.h:126</code> 上付出了可观的常数。缓解办法是排序 + <code>std::map</code>，让相邻层的查找落在相近的位置，对缓存友好一些。</p>
+<p><strong>为什么按 buffer type 合并分配？</strong>
+替代方案是每个张量一次 <code>ggml_backend_buft_alloc_buffer</code>。这会带来两个问题：GPU 驱动分配有固定开销（毫秒级），几百个张量就是几百毫秒；而且 backend 对 buffer 数量可能有上限。合并成 <code>ctx_map</code>（<code>src/llama-model-loader.h:165</code>）里的十几个大块，分配次数降到两位数。代价是<strong>灵活性</strong>：同一块 buffer 里的张量生死与共，无法单独释放某一个。对只读的权重这不是问题，但对于想动态换 LoRA 的场景就不合适——这也是为什么 LoRA 走的是另一套适配器路径而不是复用 loader。</p>
+<p><strong>mmap 默认开启值不值？</strong>
+值，但要看场景。省一次全量拷贝、支持多进程共享页缓存，这两点在本地部署里非常划算。代价是首次推理的缺页成本被记到了推理时间里，表现为“第一个 token 特别慢”。如果模型跑在 NFS 或慢速 SD 卡上，mmap 的随机缺页可能反而比顺序 <code>fread</code> 更糟——这就是 <code>LLAMA_LOAD_MODE_DIRECT_IO</code> 存在的理由。没有普适答案，只有“你的存储是什么”。</p>
+<p><strong>加载是单线程 I/O，扩展性有限。</strong>
+<code>load_all_data</code> 是一个顺序循环，<code>size_done</code> 单调递增。想加速只能靠并行读 + 多 buffer，但那会让进度条语义变复杂（多个线程的完成度如何合并？）以及 mmap 缺页竞争。当前的实现选择了简单可预测，代价是极快的 NVMe 上也吃不满带宽。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：GGUF 里记录的张量偏移是相对于文件起点还是数据区起点？</strong></p>
+<p>答：相对于数据区起点。<code>gguf_get_tensor_offset</code> 返回的是相对偏移，必须加上 <code>gguf_get_data_offset</code> 才是文件内绝对位置（<code>src/llama-model-loader.h:44</code>）。之所以这么设计，是因为 header 和 KV 段的长度随元数据变化，把偏移做成相对量可以让写入方在不知道最终布局时先占位。代价是每个读者都必须记得加这个基数——漏加的表现是“读到了完全错乱的浮点数，但程序不崩”，非常难查。</p>
+<p>常见错误：直接用偏移去 <code>fseek</code>，在小模型上碰巧能跑（因为数据区起点恰好对齐到某个小值），换大模型立刻爆炸。</p>
+<p><strong>Q2：为什么边界检查里要写 <code>offs + nbytes &lt; offs</code>？</strong></p>
+<p>答：防整数回绕。<code>offs</code> 和 <code>nbytes</code> 都是 <code>size_t</code>，如果文件被恶意构造或截断，两者相加可能溢出回一个小值，从而绕过 <code>&gt; file-&gt;size()</code> 的判断。加上这次比较，等于问“加完之后变小了吗”，变小就说明溢出。这是一个 C/C++ 里处理不可信长度的标准套路，同样的写法在 <code>gguf.cpp</code> 的读取逻辑里也能看到。</p>
+<p>常见错误：只写 <code>offs + nbytes &lt;= file-&gt;size()</code> 就认为安全，忽略了溢出分支。</p>
+<p><strong>Q3：mmap 加载的权重能被 GPU backend 直接使用吗？</strong></p>
+<p>答：不能。mmap 只是把文件映射进<strong>主机地址空间</strong>，GPU 需要的是设备显存里的 buffer。所以 <code>load_data_range</code> 拿到主机指针后，仍然要通过 <code>set_tensor_data</code> 把字节拷贝到设备 buffer（<code>src/llama-model-loader.h:264</code>）。mmap 省掉的是“read 到临时 buffer”这一次拷贝，不是“拷贝到设备”那一次。真正零拷贝的路径需要 <code>buffer_from_host_ptr</code> 这类能力，而它要求设备支持统一寻址——多数独立显卡不满足。</p>
+<p>常见错误：以为开了 mmap 就不占内存。实际上页缓存仍然占，只是计入 page cache 而非进程 RSS，且可被回收。</p>
+<p><strong>Q4：<code>create_tensor</code> 为什么要传期望形状？不能从文件里读出来就用吗？</strong></p>
+<p>答：因为形状是<strong>语义</strong>，不只是数字。文件里写着 <code>[4096, 4096]</code>，但代码需要知道这是 Q 权重还是 O 权重，才能决定它在图上怎么连。<code>check_tensor_dims</code>（<code>src/llama-model-loader.h:234</code>）做的是“双向确认”：代码说我要 <code>[n_embd, n_ff]</code>，文件说我有 <code>[4096, 14336]</code>，两边对上才继续。如果不对，最可能的原因是模型架构版本不匹配，或者把 Q4_K_M 和 Q8_0 的元数据张冠李戴。早失败远好于跑到第 3 层时算子报 shape mismatch。</p>
+<p>常见错误：认为形状校验是性能负担。实际上它是几万次整数比较，相对于读 4 GB 完全可忽略。</p>
+<p><strong>Q5：<code>TENSOR_DUPLICATED</code> 和 <code>TENSOR_SKIP</code> 有什么区别？</strong></p>
+<p>答：<code>DUPLICATED</code> 表示“这个张量的数据已经由另一个张量读进来了，我只要一个指向同一份数据的指针”——典型是 tied embedding（<code>src/models/llama.cpp:45</code>），两个名字一份内存，零额外开销。<code>SKIP</code> 表示“这个张量我暂时不需要数据，但要在图里留个位置”，通常用于训练相关的槽位。前者是共享，后者是占位。混淆二者的后果是：用 <code>SKIP</code> 处理 tied embedding，会导致推理时读到全零权重，输出变成乱码——而且不报错。</p>
+<p>常见错误：看到“文件里没有 <code>output.weight</code>”就直接 panic，而正确做法是先试 <code>TENSOR_NOT_REQUIRED</code>，失败再回退到 <code>token_embd.weight</code> 并标 <code>TENSOR_DUPLICATED</code>。</p>
+<h2>下一站</h2>
+<p><code>llama_model_loader</code> 只负责“把东西搬进屋”。它不知道 <code>token_embd.weight</code> 是被当成输入 embedding 还是输出投影用，也不知道 <code>blk.5.attn_q.weight</code> 在图上接哪根线——这些都属于模型结构本身。不过在结构之前，还有一个更基础的问题：那几万个 token 到底长什么样？<code>&quot;hello&quot;</code> 是怎么变成 <code>[15339]</code> 的？下一章《<a href="03_llama_vocab.html">llama_vocab</a>》会打开词表这只黑箱，看看 loader 从 KV 里读出的 <code>tokenizer.ggml.*</code> 字段，是怎么变成一套能切词、能反解、还能处理中日韩的规则的。</p>
+<nav class="bottom"><span><a href="01_gguf_context.html">← gguf_context</a></span><span><a href="03_llama_vocab.html">llama_vocab →</a></span></nav>
+</body>
+</html>

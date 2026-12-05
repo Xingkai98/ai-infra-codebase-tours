@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engine</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: Engine</h1>
+<p>想象一下这个场景：你不是在 Notebook 里发一句话，而是在跑一个客服系统。上午十点，200 个请求同时涌进来。有的用户只问「在吗」（3 个 token 就结束），有的用户贴了一整份 8000 token 的合同让你分析。GPU 只有一张，显存只够放下这么多 KV cache，模型的权重也不会变。</p>
+<p>现在问一个问题：<strong>这一毫秒，先算哪几个请求？</strong></p>
+<p>前台 <a href="01_pipeline.html">Pipeline</a> 不知道，它只负责接单和端菜。中央调度室 <a href="02_asyncengine.html">AsyncEngine</a> 也不知道，它管的是模型、tokenizer、会话这些「场地事务」。真正站在灶台前、盯着所有订单、决定这一锅下多少料、下一个先炒谁的，是本章的主角 <code>Engine</code>。</p>
+<p>先把边界说清楚：<code>Engine</code> 特指 <strong>PyTorch 后端</strong>的那位厨师长。如果你把 <code>backend</code> 换成 <code>turbomind</code>，同样的订单会走进另一间厨房，那是下一章 <a href="04_turbomind.html">TurboMind</a> 的事。</p>
+<h2>1. 从 AsyncEngine 跳进来的最后一次</h2>
+<p>第 2 章说过，<code>AsyncEngine</code> 会在构造函数里根据 <code>backend</code> 参数选一个「真引擎」。PyTorch 这条分支落在 <code>_build_pytorch</code> 上：<code>lmdeploy/serve/core/async_engine.py:192</code> 先判断 <code>backend == 'pytorch'</code>，然后进入 <code>_build_pytorch</code>（<code>lmdeploy/serve/core/async_engine.py:252</code>）。这个方法本身没有做任何聪明事，只是导入并转发：</p>
+<pre><code class="language-python">from lmdeploy.pytorch.engine import Engine
+return Engine.from_pretrained(model_path,
+                              engine_config=backend_config,
+                              speculative_config=speculative_config,
+                              trust_remote_code=trust_remote_code,
+                              **kwargs)
+</code></pre>
+<p>导入语句在 <code>lmdeploy/serve/core/async_engine.py:259</code>，<code>from_pretrained</code> 的调用紧随其后。真正有意思的是 <code>from_pretrained</code> 内部的分叉：如果 <code>enable_mp_engine</code> 打开，多个 GPU 的 worker 会各自持有一个 <code>Engine</code>，由上层做代理；否则就是单进程里跑一个 <code>Engine</code>。这段内部逻辑本次片段没有包含 <code>lmdeploy/pytorch/engine/engine.py</code>，因此具体行号和分支细节<strong>待核</strong>。本章只讲单进程这条线，因为它是所有形态的最小骨架——你把这条线读懂了，多进程只是把它复制几份。</p>
+<h2>2. 开火之前：<code>__init__</code> 里到底盘了什么货</h2>
+<p>厨师长上班第一件事不是炒菜，是盘货：看看今天到了什么食材、几个灶能用、排班表怎么定。<code>Engine.__init__</code> 就是这段盘货流程，顺序几乎不能换：先更新 engine config，再做 <code>EngineChecker</code> 体检，随后分别构建 scheduler config、cache config、backend config、dist config，最后建 executor、加载权重、建 <code>Scheduler</code> 和请求管理器。本次片段没有包含 <code>lmdeploy/pytorch/engine/engine.py</code>，所以这一段的具体行号、字段顺序和 <code>ConfigBuilder</code> 细节<strong>待核</strong>；但职责划分是清楚的。</p>
+<p>前五六步是「把用户随手写的 <code>PytorchEngineConfig()</code> 变成一组互相自洽的专业配置」。用户可能只填了 <code>session_len=8192</code>，剩下的 <code>block_size</code>、<code>max_batches</code>、<code>num_gpu_blocks</code>、<code>world_size</code> 全靠这一层补齐并互相校验。<code>EngineChecker</code> 则是体检：显卡够不够、dtype 认不认、block 大小合不合法。体检不过，引擎就不开门——这是好事，总比跑到一半 OOM 强。</p>
+<p>紧接着是建执行器：<code>build_executor</code> 干的是最重的那件事——加载权重、按张量并行切分、把 HF 的模型层换成 lmdeploy 自己的重写版本，并把权重真正搬上 GPU。换层这件事在 <code>lmdeploy/pytorch/models/llama.py</code> 里看得很直观：<code>build_qkv_proj</code> 把 q/k/v 三个投影融成一个（<code>lmdeploy/pytorch/models/llama.py:36</code>），<code>Attention</code> 直接吃 <code>past_key_value</code> 和 <code>attn_metadata</code>（<code>lmdeploy/pytorch/models/llama.py:53</code>）。这不是「兼容 HF」，这是「重画一张更适合 GPU 的厨房动线图」。</p>
+<p>权重搬进来时还要做名字映射。<code>LlamaForCausalLM.load_weights</code> 里的 <code>stacked_params_mapping</code>（<code>lmdeploy/pytorch/models/llama.py:396</code>）把 HF 的 <code>q_proj</code>、<code>k_proj</code>、<code>v_proj</code> 映射到打包后的 <code>qkv_proj</code>，把 <code>gate_proj</code>、<code>up_proj</code> 映射到 <code>gate_up_proj</code>。这一步走完，模型才真正从「论文里的 Llama」变成「lmdeploy 厨房里的 Llama」。</p>
+<p>然后才是排班表和点单窗口：<code>Scheduler</code> 是排班表，<code>RequestManager</code> 是传菜口，<code>self.async_loop</code> 是被注册进去的心跳函数。最后一行很关键：<strong>请求不是被 <code>await</code> 出来的，而是被推进队列、由引擎自己在心跳里成批取走的</strong>。这个选择后面会反复出现。<code>RequestManager</code> 的绑定细节本次片段未包含，<strong>待核</strong>。</p>
+<p>顺带提一句 <code>gc.set_threshold</code> 那类调参。Python 默认的垃圾回收阈值会在最不该触发的时候触发，带来几十毫秒的尾延迟尖刺。把阈值调大是典型的「延迟敏感路径」手法——不优雅，但有效。原文提到的具体行号在本次片段中无法核实，<strong>待核</strong>。</p>
+<h2>3. 传菜口：四种单子</h2>
+<p><code>_bind_request_manager</code> 短得可以整段贴出来，它绑定四种请求类型：<strong>开桌</strong>（<code>ADD_SESSION</code>）、<strong>撤单</strong>（<code>STOP_SESSION</code>）、<strong>结账</strong>（<code>END_SESSION</code>）、<strong>下单</strong>（<code>ADD_MESSAGE</code>）。没有第五种。你可能会想：那「生成下一个 token」呢？那不是一张新单子，那是同一张单子的后续动作，由调度器在内部推进。<code>RequestManager</code> 的绑定代码本次片段未包含，<strong>待核</strong>；但 Scheduler 侧的会话入口是可以核实的。</p>
+<p>开桌对应 <code>Scheduler.add_session</code>（<code>lmdeploy/pytorch/paging/scheduler.py:284</code>），它创建一个 <code>SchedulerSession</code> 并放进 <code>sessions</code> 字典。查询对应 <code>Scheduler.get_session</code>（<code>lmdeploy/pytorch/paging/scheduler.py:295</code>），返回已有的 session owner，否则返回 <code>None</code>。所以幂等判断在调度器侧有明确落点：同一个 <code>session_id</code> 开两次桌不会静默创建两个会话。这种设计在 HTTP 服务里是刚需——客户端重试是常态。</p>
+<p><code>_on_add_message</code> 则是把「一条 user message」变成调度器能看懂的序列（<code>SchedulerSequence</code>）并挂到会话上。它的具体实现在 <code>lmdeploy/pytorch/engine/engine.py</code> 里那一长串回调中，本次片段未包含，<strong>待核</strong>；但职责很清楚：<strong>把自然语言转成 KV cache 和 token 序列的账</strong>。撤单和结账也落在 Scheduler 上：<code>stop_session</code>（<code>lmdeploy/pytorch/paging/scheduler.py:431</code>）停止会话内所有序列，<code>end_session</code>（<code>lmdeploy/pytorch/paging/scheduler.py:450</code>）结束序列并在空会话时移除 session。它们要处理正在进行的 KV load，避免 worker 还在写 GPU 内存时就把 block 标成可驱逐。</p>
+<h2>4. 一个 step 的全流程</h2>
+<p>现在把上面的零件串起来。引擎的心跳是 <code>async_loop</code>，它每一拍做四件事：收单、问排班、开火、出餐。</p>
+<pre class="mermaid">sequenceDiagram
+    participant AE as AsyncEngine
+    participant RM as RequestManager
+    participant E as Engine
+    participant S as Scheduler
+    participant X as Executor
+
+    AE->>RM: submit add message request
+    RM->>E: enqueue and wake the main loop
+    E->>S: schedule prefill / schedule_running
+    S-->>E: running batch and paging maps
+    E->>X: run one model step
+    X-->>E: return logits and written cache blocks
+    E-->>AE: stream one token back
+</pre>
+<p>第三步和第四步是全书最核心的交互。<code>Scheduler.schedule</code> 负责挑出这一轮要<strong>预填充</strong>的请求（<code>lmdeploy/pytorch/paging/scheduler.py:362</code>），而且它被刻意限制为只做 prefill：如果 <code>is_prefill</code> 为假，它会直接抛错，提示 decode 容量应该走 <code>schedule_running</code>。<code>Scheduler.schedule_running</code> 则负责给正在<strong>解码</strong>的请求扩容 KV，并返回 <code>valid_mask</code>（<code>list[bool]</code>，<code>lmdeploy/pytorch/paging/scheduler.py:396</code>）。<code>Scheduler.schedule</code> 返回 <code>SchedulerOutput</code>，其定义如下（<code>lmdeploy/pytorch/paging/scheduler.py:46</code>）：</p>
+<pre><code class="language-python">@dataclass
+class SchedulerOutput:
+    running: SeqList
+    swap_in_map: MapType
+    swap_out_map: MapType
+    copy_map: MapType
+    connector_token_lens: tuple[int, ...] = ()
+</code></pre>
+<p><code>running</code> 是这一锅下哪些料，后面三个 map 是备料调度：哪个 block 要从 CPU 搬回 GPU（<code>swap_in</code>）、哪个要搬走（<code>swap_out</code>）、哪个 block 要复制一份给共享前缀的请求（<code>copy</code>）。也就是说，<strong>调度器不只是选请求，它同时在做显存的分页管理</strong>。这部分展开就是第 5 章 <a href="05_scheduler.html">Scheduler</a> 和第 6 章 <a href="06_cacheengine.html">CacheEngine</a>。</p>
+<p>拿到批次后，<code>self.executor</code> 跑一次前向，<code>sampling_strategy</code> 从 logits 里采样出下一个 token，然后回填响应。回填时有一次幂等保护：已经 <code>FINISH</code> 的响应不再重复投递。想象一下如果客户端已经收到「生成结束」，一秒后又收到一个 token，那会是多糟糕的体验。原文引用的 <code>response_reqs</code> 位于 <code>lmdeploy/pytorch/engine/engine.py</code>，本次片段未包含，<strong>待核</strong>；但「FINISH 后不重复投递」这个约束本身是成立的。</p>
+<h2>5. InferOutput：一张出餐票上写了什么</h2>
+<p>一次前向结束，引擎不会直接返回字符串，而是产出一个结构化的票：<code>InferOutput</code>。原文给出的字段包括 <code>session_id</code>、<code>resp</code>、<code>token_ids</code>、<code>finish</code>、<code>logits</code>、<code>cache_block_ids</code>。本次片段没有包含 <code>lmdeploy/pytorch/engine/engine.py</code> 中 <code>InferOutput</code> 的定义，因此字段顺序和默认值<strong>待核</strong>；但逐项看职责是清楚的。</p>
+<p><code>session_id</code> 是桌号；<code>resp</code> 是要端到出餐口的那盘菜；<code>token_ids</code> 是这一勺具体是什么（有些上层逻辑需要原始 token 而不是解码后的文本，比如 stop word 匹配、logprobs）；<code>finish</code> 说明这是不是最后一道；<code>logits</code> 留给需要打分或做约束解码的场景；<code>cache_block_ids</code> 是 PD 分离（prefill/decode 分到不同机器）时，把「备料在哪个筐里」递给下一台机器的凭据。一张出餐票上不只有菜，还有桌号、是否最后一道、用了哪个备料筐——这就是 <code>InferOutput</code> 的全部意义。它让「生成」这件事在系统内部是可追踪、可迁移、可审计的，而不只是一个字符串。</p>
+<p>顺带看引擎对容量的自我认知。原文有一段算数：从 <code>num_gpu_blocks</code> 减去 reserved blocks，乘上 <code>block_size</code> 和 <code>dcp</code>，得到 <code>max_tokens</code>，再压到 <code>session_len</code> 上限。这段位于 <code>lmdeploy/pytorch/engine/engine.py</code>，本次片段未包含，具体行号和变量名<strong>待核</strong>；但它决定了你会不会被 OOM 打脸：<strong>你能开多长的会话，不是配置说了算，是显存里真能放下多少个 block 说了算</strong>。用户配了 32K，显存只够 8K，引擎会默默把上限压到 8K。</p>
+<h2>6. 设计取舍</h2>
+<p><strong>为什么拆成 config / executor / strategy / scheduler / request manager 五个件？</strong>
+因为它们的变更频率完全不同。<code>ConfigBuilder</code> 天天变（新模型、新量化），<code>Executor</code> 一年变几次（新硬件、新并行策略），<code>Scheduler</code> 的接口最稳定。合成一个 god object 的代价是：改一个默认值要重新理解全部代码。代价则是——初学者必须同时跳五个文件才能看懂一次前向，也就是你刚才经历的那段。</p>
+<p><strong>为什么用队列 + 回调，而不是每个请求一个 coroutine 直接 <code>await forward()</code>？</strong>
+因为 batch。一个请求一次前向是最浪费 GPU 的做法；要拼 batch，就必须有一个「攒一攒再发车」的地方。<code>RequestManager</code> 就是那个攒的地方。代价是：单请求延迟变高（要等凑批），并且调度器成了单点——Python 侧的 GIL 加上单线程调度，在几千 QPS 时会先于 GPU 成为瓶颈。所以生产部署常见的是多副本 + 前置负载均衡，而不是一个巨大的 <code>Engine</code>。</p>
+<p><strong>为什么 prefill 和 decode 要分开调度？</strong>
+两者的资源画像完全相反。prefill 是计算密集、一次吃几千 token、几乎不吃 KV 增长；decode 是访存密集、一次一个 token、每一步都要读写整个 KV。混在一起排，会让 decode 的尾延迟被长 prefill 拖垮。代价是显式区分带来了状态机复杂度（<code>WAITING</code> / <code>RUNNING</code> / <code>STOPPED</code> / <code>MIGRATION_WAITING</code> 等等，见 <code>lmdeploy/pytorch/paging/scheduler.py</code> 里的状态分支）。收益是尾延迟更可预测，调度器也能在 <code>schedule</code> 和 <code>schedule_running</code> 两条路径上分别做容量检查。</p>
+<p><strong><code>empty_init</code> 和 sleeping tags 又是怎么回事？</strong>
+<code>AsyncEngine</code> 这一层确实维护了 <code>is_sleeping</code> 和 <code>sleeping_tags</code>：<code>lmdeploy/serve/core/async_engine.py:203</code> 在 <code>empty_init</code> 时把标签初始化为 <code>{'weights', 'kv_cache'}</code>，<code>sleep()</code> 和 <code>wakeup()</code> 再按标签唤醒。它允许引擎先空着起来，权重和 KV cache 分两批唤醒，甚至中途 <code>sleep</code> 掉腾显存。这是给「多模型共享一张卡」和「RL 训练里反复换权重」准备的。代价是：引擎多了一个「睡着了」的状态，所有入口都要判断。原文提到的 <code>_block_new_inputs()</code> 位于 <code>lmdeploy/pytorch/engine/engine.py</code>，本次片段未包含，<strong>待核</strong>；但状态机每多一个状态，边界 bug 就多一批，这个判断不变。</p>
+<p><strong>最大的隐性成本</strong>：<code>Engine</code> 是有状态的、长生命周期的、单实例的。这意味着它很难被当成无状态函数去水平扩展，也意味着一次崩溃会带走所有会话。整个架构的复杂度，一大半是在为这个中心化买单。</p>
+<h2>7. 面试视角</h2>
+<p><strong>Q1：<code>AsyncEngine</code> 和 <code>Engine</code> 为什么要分成两层？</strong></p>
+<p>答题骨架：<code>AsyncEngine</code> 持有的是「跨后端的公共资产」——tokenizer、chat template、session manager、stop words、请求日志；<code>Engine</code> 持有的是「后端相关的重资产」——权重、executor、scheduler、KV cache。分层的收益是 <code>backend='turbomind'</code> 和 <code>backend='pytorch'</code> 可以共用同一套上层 API，<code>pipeline</code> 和 api_server 完全不需要知道底下是谁。片段里能看到 <code>AsyncEngine</code> 在构造时建 <code>SessionManager</code>（<code>lmdeploy/serve/core/async_engine.py:216</code>），而 PyTorch 分支只是把模型路径和配置转给 <code>Engine.from_pretrained</code>。代价是多一层转发和一个 <code>GenOut</code> / <code>InferOutput</code> 的转换成本。边界在于：凡是需要访问模型内部张量的逻辑，都必须在 <code>Engine</code> 这一层；凡是面向用户语义的（模板、停止词），都在 <code>AsyncEngine</code>。</p>
+<p>常见错误答案：「为了解耦」。这等于没说。要具体到哪部分资产归谁，以及换后端时哪一层不用改。</p>
+<p><strong>Q2：请求为什么走 <code>RequestManager</code> 队列 + 回调，而不是每个请求一个 coroutine？</strong></p>
+<p>答题骨架：机制上，队列让引擎可以「攒批」，把同一拍里到达的请求拼成一次前向，GPU 利用率从个位数拉到几十个百分点。回调（<code>bind_func</code>）让请求类型的分发是查表而不是 <code>if/elif</code>，加一种请求类型不用改主循环。代价是单请求延迟增加了一个「等批」的时间片，并且调度器是单线程的。边界在于：当 batch 已经打满（受 <code>max_batch_size</code> 和 KV 显存限制）时，再多的 coroutine 也不会更快，只会让队列更长。</p>
+<p>常见错误答案：「异步比同步快」。异步不创造算力，它只是让等待更高效；在 GPU 打满的情况下，异步反而增加了上下文切换和调度的开销。</p>
+<p><strong>Q3：<code>Engine.__init__</code> 里为什么要把 scheduler/cache/backend/dist 四套配置分开构建？</strong></p>
+<p>答题骨架：因为它们服务的对象不同。<code>scheduler_config</code> 管批大小和淘汰策略，<code>cache_config</code> 管 block 数量和形状，<code>backend_config</code> 管算子实现选择，<code>dist_config</code> 管进程组拓扑。分开的好处是每一套都能独立演进、独立校验；坏处是它们之间有隐式约束（比如 <code>block_size</code> 必须整除 <code>session_len</code>），只能靠在 <code>ConfigBuilder</code> 里集中收口。边界在于：如果你发现某个配置项同时出现在两套里，那基本是设计漏了。原文的 <code>Engine.__init__</code> 细节本次片段未包含，<strong>待核</strong>；但「变更频率不同、校验边界不同」这个理由不需要看行号也能成立。</p>
+<p>常见错误答案：「为了代码整洁」。真正的理由是变更频率和校验边界，不是为了好看。</p>
+<p><strong>Q4：prefill 和 decode 在同一个调度器里怎么区分？</strong></p>
+<p>答题骨架：<code>Scheduler.schedule(is_prefill=True, ...)</code> 只跑预填充（<code>lmdeploy/pytorch/paging/scheduler.py:362</code>），<code>schedule_running(...)</code> 只给正在解码的序列扩容 KV 并返回有效性掩码（<code>lmdeploy/pytorch/paging/scheduler.py:396</code>）。这样分是<strong>故意的</strong>：prefill 的 batch 形状由「这一轮能塞下多少 token」决定，decode 的 batch 形状由「当前有哪些 running 序列还需要下一个 block」决定。把两者混在一个入口里，调度器就要在一个函数里同时处理两套容量账本，任何一个 prefill 长请求都可能把 decode 的尾延迟拖爆。代价是状态机更复杂：序列要在 <code>WAITING</code>、<code>RUNNING</code>、<code>STOPPED</code>、<code>MIGRATION_WAITING</code> 等状态之间迁移，任何一次迁移都要同时维护 block 所有权和 connector 的租约。</p>
+<p>常见错误答案：「prefill 和 decode 只是 token 数不同，放在一起调度更简单。」真正的区别不只是 token 数，而是计算密集与访存密集两种资源画像；分开调度不是为了名字好听，而是为了让两条路径各自可预测。</p>
+<nav class="bottom"><span><a href="02_asyncengine.html">← AsyncEngine</a></span><span><a href="04_turbomind.html">TurboMind →</a></span></nav>
+</body>
+</html>

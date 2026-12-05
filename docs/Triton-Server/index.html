@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Triton-Server 源码巡览</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>server</h1><p class="meta">仓库 <a href="https://github.com/triton-inference-server/server">triton-inference-server/server</a> @ <code>5e29eea</code> · 8 章 · 生成模型 <code>deepseek-flash</code></p>
+<p><em>Lens: beginner-tutorial</em></p>
+<p>该代码库是 NVIDIA Triton Inference Server 的服务器前端与 OpenAI 兼容前端实现，负责解析配置、创建推理服务器、启动 HTTP/gRPC/metrics 等端点，并在 Python 侧提供 OpenAI 风格的 API。它把底层 Triton 推理能力封装成可配置服务，并通过共享内存、追踪和多种前端适配不同部署场景。</p>
+<h2>Architecture</h2>
+<pre class="mermaid">flowchart TD
+    A0["TRITONSERVER_Server"]
+    A1["TRITONSERVER_ServerOptions"]
+    A2["SharedMemoryManager"]
+    A3["TraceManager"]
+    A4["HTTPServer"]
+    A5["HTTPAPIServer"]
+    A6["triton::server::grpc::Server"]
+    A7["LLMEngine"]
+    A1 -- "用于创建" --> A0
+    A5 -- "继承" --> A4
+    A5 -- "调用" --> A0
+    A5 -- "使用" --> A2
+    A5 -- "使用" --> A3
+    A6 -- "调用" --> A0
+    A6 -- "使用" --> A2
+    A6 -- "使用" --> A3
+    A7 -- "对接" --> A0
+</pre>
+<h2>Chapters</h2>
+<ul>
+<li><a href="01_tritonserver_server.html">TRITONSERVER_Server</a></li>
+<li><a href="02_tritonserver_serveroptions.html">TRITONSERVER_ServerOptions</a></li>
+<li><a href="03_sharedmemorymanager.html">SharedMemoryManager</a></li>
+<li><a href="04_tracemanager.html">TraceManager</a></li>
+<li><a href="05_httpserver.html">HTTPServer</a></li>
+<li><a href="06_httpapiserver.html">HTTPAPIServer</a></li>
+<li><a href="07_triton_server_grpc_server.html">triton::server::grpc::Server</a></li>
+<li><a href="08_llmengine.html">LLMEngine</a></li>
+</ul>
+<h2>源码地图（本次实际读取）</h2>
+<ul>
+<li>src/main.cc — 服务主程序入口，初始化并启动流程。</li>
+<li>src/http_server.h — HTTP 服务器接口声明与封装。</li>
+<li>src/simple.cc — 待核。</li>
+<li>src/common.h — 公共常量、类型或工具声明。</li>
+<li>src/shared_memory_manager.h — 共享内存管理器接口声明。</li>
+<li>src/shared_memory_manager.cc — 共享内存管理器实现。</li>
+<li>src/grpc/grpc_server.h — gRPC 服务器接口声明。</li>
+<li>src/grpc/grpc_handler.h — gRPC 请求处理器接口声明。</li>
+<li>src/grpc/infer_handler.cc — 推理请求的 gRPC 处理器实现。</li>
+<li>src/python/tritonfrontend/_c/tritonfrontend_pybind.cc — 前端 Python 绑定的 C++ 扩展实现。</li>
+<li>src/python/tritonfrontend/_api/<strong>init</strong>.py — Python API 包初始化与导出。</li>
+<li>src/python/tritonfrontend/_api/_kservehttp.py — KServe HTTP 接口封装实现。</li>
+<li>python/openai/openai_frontend/main.py — OpenAI 兼容前端启动入口。</li>
+<li>python/openai/openai_frontend/frontend/frontend.py — 前端通用接口与协调逻辑。</li>
+<li>python/openai/openai_frontend/frontend/fastapi_frontend.py — 基于 FastAPI 的前端服务实现。</li>
+<li>python/openai/openai_frontend/frontend/fastapi/routers/chat.py — Chat 接口的 FastAPI 路由。</li>
+<li>python/openai/openai_frontend/engine/engine.py — 推理引擎抽象接口定义。</li>
+<li>python/openai/openai_frontend/engine/triton_engine.py — 基于 Triton 的推理引擎实现。</li>
+<li>python/openai/openai_frontend/engine/utils/triton.py — Triton 推理调用辅助工具。</li>
+<li>python/openai/openai_frontend/schemas/openai.py — OpenAI 兼容请求响应数据模型。</li>
+</ul>
+<h2>如何继续读这个仓库</h2>
+<ul>
+<li>先按上面的章节顺序读，每章末尾的「面试视角」用来自测。</li>
+<li>遇到 <code>path:line</code> 就打开对应源码，对照教材里的数据流。</li>
+<li>用 <code>rg '&lt;symbol&gt;'</code> 追一个符号的调用链，比从头读目录更快。</li>
+<li>想深入某个子系统时，从 index 的架构图挑节点，再回到该章。</li>
+</ul>
+<h2>多维解读</h2><ul><li><a href="lenses/01_product-intent.html">产品意图 — Triton-Server</a></li><li><a href="lenses/02_git-history.html">Git 历史 — Triton-Server</a></li><li><a href="lenses/03_interfaces.html">接口 — Triton-Server</a></li><li><a href="lenses/04_backend.html">后端 — Triton-Server</a></li><li><a href="lenses/05_async.html">异步队列、后台任务与事件 — Triton Server</a></li><li><a href="lenses/07_libraries-frameworks.html">库与框架结构 — Triton Server</a></li><li><a href="lenses/08_ml-pipelines.html">数据与 ML Pipeline — Triton Server</a></li><li><a href="lenses/09_infrastructure.html">基础设施与部署 — Triton Server</a></li><li><a href="lenses/10_tests-traces.html">测试与 Trace — Triton Server</a></li><li><a href="lenses/11_folder-structure.html">目录结构与分层 — Triton Server</a></li></ul>
+</body>
+</html>

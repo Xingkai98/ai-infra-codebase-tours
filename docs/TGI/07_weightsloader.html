@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WeightsLoader</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: WeightsLoader</h1>
+<p>模型启动时最朴素的一场灾难是什么？不是 CUDA OOM，也不是显存碎片——是&quot;文件读完了，但装进 GPU 的形状不对&quot;。</p>
+<p>先情景代入一下：你有一个 Llama-3-8B 的 Safetensors 仓库，<code>model.safetensors.index.json</code> 里几十个分片、几百个 <code>q_proj.weight</code>、<code>gate_proj.weight</code>、<code>down_proj.weight</code>。如果你天真地 <code>torch.load</code> 所有文件、然后按层名塞进 <code>nn.Module</code>——结果会是：</p>
+<ol>
+<li>用 <code>tensor_parallel=2</code> 跑，<code>q_proj</code> 在两张卡上重复算同样的 head，一半 GPU 白干。</li>
+<li>用 GPTQ 量化模型跑，<code>qweight</code> 是 int32 打包的 4bit，直接当 float 解出来就是一团噪声。</li>
+<li>用 <code>qkv_proj</code> 融合权重（Phi-3、Baichuan 常见）跑，按 <code>q_proj=0:1024</code> 切一刀，恰好把 Key 的头切到 Query 的卡上，attention 输出完全错乱。</li>
+</ol>
+<p>这三个坑对应的其实是同一个问题：<strong>&quot;从盘子上的原始张量&quot;到&quot;能喂进层的本地张量&quot;之间，还有一段路</strong>。第 6 章的 <a href="06_model.html">Model</a> 是主厨，负责决定这桌菜（这一 batch）怎么下锅；但主厨并不亲自去仓库拣货——他手头有一张清单（<code>config.json + quantize 配置</code>），交给仓库拣货员。</p>
+<p>这一章讲的就是这位拣货员：<code>WeightsLoader</code>。</p>
+<h2>仓库拣货员：三份清单一份货</h2>
+<p>先给个全景图。拣货员每天要处理三类信息：</p>
+<ul>
+<li><strong>岗位说明书</strong>（<code>WeightsLoader</code> 抽象类，<code>server/text_generation_server/utils/weights.py:13</code>（待核））——规定“拣货员必须会哪几种取货方式”。</li>
+<li><strong>仓库货架</strong>（<code>Weights</code> 类，<code>server/text_generation_server/utils/weights.py:154</code>（待核））——真正的 Safetensors 索引：哪个张量在哪个文件、怎么按 rank 切片。</li>
+<li><strong>具体派工单</strong>（<code>DefaultWeightsLoader</code> / <code>GPTQWeightsLoader</code> / <code>FP8 loader</code> 等，见 <code>server/text_generation_server/utils/quantization.py:141</code>（待核））——同一次取货，拣货员可能拿原始 fp16、可能拿 int32 打包的 4bit、可能拿 fp8 缩放后的版本。</li>
+</ul>
+<p>换句话说：<code>Weights</code> 是<strong>怎么切</strong>，<code>WeightsLoader</code> 是<strong>怎么读 + 怎么包装</strong>。两者配合才能把正确的张量送到正确的层。</p>
+<h2>岗位说明书：<code>WeightsLoader</code> 抽象了什么</h2>
+<p>打开 <code>utils/weights.py</code>，第一个类就是抽象基类。它真正规定的取货动作有五条，其中四条是必须实现的：</p>
+<pre><code class="language-python">class WeightsLoader(ABC):
+    @abstractmethod
+    def get_weights(self, weights, prefix): ...
+    @abstractmethod
+    def get_weights_col_packed(self, weights, prefix, block_sizes): ...
+    def get_weights_col(self, weights, prefix):
+        return weights.get_multi_weights_col([prefix], 0)
+    @abstractmethod
+    def get_multi_weights_col(self, weights, prefixes, dim): ...
+    @abstractmethod
+    def get_weights_row(self, weights, prefix): ...
+</code></pre>
+<p>（见 <code>server/text_generation_server/utils/weights.py:24</code>（待核）起）</p>
+<p>这五条动作对应一个 Transformer 里权重出现的五种典型形态，值得逐一对应：</p>
+<table>
+<thead>
+<tr>
+<th>方法</th>
+<th>对应层的形态</th>
+<th>典型例子</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>get_weights</code></td>
+<td>不做张量并行，只读一次</td>
+<td>LayerNorm 的 <code>weight</code> / <code>bias</code></td>
+</tr>
+<tr>
+<td><code>get_weights_col</code></td>
+<td>按列（输出维度）切分</td>
+<td><code>q_proj</code>、<code>o_proj.bias</code></td>
+</tr>
+<tr>
+<td><code>get_multi_weights_col</code></td>
+<td>多个前缀按列切分后拼接</td>
+<td><code>[q_proj, k_proj, v_proj]</code> 融合成一个 QKV</td>
+</tr>
+<tr>
+<td><code>get_weights_col_packed</code></td>
+<td>打包在一起的权重按 block 比例切分</td>
+<td>Phi-3 的 <code>qkv_proj</code>、<code>gate_up_proj</code></td>
+</tr>
+<tr>
+<td><code>get_weights_row</code></td>
+<td>按行（输入维度）切分</td>
+<td><code>down_proj</code></td>
+</tr>
+</tbody>
+</table>
+<p>一个细节：<code>get_weights_col</code> 是<strong>具体方法</strong>，默认转去调 <code>get_multi_weights_col</code>。这样任何实现者只需写好&quot;拼接式列切分&quot;，单前缀的列切分自然就通了——这是抽象类里经典的<strong>模板方法</strong>取舍。</p>
+<h2>拣货员和货架的通信：<code>Weights</code> 是真正的 I/O 层</h2>
+<p><code>WeightsLoader</code> 的每个方法第一个参数都是 <code>weights: Weights</code>。这不是装饰——子类必须回头调用 <code>Weights</code> 的方法去真正读文件。看 <code>DefaultWeightsLoader</code> 最核心的几行：</p>
+<pre><code class="language-python">def get_multi_weights_col(self, weights, prefixes, dim):
+    w = [weights.get_sharded(f&quot;{p}.weight&quot;, dim=0) for p in prefixes]
+    return self.weight_class(torch.cat(w, dim=dim))
+</code></pre>
+<p>（见 <code>server/text_generation_server/utils/weights.py:133</code>（待核）附近）</p>
+<p>它没有自己碰过 <code>safe_open</code>，也没算过 <code>rank</code>。所有脏活都压在 <code>Weights.get_sharded</code> 那一边。</p>
+<p>那 <code>Weights</code> 的内部长什么样？构造时它会做一次&quot;全仓库巡检&quot;：</p>
+<pre><code class="language-python">routing = {}
+for filename in filenames:
+    with safe_open(filename, framework=&quot;pytorch&quot;) as f:
+        for k in f.keys():
+            routing[k] = filename
+</code></pre>
+<p>（<code>server/text_generation_server/utils/weights.py:164</code>（待核）附近）</p>
+<p>把 <code>tensor_name → filename</code> 建成一张字典 <code>self.routing</code>。之后 <code>get_filename(name)</code> 就变成一次字典查找（见 <code>server/text_generation_server/utils/weights.py:196</code>（待核）），命中的文件用 <code>self._handles</code> 缓存打开的 <code>safe_open</code> 句柄，避免每个张量都重开一遍文件。</p>
+<p>这正是 <strong>Safetensors 相比 <code>torch.load</code> 的巨大优势</strong>：文件里的 header 全是 JSON，键名可枚举，一个 index 就能把&quot;哪个张量在哪个分片&quot;变成 O(1) 查表，不用把所有 weight 一次性读进内存。大模型动辄几十个分片、几百 GB，没有这个机制你根本加载不起。</p>
+<h2>张量并行：切哪一刀，全看方向</h2>
+<p><code>Weights</code> 最核心的数学只有两行代码。假设 <code>world_size = N</code>、当前 <code>rank = r</code>：</p>
+<ul>
+<li><strong>列并行</strong>（<code>dim=0</code>）：按输出通道切，第 r 张卡拿 <code>[r * size/N, (r+1) * size/N)</code> 行 → 每卡算出的输出分片直接拼接（或保持分片），不需要 all-reduce。</li>
+<li><strong>行并行</strong>（<code>dim=1</code>）：按输入通道切，每卡只拿 <code>weight[:, r * size/N : (r+1) * size/N]</code>，各卡算出的部分和需要 all-reduce 相加。</li>
+</ul>
+<p><code>get_partial_sharded</code>（<code>server/text_generation_server/utils/weights.py:257</code>（待核））实现了一个宽容版本：它允许最后一块&quot;略小于其它块&quot;，因为 vocab size 往往不能被 N 整除；而 <code>get_sharded</code> 加了 <code>assert size % world_size == 0</code>，字典式的模式——只要有一点点不能整除，立即报错。</p>
+<p>更有意思的是 <code>get_packed_sharded</code>。假设 Phi-3 把 QKV 打包进一个张量，形状是 <code>[q_size + k_size + v_size, hidden]</code>，如果直接 <code>get_sharded(dim=0)</code> 按 N 等分，那把 Q 切到 rank 1、K 切到 rank 0，attention 直接算出垃圾。<code>get_packed_sharded</code> 的做法是：</p>
+<pre><code class="language-python">block_sizes = _blocks_to_block_sizes(total_size, blocks)  # [Q, K, V]
+for block_size in block_sizes:
+    start = rank * (block_size // world_size)
+    stop  = (rank + 1) * (block_size // world_size)
+    tensors.append(slice_[block_offset + start : block_offset + stop])
+torch.cat(tensors, dim=dim)
+</code></pre>
+<p>（见 <code>server/text_generation_server/utils/weights.py:299</code>（待核）起）</p>
+<p>用一句人话总结：<strong>先在 block 内部切，再按 block 顺序拼接</strong>。这样才能让第 r 张卡拿到&quot;Q 的第 r 段 + K 的第 r 段 + V 的第 r 段&quot;，正好对应这一卡负责的那几个 head。</p>
+<h2>打包规则：QKV 和 Gate/Up 的区别</h2>
+<p>等一下！上面 <code>_blocks_to_block_sizes</code> 用到的 <code>blocks</code> 参数，就是告诉 <code>get_packed_sharded</code> &quot;这个张量是怎么打包的&quot;。</p>
+<ul>
+<li>QKV 打包：<code>block_sizes = [num_attention_heads, num_key_value_heads, num_key_value_heads]</code>——注意是 <strong>GQA 的比例</strong>，不是随便三分。Mistral-7B 的 <code>num_key_value_heads=8, num_attention_heads=32</code>，所以是 <code>[32, 8, 8]</code>。</li>
+<li>Gate/Up 打包：<code>block_sizes = 2</code>，按&quot;两块等大&quot;切。</li>
+<li>通用场景：<code>block_sizes</code> 也可以是显式的比例数组 <code>[2, 1, 1]</code>，表示 <code>[2/4, 1/4, 1/4]</code> 三块。</li>
+</ul>
+<p>这一层抽象直接由 <code>Weights</code> 暴露成两个便捷方法（<code>get_weights_col_packed_qkv</code> 和 <code>get_weights_col_packed_gate_up</code>），上层 <code>TensorParallelColumnLinear.load_qkv</code> / <code>load_gate_up</code> 直接调用即可——无需知道 Safetensors 里是否真的把三块拼在了一起。</p>
+<p>→ 下一章 <a href="08_tensorparallelcolumnlinear.html">TensorParallelColumnLinear</a> 会站在这一层之上，讲&quot;拿到权重之后怎么变成一个能 forward 的层&quot;。</p>
+<h2>为什么需要&quot;多重拣货员&quot;：<code>get_loader</code> 工厂</h2>
+<p>读到这里你会问：<code>DefaultWeightsLoader</code> 已经能应付 fp16 了，那 GPTQ、AWQ、FP8、Marlin 这些量化模型的拣货员长什么样？</p>
+<p>它们不是&quot;另起炉灶&quot;，而是<strong>同样五个动作，不同实现</strong>。做法很朴素：<code>get_loader</code> 是个大 switch：</p>
+<pre><code class="language-python">def get_loader(quantize, model_id, revision):
+    if quantize == &quot;compressed-tensors&quot;:
+        return CompressedTensorsLoader(config)
+    if quantize in {&quot;awq&quot;, &quot;gptq&quot;}:
+        if can_use_gptq_marlin(...):
+            return GPTQMarlinWeightsLoader(...)
+        else:
+            return GPTQWeightsLoader(...)
+    elif quantize == &quot;bitsandbytes&quot;:
+        return DefaultWeightsLoader(BNBWeight)
+    elif quantize == &quot;fp8&quot; or quantize is None:
+        return HybridFP8UnquantLoader(...)
+</code></pre>
+<p>（见 <code>server/text_generation_server/utils/quantization.py:141</code>（待核）起）</p>
+<p>这里用 <code>DefaultWeightsLoader</code> 加一个特殊的 <code>weight_class</code>（比如 <code>BNBWeight</code>）也很有意思——<strong>&quot;读 + 切&quot;这套规则完全复用，&quot;包装成非线性层&quot;这一步延后</strong>。这跟 <code>WeightsLoader</code> 的抽象是正交的：你换了硬件或量化算法，只需要重写 <code>get_linear</code>。</p>
+<p>一个实战坑：<code>quantize</code> 的值其实可以从 <code>config.json</code> 里自动判断（<code>server/text_generation_server/models/__init__.py</code> 里有段逻辑，检测到 <code>quant_method=fbgemm_fp8</code> 就自动把 <code>quantize</code> 设为 <code>&quot;fp8&quot;</code>），但真正决定加载哪一个 loader 的仍是 <code>get_loader</code> 的 if 链——所以生产里推 <code>quantize=None</code> 但你却意外拿到 GPTQ loader 的时候，先去看 <code>config.json</code> 里有没有 <code>quantization_config</code>。</p>
+<h2>一张图看清整个链路</h2>
+<p>下面这张时序图画的是&quot;层代码请求 <code>q_proj</code> 权重&quot;的完整路径。注意这里出现了几个回调，因为 loader 会<strong>反过来</strong>调用 <code>Weights</code>：</p>
+<pre class="mermaid">sequenceDiagram
+    participant L as ModelLayer
+    participant W as Weights
+    participant P as Loader
+    participant S as Safetensors
+
+    L->>W: 请求列切分权重
+    W->>P: 委托给当前 loader
+    P->>W: 请求拼接多前缀列
+    W->>S: 打开文件并按 rank 切片
+    S-->>W: 返回本 rank 的原始张量
+    W-->>P: 返回拼接后的本地张量
+    P-->>W: 包装成 Weight 对象
+    W-->>L: 交给层使用
+</pre>
+<p>注意这中间换过一次&quot;方向&quot;：一开始是 Weights 委托给 loader（<code>W -&gt; P</code>），然后 loader 反过来要求 Weights 做切片（<code>P -&gt; W</code>）——这种双向调用是一种<strong>拉回式委托</strong>。表面看是反转控制，其实是为了让&quot;打包规则 + 量化算法&quot;和&quot;仓库 I/O&quot;解耦：loader 可以是一个纯函数（给定 <code>Weights</code> 和 <code>prefix</code> 返回张量），<code>Weights</code> 也不认识任何量化算法。</p>
+<h2>设计取舍</h2>
+<p>这套抽象为什么长这样，成本是什么？几条具体取舍：</p>
+<ol>
+<li>
+<p><strong>抽象层数多带来的学习曲线</strong>。理想情况下，加载权重只需要 <code>weights[name]</code>。但现实是四种约束叠加：张量并行（<code>world_size</code>、<code>rank</code>）、打包（<code>block_sizes</code>）、量化（<code>weight_class</code>）、Safetensors 分片（<code>routing</code>）。五方法抽象是一种&quot;至少需要&quot;的边界，少了任何一个就要在别处写魔法。</p>
+</li>
+<li>
+<p><strong><code>get_weights</code> 和它的兄弟们语义略有不一致</strong>。仔细观察 <code>DefaultWeightsLoader</code>：<code>get_weights</code> 返回<strong>裸 tensor</strong>（<code>return weights.get_tensor(...)</code>），而其它四个方法返回**<code>Weight</code> 包装对象**（<code>return self.weight_class(...)</code>）。这是一个历史遗留的不一致，调用方要自己区分——但代价是某些 fp8 自动转换的上下文里，<code>get_weights</code> 走不到 <code>weight_class</code>。生产里 <code>no_fp8</code> 上下文（<code>server/text_generation_server/models/custom_modeling/flash_llama_modeling.py</code> 里的 <code>no_fp8</code> 函数）就是为了绕开这个边界。</p>
+</li>
+<li>
+<p><strong><code>Weights.get_tensor_shard</code> 是死代码</strong>。<code>server/text_generation_server/utils/weights.py</code> 里定义了一个按 rank 切分普通 tensor 的方法，但全仓库几乎没人调它——真正的切分走 <code>get_sharded</code>。留着它不影响正确性，但如果有人照着它抄，很容易漏掉 <code>assert size % world_size == 0</code> 而踩到静默 bug。</p>
+</li>
+<li>
+<p><strong>打包参数的运行时检查不充分</strong>。<code>_blocks_to_block_sizes</code> 里只有 <code>assert total_size % total_blocks == 0</code>，验证的是&quot;能不能整除比例和&quot;；但没有验证&quot;你传的比例和模型的 <code>num_heads / num_key_value_heads</code> 是否一致&quot;。传错了就是静默切错——所以 <code>get_weights_col_packed_qkv</code> 这类便捷方法实际承担了很多隐性的正确性责任，不要绕过它。</p>
+</li>
+<li>
+<p><strong>性能代价</strong>：<code>safe_open</code> 每次打开文件仍然要解析 JSON header。生产里靠 <code>self._handles</code> 缓存句柄，但如果一个模型有 50+ 分片、一个 shard 只存 3 个张量，句柄缓存命中率其实不高。这是 Safetensors 分片指数级增多带来的固有成本。</p>
+</li>
+</ol>
+<h2>面试视角</h2>
+<p><strong>Q1：为什么要拆出 <code>Weights</code> 和 <code>WeightsLoader</code> 两个概念？合并成一个类不行吗？</strong></p>
+<p>答：核心是关注点分离。<code>Weights</code> 负责&quot;文件 I/O + rank 切片 + aliases 解析&quot;——这是与存储格式强绑定、与算法弱绑定的部分；<code>WeightsLoader</code> 负责&quot;打包规则 + 量化算法 + 包装成非线性层&quot;——这是与存储格式弱绑定、与算法强绑定的部分。合在一起会出现 8 种 <code>quantize</code> × 5 种切分方式 = 40 个分支，无法维护。现代推理框架（vLLM、TensorRT-LLM）全都是同样的双层结构。<strong>典型误区</strong>：认为&quot;封装就是给一个类加更多方法&quot;——真正的边界划分应该跟着&quot;变更频率&quot;走，I/O 很少变，量化算法几周一个新版本。</p>
+<p><strong>Q2：<code>get_packed_sharded</code> 里的 <code>block_sizes</code> 参数，为什么不能直接传给 <code>torch.chunk</code>？</strong></p>
+<p>答：因为 block 之间的切分是独立的，不是按比例首尾相接。以 QKV 为例，<code>[32, 8, 8]</code> 表示 Q 占 32 份、K 占 8 份、V 占 8 份。如果按 N=4 直接 <code>chunk(4)</code>，第 0 块正好覆盖 Q 的前 1/4（没毛病），但 K 是从 <code>32/48</code> 那个位置开始的，会被切碎。<code>_blocks_to_block_sizes</code> 先算出每块的绝对长度 <code>[Q, K, V]</code>，再在每块<strong>内部</strong>按 rank 切：<code>slice[block_offset + rank*(Q/N) : block_offset + (rank+1)*(Q/N)]</code>。<strong>典型误区</strong>：把 <code>block_sizes</code> 理解成&quot;比例&quot;并按比例切——它其实是&quot;块的比例&quot;，先算块长再切块。</p>
+<p><strong>Q3：<code>Weights.get_tensor</code> 里为什么要保留 int8/int32/int16/fp8 这几种 dtype，不统一转成 <code>self.dtype</code>？</strong></p>
+<p>答：因为量化权重就是这么存的。GPTQ 把 int4 打包成 int32，Exl2 用 int16，FP8 是 <code>torch.float8_e4m3fn</code>——一旦无脑 <code>.to(self.dtype)</code> 就会把整段比特流重新解释成浮点，语义全丢。所以 <code>get_tensor</code>、<code>get_partial_sharded</code>、<code>get_packed_sharded</code> 都维护一份&quot;不要转&quot;的 dtype 白名单。<strong>典型误区</strong>：以为加个白名单很简单——实际上你得考虑 HPU（Habana）的特殊 layout、<code>float8_e5m2</code> 和 <code>e4m3fn</code> 的取舍，代码里在 <code>to_dtype=False</code> 参数上都有踩坑的痕迹。</p>
+<p><strong>Q4：<code>WeightsLoader.get_weights</code> 返回裸 tensor，而 <code>get_weights_row</code> 返回 <code>Weight</code> 对象，为什么两套语义并存？</strong></p>
+<p>答：历史演进。最早所有函数都返回裸 tensor，后来为了支持量化，<code>get_weights_*</code> 全部改成返回 <code>Weight</code> 包装，<code>get_weights</code> 由于经常被 LayerNorm 之类的小层调用，改动面太大被保留下来。代价是 fp8 上下文要手动 <code>use_loader</code> 切换到 <code>HybridFP8UnquantLoader</code>（见 <code>no_fp8</code> 上下文管理器，<code>server/text_generation_server/models/custom_modeling/flash_llama_modeling.py</code>）+ 手工调整包装逻辑。<strong>典型误区</strong>：想当然以为 <code>get_weights</code> 会做量化——不会，它返回的就是原始张量。</p>
+<p><strong>Q5：如果 <code>world_size = 8</code> 且 vocab size 是 32001（不能被 8 整除），加载会崩吗？</strong></p>
+<p>答：<code>get_sharded</code> 会崩（<code>assert size % world_size == 0</code>）；<code>get_partial_sharded</code> 不会，它会算 <code>block_size = ceil(size/N)</code>，最后一块偏小。<code>TensorParallelEmbedding.load</code> 用的正是后者——因为 vocab size 从来不被保证整除。修复方式是在 <code>Embedding.forward</code> 里用 <code>min_id/max_id</code> 做越界映射，把越界 id 塞到 null_idx。<strong>典型误区</strong>：认为&quot;不能整除&quot;是个数据问题、需要改词表——实际上几乎所有 Embedding 加载都主动接受&quot;最后一块小一点&quot;。</p>
+<h2>到下一章</h2>
+<p>拣货员把正确的张量从 Saffetensors 里捞出来了，也按 rank 切好了，但真正的 forward 还得看这堆张量怎么组装成一个能算 attention 的层。这就是下一章 <a href="08_tensorparallelcolumnlinear.html">TensorParallelColumnLinear</a> 要讲的事：<code>get_weights_col</code> 返回的东西怎么变成 <code>TensorParallelColumnLinear</code>、<code>TensorParallelRowLinear</code>、<code>TensorParallelEmbedding</code> 三兄弟——以及为什么 <code>qkv</code> 要在列方向并行、<code>down_proj</code> 要在行方向并行。你会发现，拣货员今天的所有努力，都是为了下一章那几行 <code>torch.matmul</code> 能跑得又对又快。</p>
+<nav class="bottom"><span><a href="06_model.html">← Model</a></span><span><a href="08_tensorparallelcolumnlinear.html">TensorParallelColumnLinear →</a></span></nav>
+</body>
+</html>

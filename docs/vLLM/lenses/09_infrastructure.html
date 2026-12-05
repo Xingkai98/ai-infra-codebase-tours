@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — vLLM</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（.github/workflows/scripts/build.sh, .github/workflows/scripts/env.sh, docker/build_vllm_ppc64le.sh, .buildkite/scripts/ci-clean-log.sh, .buildkite/scripts/ci-fetch-log.sh, .buildkite/scripts/docker-build-metadata-args.sh, .buildkite/scripts/run-rust-frontend-cargo-ci.sh, .buildkite/scripts/trigger-ci-build.sh…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<h2>结论先行</h2>
+<p>这份材料不是“把 vLLM 部署到线上”的 Compose/K8s 清单，而是一个以 <strong>GitHub Actions + Buildkite</strong> 为中心的 CI/构建/测试基础设施切片：它让 CI 平台跑起来、产出 Python wheel 和容器镜像、验证 recipes，并把部分部署动作转交给外部仓库/平台。</p>
+<blockquote>
+<p>范围提醒：输入里没有 Compose、k8s manifest、Procfile、systemd unit，也没有 Dockerfile 正文；脚本里引用了 <code>docker/Dockerfile.ppc64le</code>、<code>docker/Dockerfile.s390x</code>，但内容未出现。<code>docker/build_vllm_ppc64le.sh</code> 和 <code>run-cpu-test-s390x.sh</code> 在输入末尾也有截断。以下判断只基于可见文件。</p>
+</blockquote>
+<p><strong>两种读法：</strong></p>
+<ul>
+<li><strong>(A) 平台自身怎么跑</strong>：GitHub Actions / Buildkite 的触发、审批、通知、日志、OTel、硬件测试。</li>
+<li><strong>(B) 平台替应用做什么部署动作</strong>：构建 wheel、构建 ppc64le 依赖、生成镜像 tag/provenance、触发 recipes 站点发布。这里有 B，但很薄；<strong>没有 vLLM 的生产部署清单</strong>。</li>
+</ul>
+<h2>五问地图</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>回答文件（代表）</th>
+<th>最显眼计数</th>
+<th>Reading</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td><code>.github/workflows/*.yml</code> 的 <code>runs-on</code>；<code>.buildkite/scripts/hardware_ci/run-amd-test.sh</code>；<code>run-cpu-distributed-smoke-test.sh</code>；<code>run-cpu-test-ppc64le.sh</code>；<code>run-cpu-test-s390x.sh</code>；<code>run-cpu-compatibility-test.sh</code></td>
+<td>2 套 CI：GitHub Actions、Buildkite；5 个硬件测试脚本；AMD 测试在 K8s pod 里跑，CPU smoke 启动 <code>vllm serve</code> + <code>vllm bench serve</code>；<strong>0 个</strong> Compose/k8s manifest/Procfile/systemd</td>
+<td><strong>(A)</strong> 平台自身如何跑 CI/测试，不是用户生产服务</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像 / 构建？</td>
+<td><code>.github/workflows/scripts/build.sh</code>；<code>docker/build_vllm_ppc64le.sh</code>；<code>.buildkite/scripts/docker-build-metadata-args.sh</code>；脚本引用 <code>docker/Dockerfile.ppc64le</code>、<code>docker/Dockerfile.s390x</code></td>
+<td>1 个 wheel 构建入口；1 个 ppc64le 构建脚本；1 个镜像 tag/provenance helper；<code>TORCH_CUDA_ARCH_LIST</code> 列出 7 个架构</td>
+<td><strong>(B)</strong> 产出可运行 artifact，CI 调用它</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/</code> 下 9 个 YAML；<code>.buildkite/scripts/</code> 下 12 个脚本</td>
+<td>9 个 GitHub Actions workflow + 12 个 Buildkite 脚本；覆盖 <code>/ci</code> 授权、审批通知、recipes 校验、Rust CI、硬件测试、日志清理/抓取、OTel；约 7 类触发事件</td>
+<td><strong>(A)</strong> 平台自身运行逻辑</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Deploy？</td>
+<td><code>.github/workflows/recipes-preview.yml</code>；<code>.buildkite/scripts/docker-build-metadata-args.sh</code>；<code>trigger-ci-build.sh</code> 只触发 CI，不算部署</td>
+<td>1 个 recipes 外部 dispatch；1 个镜像发布元数据 helper；<strong>0 个</strong> vLLM 生产部署 manifest（Helm/kubectl/Terraform/Ansible）</td>
+<td><strong>(B) 部分</strong>：recipes 可发布；vLLM 生产发布在这份切片里缺失</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置和密钥？</td>
+<td><code>.github/workflows/*.yml</code> 的 <code>permissions</code> / <code>secrets</code> / <code>vars</code> / <code>environment</code>；Buildkite env 和 agent meta-data；<code>requirements/*.txt</code>、<code>rust-toolchain.toml</code>、<code>rust/deny.toml</code></td>
+<td>5 个具名 GitHub secret/var（3 secret + 2 vars）+ <code>secrets: inherit</code>；Buildkite 侧多个 env/meta；版本 pin 分散在 requirements 和 Rust 配置</td>
+<td><strong>(A) 为主，含 (B) 的 recipes 发布密钥</strong></td>
+</tr>
+</tbody>
+</table>
+<p>具名 GitHub 配置项是：<code>BUILDKITE_API_TOKEN</code>、<code>CI_BRANCH_UPDATE_TOKEN</code>、<code>RECIPES_APP_PRIVATE_KEY</code>、<code>CI_TRUSTED_USERS</code>、<code>RECIPES_APP_ID</code>。</p>
+<h2>配置在哪？</h2>
+<p>主要不在 <code>.env</code>，而在三层：</p>
+<ol>
+<li><strong>GitHub Actions YAML</strong>：<code>.github/workflows/*.yml</code> 里的 <code>on</code>、<code>permissions</code>、<code>if</code>、<code>environment</code>，以及 <code>secrets.*</code> / <code>vars.*</code> 引用。真正密钥值在 GitHub Secrets/Variables 里，不在仓库文件中。</li>
+<li><strong>Buildkite 运行时环境</strong>：流水线/模板注入的 <code>VLLM_TEST_COMMANDS</code>、<code>VLLM_CI_EXPECTED_GPU_COUNT</code>、<code>ROCM_CI_REPO</code> 等；agent meta-data 如 <code>release-version</code>；<code>trigger-ci-build.sh</code> 里的 <code>RUN_ALL=1</code>、<code>NIGHTLY=1</code>、可选 <code>TORCH_NIGHTLY=1</code>。</li>
+<li><strong>版本与依赖 pin</strong>：<code>requirements/cpu.txt</code>、<code>requirements/common.txt</code>、<code>requirements/cuda.txt</code>、<code>rust-toolchain.toml</code>、<code>rust/deny.toml</code>。</li>
+</ol>
+<p>这份材料里没有 <code>.env</code> 文件、Vault/Terraform 式 secrets 管理；密钥主要通过 GitHub Actions secrets/vars 和 Buildkite 配置传入。</p>
+<h2>部署逻辑在哪跑？</h2>
+<p><strong>在 CI runner 里跑，不在应用服务器里跑。</strong></p>
+<ul>
+<li>GitHub Actions job 跑在 <code>[self-hosted, linux, x64, vllm-runners]</code> 或 <code>ubuntu-latest</code>。</li>
+<li>Buildkite 脚本跑在 Buildkite agent / K8s pod / 容器里，负责 AMD、CPU、ppc64le、s390x 等硬件测试。</li>
+<li>vLLM 的 artifact 构建由 <code>build.sh</code> 和 <code>docker/build_vllm_ppc64le.sh</code> 完成；镜像 tag/provenance 由 <code>docker-build-metadata-args.sh</code> 生成。</li>
+<li>recipes 站点的发布逻辑在 <code>recipes-preview.yml</code>：它只负责向外部 <code>vllm-project/recipes</code> dispatch 事件，真正的 preview/sync 由外部仓库和 Vercel 完成。</li>
+<li><strong>vLLM 本体的生产部署没有在这份切片里出现</strong>。这意味着上线步骤可能在未给出的发布流水线/外部系统中，不能把这套 CI 当成完整生产部署清单。</li>
+</ul>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（What runs）：<code>.buildkite/scripts/hardware_ci/run-cpu-distributed-smoke-test.sh</code> 只声明 2 个分布式冒烟场景，不是生产服务清单。</strong> 对用户来说，这张卡说明 vLLM 至少要能作为 HTTP 服务启动并被压测，而不是先看一份 Compose/k8s 拓扑。脚本用 <code>vllm serve meta-llama/Llama-3.2-3B-Instruct</code> 拉起服务，用 <code>vllm bench serve</code> 发 20 个随机请求，并以 <code>-tp=2 -pp=2</code> 和 <code>-tp=2 -dp=2</code> 覆盖张量并行、流水线并行与数据并行组合（L12、L18、L32–L36）。仓库没有给出 Compose、k8s manifest 或 Procfile，因此这里的“运行图”是 CI 冒烟测试，线上部署拓扑不在本仓库的这批文件里。</p>
+<p><strong>2（Image/build）：<code>.github/workflows/scripts/build.sh</code> 产出 1 个 Python wheel，并锁定 7 个 CUDA 架构。</strong> 上一张卡看进程如何被拉起；这张卡转向可安装制品如何构建。这里构建的是可安装的 Python 包：脚本用 <code>python_executable=python$1</code> 选解释器，用 <code>MAX_JOBS=1</code> 限制并行编译避免 OOM，再用 <code>TORCH_CUDA_ARCH_LIST=&quot;7.5 8.0 8.6 8.9 9.0 10.0 12.0&quot;</code> 指定目标 GPU 架构，最后执行 <code>setup.py bdist_wheel --dist-dir=dist</code>（L4、L18、L23、L28）。它先安装 <code>requirements/build/cuda.txt</code> 和 <code>requirements/cuda.txt</code>（L15），说明这是 CUDA wheel 构建链；Dockerfile 正文不在这次爬取内容中，所以镜像层构建细节在这里是缺口。</p>
+<p><strong>3（What builds and publishes）：<code>.buildkite/scripts/docker-build-metadata-args.sh</code> 生成 4 个 provenance build-arg 和 1 个 staging tag，是发布镜像的 CI 元数据出口。</strong> 制品构建完，下一张卡关注发布镜像如何获得可追踪的标签，以及 CI 把构建交给谁。它默认把公开镜像名设为 <code>vllm/vllm-openai</code>，把暂存仓库设为 <code>public.ecr.aws/q9t5s3a7/vllm-release-repo</code>，再根据 <code>NIGHTLY</code> 选择 <code>nightly-${tag_commit}</code> 或 <code>v${release_version}</code> 形式的 tag（L10–L11、L27–L40）。脚本会发出 <code>VLLM_BUILD_COMMIT</code>、<code>VLLM_BUILD_PIPELINE</code>、<code>VLLM_BUILD_URL</code>、<code>VLLM_IMAGE_TAG</code> 四个 <code>--build-arg</code>，并打印 <code>--tag</code>（L50–L55），但真正 push 镜像不在这个文件里，因此它只负责“发布前元数据”，不负责“发布动作”。</p>
+<p><strong>4（What runs on a deploy）：<code>.github/workflows/recipes-preview.yml</code> 把 4 类 PR 生命周期事件转成 2 种外部 dispatch，驱动 Vercel 预览。</strong> 标签定好后，下一张卡关心真正触发环境更新的是哪条链路；这里它落在 recipes 的外部预览部署上。当 <code>recipes/**</code> 下的 PR 被 <code>opened</code>、<code>synchronize</code>、<code>reopened</code>、<code>closed</code> 时，工作流用 GitHub App token 操作 <code>vllm-project/recipes</code>，并通过 <code>gh api .../dispatches</code> 发送 <code>preview-pr</code> 或 <code>recipes-updated</code>（L18–L25、L39–L45、L63–L69）。这说明 vLLM 本身没有在给定文件里提供生产部署脚本；它只把菜谱文档的预览/发布交给外部仓库和 Vercel，模型服务的真实上线由下游或另仓负责。</p>
+<p><strong>5（What glues it together）：<code>.github/workflows/_reusable-run-ci-command.yml</code> 需要 2 个显式 secret，并把 <code>/ci</code>、<code>/amd-ci</code> 评论接到 Buildkite。</strong> 最后，构建、发布和预览都要靠权限与密钥把它们串起来，这张卡看 secrets 和多个环境变量。工作流把 <code>BUILDKITE_API_TOKEN</code> 和 <code>CI_BRANCH_UPDATE_TOKEN</code> 声明为必需 secret（L5–L9），只接受以 <code>/ci</code> 或 <code>/amd-ci</code> 开头的 PR 评论（L22–L23），再把 <code>CI_TRUSTED_USERS</code>、<code>BUILDKITE_PIPELINE=ci</code>、<code>BUILDKITE_AMD_PIPELINE=amd-ci</code> 和 GitHub 自带的 <code>GH_TOKEN</code> 注入运行环境（L38–L44）。这告诉读者团队把“谁可以触发 CI”和“CI 如何代表用户操作 Buildkite/GitHub”当作安全边界来设计。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>我选最常见的那条发布路径：推送到 <code>main</code>/nightly 后，Buildkite 构建并发布 <code>vllm/vllm-openai</code> Docker 镜像；ppc64le、AMD 专用镜像是验证分支，不作为主 trace。需要说明：爬到的文件里没有生产 Kubernetes/Compose 的 Deployment 清单，所以“live”在这里指“新镜像 tag 已可被下游拉取”，真正的滚动替换由下游编排器完成。</p>
+<ul>
+<li>
+<p><strong>Hop 1（push 触发 CI）</strong>：用户最终拿到的新版本必须能对应到某次提交，所以先把 git push 变成一次可追踪的 CI build。Buildkite 收到 push webhook 后创建 build；仓库里同一动作的可审计入口是 <code>bk build create --pipeline ci --commit &lt;sha&gt; --branch &lt;branch&gt; --env RUN_ALL=1 --env NIGHTLY=1</code>（<code>.buildkite/scripts/trigger-ci-build.sh:183</code>、<code>.buildkite/scripts/trigger-ci-build.sh:196</code>），touches CI。</p>
+</li>
+<li>
+<p><strong>Hop 2（准备构建环境）</strong>：排队只是开始，这一跳把空 runner 变成可编译机器的责任接过来。CI setup 先跑 <code>sudo apt-get update &amp;&amp; sudo apt-get install -y --no-install-recommends build-essential ... cmake ...</code>（<code>.github/workflows/scripts/env.sh:9</code>），并删除 <code>$AGENT_TOOLSDIRECTORY</code>、<code>/usr/share/dotnet</code> 等缓存垃圾（<code>.github/workflows/scripts/env.sh:69</code>），touches CI/config。</p>
+</li>
+<li>
+<p><strong>Hop 3（构建 Python wheel）</strong>：用户最终安装的是 wheel，这一跳把源码变成可安装的 Python 产物。脚本先安装 CUDA/build 依赖 <code>python$1 -m pip install -r requirements/build/cuda.txt -r requirements/cuda.txt</code>（<code>.github/workflows/scripts/build.sh:15</code>），跑仓库检查 <code>bash tools/check_repo.sh</code>（<code>.github/workflows/scripts/build.sh:25</code>），最后执行 <code>$python_executable setup.py bdist_wheel --dist-dir=dist</code>（<code>.github/workflows/scripts/build.sh:28</code>），touches what-runs/artifact。</p>
+</li>
+<li>
+<p><strong>Hop 4（解析镜像身份）</strong>：wheel 只说明“代码是什么”，这一跳负责回答“这次发布叫什么、旧版本如何区分”。helper 计算 nightly 公开 tag <code>image_tag=&quot;${image_name}:nightly-${tag_commit}&quot;</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:29</code>），以及 staging 坐标 <code>staging_image_ref=&quot;${staging_repo}:${tag_commit}-$(uname -m)${variant_suffix}&quot;</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:25</code>），并输出 <code>--build-arg VLLM_IMAGE_TAG</code> 和 <code>--tag</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:54</code>），touches image/config。</p>
+</li>
+<li>
+<p><strong>Hop 5（构建容器镜像）</strong>：用户真正拉取的是镜像而不是源码，这一跳把 wheel、CUDA 运行时和启动入口封成一个可运行镜像。流水线把上一步 helper 输出的 provenance 参数拼进镜像构建：<code>VLLM_BUILD_COMMIT</code>、<code>VLLM_BUILD_PIPELINE</code>、<code>VLLM_BUILD_URL</code>、<code>VLLM_IMAGE_TAG</code>，并给 staging ref 打 <code>--tag</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:50</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 6（推送暂存镜像）</strong>：镜像构建成功还不等于可发布，这一跳把镜像推到一个可被后续审批/提升读取的暂存仓库。目标仓库默认是 <code>public.ecr.aws/q9t5s3a7/vllm-release-repo</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:11</code>），具体 ref 是 <code>&lt;commit&gt;-&lt;arch&gt;</code> 形式的 <code>staging_image_ref</code>（<code>.buildkite/scripts/docker-build-metadata-args.sh:25</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 7（发布前验证/健康门禁）</strong>：暂存镜像可能能构建但不能跑，这一跳负责在公开 tag 前证明它能启动和跑测试。AMD 路径会先做导入预检 <code>python3 -P -c &quot;import vllm, torch, transformers, ray&quot;</code>（<code>.buildkite/scripts/hardware_ci/run-amd-test.sh:192</code>），再校验 GPU 数量 <code>assert torch.version.hip and torch.cuda.is_available() and n == $gpus</code>（<code>.buildkite/scripts/hardware_ci/run-amd-test.sh:200</code>），最后在超时保护下执行测试命令 <code>timeout ... bash -o pipefail -c &quot;$commands&quot;</code>（<code>.buildkite/scripts/hardware_ci/run-amd-test.sh:222</code>），touches CI。</p>
+</li>
+<li>
+<p><strong>Hop 8（公开 tag 切换，交棒给编排器）</strong>：验证通过后，用户侧看到的是公开 tag 指向新镜像 digest；旧容器是否退役由下游编排器滚动替换，不在这些爬取文件里。发布器按 <code>VLLM_IMAGE_TAG</code> 指向的 <code>vllm/vllm-openai:nightly-${tag_commit}</code> 或 <code>vllm/vllm-openai:v${release_version}</code> 切换公开版本（<code>.buildkite/scripts/docker-build-metadata-args.sh:29</code>、<code>.buildkite/scripts/docker-build-metadata-args.sh:39</code>），注释也明确最终 digest 只有 push 后才知道（<code>.buildkite/scripts/docker-build-metadata-args.sh:53</code>），touches deploy。</p>
+</li>
+</ul>
+<p>这条 trace 揭示了典型的“先构建一次、按不可变 commit/tag 逐级验证、最后用 digest 提升”的发布架构：源码、wheel、staging 镜像、公开镜像被拆成不同责任，任何一步失败都不会污染用户可见版本。它也暴露了仓库边界：vLLM 基础设施代码负责把镜像发布到 registry，真正的流量切换和旧容器回收属于下游编排系统。</p>
+
+</body>
+</html>

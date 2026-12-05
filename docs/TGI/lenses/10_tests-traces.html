@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — TGI</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — TGI</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（integration-tests/conftest.py, integration-tests/pytest.ini, load_tests/benchmarks.py, server/tests/conftest.py, backends/neuron/tests/conftest.py, backends/neuron/tests/fixtures/model.py, backends/neuron/tests/pytest.ini, clients/python/tests/conftest.py…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<p>{
+&quot;runner&quot;: &quot;pytest — 主测试运行器，负责发现并执行 server/tests、clients/python/tests、backends/neuron/tests、integration-tests 下的测试；fixture/marker/plugin 机制把同步、异步、Docker 集成和快照测试统一起来，load_tests 另用 k6 跑压测脚本。&quot;,
+&quot;test_data&quot;: &quot;pytest fixtures 构造模型配置、默认 protobuf 请求参数、模型名/URL 和 Docker 服务句柄；测试正文多用内联 prompt，期望值用 Syrupy JSON 快照保存。&quot;,
+&quot;browser_driver&quot;: &quot;无 — 这是后端/API 测试套件，不驱动浏览器。&quot;,
+&quot;network_stubbing&quot;: &quot;无专门网络桩 — integration-tests 刻意通过 Docker 启动真实 TGI 服务并做健康检查，clients/python/tests 直接面向 Hugging Face 推理 API；因此没有 nock、requests-mock 一类假网络层。&quot;,
+&quot;container_driver&quot;: &quot;docker（Docker SDK for Python） — 集成测试需要真实容器来验证 TGI 的启动、健康检查、日志和推理行为。&quot;,
+&quot;async_support&quot;: &quot;pytest-asyncio — 在 pytest.ini 里设 asyncio_mode = auto，让异步测试和异步健康检查无需逐个加装饰器。&quot;,
+&quot;assertion_helpers&quot;: &quot;Syrupy + ResponseComparator — 用 JSON 快照断言 TGI 响应，并用自定义序列化/匹配逻辑容忍浮点误差和 token 顺序差异。&quot;,
+&quot;load_test_runner&quot;: &quot;k6 — load_tests/<em>.js 直接对 /v1/chat/completions 发压，Python 辅助脚本准备 ShareGPT、OpenOrca、GovReport 等数据集。&quot;,
+&quot;lifecycle&quot;: [
+&quot;pytest 启动并读取 pytest.ini：integration-tests 启用 --snapshot-warn-unused、asyncio_mode=auto，backends/neuron/tests 启用 asyncio_mode=auto。&quot;,
+&quot;加载各级 conftest.py：integration-tests 注册 fixtures.neuron.service、fixtures.neuron.export_models、fixtures.gaudi.service 插件，server/tests 设置环境变量，backends/neuron/tests 加载 fixtures.model。&quot;,
+&quot;解析命令行选项并注册 marker：--release、--neuron、--gaudi、--gaudi-all-models；pytest_collection_modifyitems 按 marker 给不匹配的测试加 skip。&quot;,
+&quot;收集测试并解析 fixture 依赖；session/module/function 作用域的 fixture 进入准备阶段。&quot;,
+&quot;执行共享准备：例如 neuron_model_config 导出或下载模型、container_log 准备错误日志、docker_launcher 启动 TGI 容器并轮询 health。&quot;,
+&quot;运行测试函数：异步测试由 pytest-asyncio 驱动；测试调用 TGI/HTTP 客户端并断言结果，Syrupy 的 ResponseComparator 比较 JSON 快照。&quot;,
+&quot;执行 fixture teardown：函数级 fixture 在当前测试后收尾，module/session 级在对应作用域结束时停止/删除 Docker 容器、临时镜像和 TemporaryDirectory；失败时输出服务日志，未用快照发 warning。&quot;,
+&quot;pytest 打印最终 pass/fail 报告、跳过原因和 warning 汇总。&quot;
+],
+&quot;shared_setup&quot;: &quot;integration-tests/conftest.py 提供全局 autouse 的 container_log、插件注册、marker 过滤和 ResponseComparator；integration-tests/pytest.ini 配 asyncio 与快照选项；server/tests/conftest.py 提供 default_pb_parameters/default_pb_stop_parameters；backends/neuron/tests/conftest.py + fixtures/model.py 提供 neuron_model_config/neuron_model_path；clients/python/tests/conftest.py 提供模型名、URL 和 hf_headers；integration-tests/fixtures/</em>/service.py 提供 Docker 启动、健康检查和并发请求 fixture。&quot;
+}</p>
+<h2>2. Map what's tested, and what isn't</h2>
+<p>从这批文件看，团队最怕坏掉的是端到端推理 API：TGI 服务能否启动、普通/Neuron/Gaudi 后端的生成结果是否稳定、OpenAI 兼容流式 chat chunk 是否一致。注意：本次抓取只看到 <code>conftest</code>、fixture、Docker launcher 和负载/benchmark 脚本，没有实际 <code>test_*.py</code> 测试函数；下面 <code>count</code> 是“本次可见用例数”，不是仓库真实测试规模。</p>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;clients/python&quot;,
+      &quot;test&quot;: &quot;clients/python/tests&quot;,
+      &quot;count&quot;: 0,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;server&quot;,
+      &quot;test&quot;: &quot;server/tests&quot;,
+      &quot;count&quot;: 0,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;backends/neuron&quot;,
+      &quot;test&quot;: &quot;backends/neuron/tests&quot;,
+      &quot;count&quot;: 0,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;integration-tests&quot;,
+      &quot;tests&quot;: &quot;端到端 API/推理测试脚手架：用 Docker 启动 TGI（含 Neuron/Gaudi），通过 text_generation 与 OpenAI 兼容客户端检查生成、流式 chat chunk 和响应快照；本次抓取只看到 fixture，没有实际 test 函数，无法按用例计数。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;load_tests&quot;,
+      &quot;tests&quot;: &quot;k6 负载测试与数据集/benchmark 准备脚本，关注吞吐、每 token 延迟和长 prompt；不是 pytest 单元测试，本次抓取中没有可计数测试函数。&quot;
+    }
+  ],
+  &quot;untested&quot;: [
+    &quot;benchmark&quot;
+  ]
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<pre><code class="language-json">[
+  {
+    &quot;idiom&quot;: &quot;plugin&quot;,
+    &quot;location&quot;: &quot;integration-tests/conftest.py:1&quot;,
+    &quot;code&quot;: &quot;pytest_plugins = [\n    \&quot;fixtures.neuron.service\&quot;,\n    \&quot;fixtures.neuron.export_models\&quot;,\n    \&quot;fixtures.gaudi.service\&quot;,\n]&quot;,
+    &quot;orientation&quot;: &quot;把三个 fixture 模块注册为 pytest 插件，让 integration-tests 下的测试不用重复 import 就能拿到 neuron/gaudi 的启动器和模型导出 fixture；它安排的是测试环境装配。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;shared-setup&quot;,
+    &quot;location&quot;: &quot;server/tests/conftest.py:9&quot;,
+    &quot;code&quot;: &quot;@pytest.fixture\ndef default_pb_parameters():\n    return generate_pb2.NextTokenChooserParameters(\n        temperature=1.0,\n        repetition_penalty=1.0,\n        top_k=0,\n        top_p=1.0,\n        typical_p=1.0,\n        do_sample=False,\n    )&quot;,
+    &quot;orientation&quot;: &quot;与插件层不同，这里进入单个用例的公共准备：用 fixture 生成默认的 NextTokenChooserParameters protobuf 对象，服务端单测直接消费它，省掉每个用例重复写 temperature/top_p 的样板。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;factory&quot;,
+    &quot;location&quot;: &quot;backends/neuron/tests/fixtures/model.py:58&quot;,
+    &quot;code&quot;: &quot;def export_model(model_id, export_kwargs, neuron_model_path):\n    export_command = [\n        \&quot;optimum-cli\&quot;,\n        \&quot;export\&quot;,\n        \&quot;neuron\&quot;,\n        \&quot;-m\&quot;,\n        model_id,\n        \&quot;--task\&quot;,\n        \&quot;text-generation\&quot;,\n    ]\n    for kwarg, value in export_kwargs.items():\n        export_command.append(f\&quot;--{kwarg}\&quot;)\n        export_command.append(str(value))\n    export_command.append(neuron_model_path)\n    logger.info(f\&quot;Exporting {model_id} with {export_kwargs}\&quot;)\n    try:\n        subprocess.run(export_command, check=True)\n    except subprocess.CalledProcessError as e:\n        raise ValueError(f\&quot;Failed to export model: {e}\&quot;)&quot;,
+    &quot;orientation&quot;: &quot;再往下是测试数据本身：接收模型 id 和导出参数，拼出 optimum-cli export neuron 命令并执行，最后交给测试一个临时目录里的 Neuron 模型路径；它把“准备一个可测模型”封装成工厂。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;integration&quot;,
+    &quot;location&quot;: &quot;integration-tests/fixtures/gaudi/service.py:85&quot;,
+    &quot;code&quot;: &quot;    async def health(self, timeout: int = 60):\n        assert timeout &gt; 0\n        start_time = time.time()\n        logger.info(f\&quot;Starting health check with timeout of {timeout}s\&quot;)\n\n        for attempt in range(timeout):\n            if not self._inner_health():\n                logger.error(\&quot;Launcher crashed during health check\&quot;)\n                raise RuntimeError(\&quot;Launcher crashed\&quot;)\n\n            try:\n                await self.client.text_generation(\&quot;test\&quot;, max_new_tokens=1)\n                elapsed = time.time() - start_time\n                logger.info(f\&quot;Health check passed after {elapsed:.1f}s\&quot;)\n                return\n            except (ClientConnectorError, ClientOSError, ServerDisconnectedError) as e:\n                if attempt == timeout - 1:\n                    logger.error(f\&quot;Health check failed after {timeout}s: {str(e)}\&quot;)\n                    raise RuntimeError(f\&quot;Health check failed: {str(e)}\&quot;)\n                if attempt % 10 == 0 and attempt != 0:  # Only log every 10th attempt\n                    logger.debug(\n                        f\&quot;Connection attempt {attempt}/{timeout} failed: {str(e)}\&quot;\n                    )\n                time.sleep(1)\n            except Exception as e:\n                logger.error(f\&quot;Unexpected error during health check: {str(e)}\&quot;)\n                # Get full traceback for debugging\n                import traceback\n\n                logger.error(f\&quot;Full traceback:\\n{traceback.format_exc()}\&quot;)\n                raise&quot;,
+    &quot;orientation&quot;: &quot;模型准备好后，容器集成测试先要等真实服务可用：轮询容器状态，再调用 text_generation 发一个 token 的请求，超时或崩溃就抛错；这把“服务真的起来了”变成可等待的前置断言。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;end-to-end&quot;,
+    &quot;location&quot;: &quot;load_tests/common.js:67&quot;,
+    &quot;code&quot;: &quot;export default function run() {\n    const headers = { 'Content-Type': 'application/json' };\n    const query = shareGPT[scenario.iterationInTest % shareGPT.length];\n    const payload = JSON.stringify(generate_payload(query, max_new_tokens));\n    const res = http.post(`http://${host}/v1/chat/completions`, payload, {\n        headers,\n    });\n    if (res.status &gt;= 400 &amp;&amp; res.status &lt; 500) {\n        return;\n    }\n\n\n    check(res, {\n        'Post status is 200': (res) =&gt; res.status === 200,\n    });\n    const duration = res.timings.duration;\n\n    if (res.status === 200) {\n        const body = res.json();\n        const completion_tokens = body.usage.completion_tokens;\n        const latency_ms_per_token = duration / completion_tokens;\n        timePerToken.add(latency_ms_per_token);\n        const prompt_tokens = body.usage.prompt_tokens;\n        input_tokens.add(prompt_tokens);\n        new_tokens.add(completion_tokens);\n        tokens.add(completion_tokens + prompt_tokens);\n    }\n}&quot;,
+    &quot;orientation&quot;: &quot;最后是端到端负载测试：用 k6 向本地 TGI 的 /v1/chat/completions 发真实聊天请求，检查 HTTP 200，并从 usage 里记录 token 与延迟指标；它像用户一样驱动整个生成链路。&quot;
+  }
+]
+</code></pre>
+
+</body>
+</html>

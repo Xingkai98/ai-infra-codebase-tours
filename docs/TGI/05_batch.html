@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Batch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 5: Batch</h1>
+<p>想象这样一个周五下午：推理服务上只有两个用户。</p>
+<p>用户 A 贴进来 500 字的 prompt，要模型补全 100 个 token；用户 B 只写了 20 字，但想要 200 个 token 的输出。</p>
+<p>如果 GPU 一次只算一个请求，A 的 Prefill 要算 500 个 token 的 forward，B 的 20 个 token prefill 得排队等 A 算完 —— 两个明明可以并进同一个 kernel、同一块显存的 matmul 被拆成了两次串行执行。GPU 的一次 forward 时间几乎不随 batch size 线性增长（在小 batch 区间是算力没吃满），因此你相当于把 90% 的算力白扔了。</p>
+<p><strong>Batch 就是为了解决这个问题而生的：在一次 forward 里打包多个请求一起算。</strong></p>
+<p>它的形状像一辆班车——Queue（见 <a href="04_queue.html">Queue</a>）是候车厅，Batch 是把若干乘客塞进同一节车厢、一脚油门出发。这一章我们拆开这辆班车，看看它从 Rust 到 Python 一路带着什么行李、在哪个站点上下客、出了事故怎么整辆报废。</p>
+<h2>班车上的每个座位：proto 里的 Batch</h2>
+<p>班车到底长什么样？答案在 <code>proto/v3/generate.proto</code> 的 <code>message Batch</code>（约 <code>proto/v3/generate.proto:150</code>，待核）：</p>
+<pre><code class="language-protobuf">message Batch {
+  uint64 id = 1;              // 班次号
+  repeated Request requests = 2;  // 乘客名单
+  uint32 size = 3;            // == len(requests)
+  uint32 max_tokens = 4;      // 这趟车最多会长到多少 token
+  uint32 max_blocks = 5;      // Paged Attention 最多用几个 block
+}
+</code></pre>
+<p>五个字段各司其职：</p>
+<ul>
+<li><strong><code>id</code></strong> 是班次号，由 Queue 里的 <code>next_batch_id</code> 自增产生（<code>backends/v3/src/queue.rs</code>，<code>State::next_batch</code> 末尾）。</li>
+<li><strong><code>requests</code></strong> 是每个乘客的完整档案：<code>Request</code>（<code>proto/v3/generate.proto:119</code>）里装着 <code>id</code>、<code>inputs</code>、<code>blocks</code>、<code>slots</code>、<code>cache_len</code>、<code>chunk_len</code>、采样参数等等。你会在下一节看到 Queue 怎么把这些字段填满。</li>
+<li><strong><code>size</code></strong> 就是 <code>requests.len()</code>，Python 端用它做 assert 和分片。</li>
+<li><strong><code>max_tokens</code></strong> 是<strong>这辆班车整个生命周期的 KV cache 上界</strong>——不是本次 forward 的 token 数，而是&quot;输入长度 + 最大新生成 token + 投机解码的 speculate&quot;三者之和。因为 Paged Attention 是按需分配的块，你得先知道最多要预留多少。</li>
+<li><strong><code>max_blocks</code></strong> 是这一批请求合计需要占用的 block 数量上界，方便 Python 侧提前切分 Paged Attention 缓存。</li>
+</ul>
+<p>注意：<strong>这里的 <code>Batch</code> 只描述 Prefill</strong>。它不是 Decode 用的东西。</p>
+<h2>为什么还有 CachedBatch：班车的瘦身版</h2>
+<p>Decode 阶段每步只需要&quot;再来一个 token&quot;，如果每次都把整份 <code>Request</code>（包含 inputs 字符串、采样参数、blocks 列表）从 Rust 传过去，那就成了每 10 毫秒寄 500 字的一封信。</p>
+<p>所以 Decode 用一个瘦身版：</p>
+<pre><code class="language-protobuf">message CachedBatch {
+  uint64 id = 1;
+  repeated uint64 request_ids = 2;  // 只留 ID
+  uint32 size = 3;
+  uint32 max_tokens = 4;
+  uint32 current_tokens = 5;        // 本次 forward 要处理多少 token
+}
+</code></pre>
+<p><code>CachedBatch</code> 和 <code>Batch</code> 的本质区别是它不再携带每个请求的细节，因为 Python 侧已经缓存了完整的 batch 状态（KV cache 已经挂在对应的 block 上），它只要知道&quot;这一批的 id 是几、还有哪些请求活着、这一步需要挪多少 token&quot;。</p>
+<p>在 <code>backends/v3/src/queue.rs</code> 里，<code>Batch</code> 构造完之后，会立刻把每个 <code>Request</code> 放进 <code>batch_requests</code>，同时把对应 entry 的 <code>block_allocation</code> 记下来。一份完整的 <code>Batch</code> 通过 <code>prefill</code> RPC 送给 Python；Python 返回的 <code>PrefillResponse.batch</code> 字段就是一个 <code>CachedBatch</code>，从此一路用到这个 batch 死亡。</p>
+<h2>三个 Batch，一台戏</h2>
+<p>代码里其实有<strong>三个</strong>不同语言/不同阶段的 Batch 概念，拎清楚这三个你才不会看晕：</p>
+<table>
+<thead>
+<tr>
+<th>名字</th>
+<th>语言</th>
+<th>场景</th>
+<th>位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Batch</code></td>
+<td>Rust → Python</td>
+<td>Prefill 前的完整打包</td>
+<td><code>proto/v3/generate.proto:150</code>（待核）</td>
+</tr>
+<tr>
+<td><code>CachedBatch</code></td>
+<td>Python → Rust → Python</td>
+<td>Decode 用的瘦身版</td>
+<td><code>proto/v3/generate.proto:170</code>（待核）</td>
+</tr>
+<tr>
+<td><code>Batch</code>（Python 抽象类）</td>
+<td>Python</td>
+<td>模型内部真正处理的对象</td>
+<td><code>server/text_generation_server/models/types.py</code></td>
+</tr>
+</tbody>
+</table>
+<p>Python 那个 <code>Batch</code> 抽象类承担了&quot;从 proto 反序列化 / 序列化回 proto / 拆分 / 合并&quot;四件事：</p>
+<pre><code class="language-python">class Batch(ABC):
+    @abstractmethod
+    def to_pb(self) -&gt; generate_pb2.CachedBatch: ...
+    @classmethod
+    @abstractmethod
+    def from_pb(cls, pb, tokenizer, dtype, device) -&gt; &quot;Batch&quot;: ...
+    @abstractmethod
+    def filter(self, request_ids: List[int]) -&gt; &quot;Batch&quot;: ...
+    @classmethod
+    @abstractmethod
+    def concatenate(cls, batches: List[&quot;Batch&quot;]) -&gt; &quot;Batch&quot;: ...
+</code></pre>
+<p>这是 <code>server/text_generation_server/models/types.py</code> 里的原样骨架。<strong>为什么抽象？</strong> 因为不同的模型有不同的 batch 布局——<code>CausalLMBatch</code> 只关心下一个 token、<code>IdeficsCausalLMBatch</code> 多了图像张量、<code>Seq2SeqLMBatch</code> 还把 encoder 输出也塞进去。抽象类只规定协议，具体怎么排布是每个模型自己的事。</p>
+<h2>班车是怎么拼起来的</h2>
+<p>现在跟着 <code>Queue::State::next_batch</code> 走一遍拼车过程（<code>backends/v3/src/queue.rs</code>，<code>State::next_batch</code>）。这是一个 <code>while</code> 循环，队首的 entry 一个个上：</p>
+<pre><code class="language-rust">'entry_loop: while let Some((id, entry)) = self.entries.pop_front() {
+    if entry.response_tx.is_closed() {
+        continue;  // 乘客已经下车了（客户端断开），跳过
+    }
+    let block_allocation = match &amp;self.block_allocator {
+        None =&gt; { /* 需要 padding 的模型：按 max_input_length 算预算 */ }
+        Some(block_allocator) =&gt; { /* Paged Attention 模型：调 allocator */ }
+    };
+    batch.push((id, entry, block_allocation, None));
+    if Some(batch.len()) == max_size { break; }
+}
+</code></pre>
+<p>三件关键的事在这里发生：</p>
+<ol>
+<li><strong>跳过已断线的 entry</strong>：<code>response_tx.is_closed()</code> 是检查客户端连接是否还活着。Rust 的 channel 一旦对端 drop，<code>is_closed()</code> 就是 <code>true</code>。</li>
+<li><strong>分配 block</strong>：<code>block_allocator.allocate(tokens, input_ids)</code> 是 Rust ↔ Python 都关心的块；如果 <code>prefix_caching</code> 打开，<code>input_ids</code> 会被当作 radix tree 的 key 去查能否复用前缀，命中的部分直接把 <code>prefix_len</code> 填进 <code>BlockAllocation</code>。</li>
+<li><strong>检查是否超预算</strong>：一旦某个 entry 的分配超出了当前 batch 的 token 预算，就把它 <code>push_front</code> 塞回队头，<code>break</code> 出循环。这样&quot;下一个 batch&quot;从它开始，不会饿死任何一个请求。</li>
+</ol>
+<p>循环出来后，构造 <code>Batch</code>：</p>
+<pre><code class="language-rust">let batch = Batch {
+    id: self.next_batch_id,
+    requests: batch_requests,
+    size,
+    max_tokens: (prefill_tokens + decode_tokens),
+    max_blocks,
+};
+self.next_batch_id += 1;
+</code></pre>
+<p><code>max_tokens</code> 是 <code>prefill_tokens + decode_tokens</code>——注意这里的<strong>语义是&quot;这辆班车整个生命周期需要的 KV slot 上界&quot;，不是&quot;这次 prefill 要算几个 token&quot;</strong>。<code>prefill_tokens</code> 是这一步真正 forward 的 token 数（受 <code>prefill_token_budget</code> 限制），<code>decode_tokens</code> 是这批所有成员未来可能生成的 token 总和（受 <code>token_budget</code> 限制）。两者一起进 <code>max_tokens</code> 是因为 KV cache 要为整个生命周期预留空间。</p>
+<h2>班车不能超载：两道预算</h2>
+<p><code>State::next_batch</code> 有两个 budget 参数，来自 <code>BackendV3::new</code> 的构造参数（<code>backends/v3/src/backend.rs</code>）：</p>
+<ul>
+<li><strong><code>prefill_token_budget</code></strong>：单次 Prefill 允许处理多少输入 token。对应启动参数 <code>--max-batch-prefill-tokens</code>，默认 4096（<code>backends/v3/src/main.rs</code>）。</li>
+<li><strong><code>token_budget</code></strong>：整个 batch 的 KV cache 总容量。对应启动参数 <code>--max-batch-total-tokens</code>。</li>
+</ul>
+<p>在 Paged Attention 模型里，它们是这么被消耗的：</p>
+<pre><code class="language-rust">let tokens = entry.request.input_length
+    + entry.request.stopping_parameters.max_new_tokens
+    + self.speculate
+    - 1;
+let block_allocation = match block_allocator.allocate(tokens, input_ids).await {
+    None =&gt; { /* over budget，塞回队头 */ }
+    Some(a) =&gt; a,
+};
+</code></pre>
+<p><code>tokens</code> 的语义是&quot;这个请求从 Prefill 到最终生成完，最多会占多少个 KV slot&quot;。<code>speculate</code> 是投机解码的额外预留（<code>- 1</code> 是因为第一个 token 是 prefill 已经算出来的）。如果 <code>allocate</code> 返回 <code>None</code>，说明块池子不够了，这个请求请回队头等下一轮。</p>
+<p><strong>注意：这是一次 try-allocate，不是阻塞等待。</strong> 如果分配的块后续被撤销（filter 掉请求），<code>BlockAllocation</code> 的 <code>Drop</code> 实现（<code>backends/v3/src/block_allocator.rs</code>）会自动 <code>free</code> 那块内存。Rust 的 RAII 在这里代替了显式释放。</p>
+<p>另一个细节是 <strong><code>requires_padding</code> 分支</strong>。如果模型不支持 Paged Attention（比如某些旧版 flash attention 路径），<code>BlockAllocator</code> 根本不存在，<code>prefill_tokens</code> 是按&quot;当前 batch 最大输入长度 × batch size&quot; 估算的，因为 Python 端会把这些序列 pad 到等长。这就是为什么 <code>backends/v3/src/main.rs</code> 里对 <code>max_batch_prefill_tokens</code> 有一大段 <code>ArgumentValidation</code>。</p>
+<h2>半路上还能拼车：Prefill Chunking</h2>
+<p>上面说&quot;队列循环一旦超预算就 break&quot;——这意味着<strong>新来的请求只能等旧 batch 全跑完才能上桌</strong>。这在长对话场景下会造成明显的队头阻塞：一个已经在 decode 的大 batch 可能还要跑几十步，新来的用户就干等。</p>
+<p>对于支持 chunking 的模型（<code>support_chunking</code> 为 <code>true</code>，见 <code>InfoResponse.support_chunking</code>），TGI 允许<strong>把一个新请求的 prefill 拆成多段，硬塞进正在跑的 decode batch 里</strong>：</p>
+<pre><code class="language-rust">if prefill_tokens + postfix_len &gt; prefill_token_budget {
+    if self.support_chunking {
+        let chunk_len = prefill_token_budget.saturating_sub(prefill_tokens);
+        if chunk_len &gt; 0 {
+            batch.push((id, entry, Some(block_allocation), Some(chunk_len)));
+        }
+    }
+}
+</code></pre>
+<p>上面这段在 <code>State::next_batch</code> 里（<code>backends/v3/src/queue.rs</code>）。<code>chunk_len</code> 被塞进 <code>Request.chunk_len</code>（<code>proto/v3/generate.proto</code> 第 14 个字段），Python 端的 <code>Batch.from_pb</code> 看到 <code>chunk_len</code> 就只 prefill 这一段，剩下的下次接着来。</p>
+<p>对应地，在 <code>BackendV3</code> 的 <code>batching_task</code> 里，chunking 模式下的 <code>min_size</code>/<code>max_size</code> 会被禁用（因为 chunk 可以精确对齐预算）：</p>
+<pre><code class="language-rust">let prefill_token_budget = max_batch_prefill_tokens.saturating_sub(current_tokens);
+(min_size, max_size, prefill_token_budget) = (None, None, ...);
+</code></pre>
+<p>也就是说，<strong>chunking 用&quot;精确塞满&quot;替代了&quot;等够一批再发&quot;</strong>——这是吞吐上的巨大改进，代价是 Python 端要维护&quot;半成品 batch&quot;并支持 <code>concatenate</code>。</p>
+<h2>Batch 的旅程：Rust → Python → Rust</h2>
+<p>有了 Batch 之后，整个推理主循环长这样（mermaid 图里只画核心路径）：</p>
+<pre class="mermaid">sequenceDiagram
+    participant R as Rust Batcher
+    participant P as Python Service
+    participant C as Python Cache
+
+    R->>R: Pop entries and build Batch
+    R->>P: Prefill with Batch
+    P->>C: Save CachedBatch by id
+    P->>R: CachedBatch and generations
+    R->>R: Drop finished request ids
+    R->>P: Decode with CachedBatch list
+    P->>C: Pop batch and concatenate
+    P->>R: Next CachedBatch
+    R->>P: FilterBatch with kept ids
+    P->>R: Shrunk CachedBatch
+</pre>
+<p>在 <code>batching_task</code>（<code>backends/v3/src/backend.rs</code>）里，这段被写成一个很直白的 <code>while let Some(batch) = cached_batch</code> 循环：</p>
+<pre><code class="language-rust">let mut cached_batch = prefill(&amp;mut client, batch, None, &amp;mut entries).await;
+while let Some(batch) = cached_batch {
+    let mut batches = vec![batch];
+    // ... 尝试 next_batch 融合新批次 ...
+    cached_batch = decode(&amp;mut client, batches, &amp;mut entries).await;
+}
+</code></pre>
+<p><strong>这里有个非常关键的设计</strong>：<code>cached_batch</code> 的&quot;存在与否&quot;就是这个班车是否还活着。<code>prefill</code> 返回 <code>Some</code> → 车上有活人；<code>decode</code> 返回 <code>None</code> → 全部乘客下车，班车报废，<code>while</code> 循环退出，回到最外层等下一个 <code>next_batch</code>。</p>
+<p>Python 端怎么处理？<code>TextGenerationService.Prefill</code>（<code>server/text_generation_server/server.py</code>）核心三行：</p>
+<pre><code class="language-python">batch = self.model.batch_type.from_pb(
+    request.batch, self.model.tokenizer, self.model.dtype, self.model.device
+)
+generations, next_batch, timings = self.model.generate_token(batch)
+self.cache.set(next_batch)
+</code></pre>
+<ul>
+<li><code>from_pb</code> 把 proto 里的 <code>Batch</code> 解析成模型专属的 Python batch 对象（会用到 <code>blocks</code>、<code>slots</code>、<code>cache_len</code> 去定位 KV cache 的物理地址）。</li>
+<li><code>generate_token</code> 跑一次 forward（如果模型支持 speculative decoding 可能有额外的 draft head）。</li>
+<li><code>self.cache.set(next_batch)</code> 把&quot;车上还活着的乘客 + 他们的 KV cache 位置&quot;登记到 cache 里，key 就是 batch id。</li>
+</ul>
+<p><strong>注意 Python 侧的 <code>Cache</code> 是一个 <code>int → Batch</code> 的字典</strong>（<code>server/text_generation_server/cache.py</code>）。这个字典的 key 就是 <code>Batch.id</code>，value 是模型特有的 batch 对象（带着张量引用）。Rust 下次 <code>Decode</code> 请求过来时，会带着一个 <code>CachedBatch.id</code> 列表，Python 按 ID 从字典里 <code>pop</code> 出来。</p>
+<p><code>Decode</code> 处理多个 batch 时还有一步 <code>concatenate</code>：</p>
+<pre><code class="language-python">if len(batches) &gt; 1:
+    batch = self.model.batch_type.concatenate(batches)
+else:
+    batch = batches[0]
+</code></pre>
+<p>为什么会有多个 batch？因为 Rust 侧可能在 decode 循环里<strong>新开了一个 prefill 小班车</strong>，于是同时有两辆班车在跑；Python 需要把它们合并成一个 forward（这就是 <a href="04_queue.html">Queue</a> 里讲的&quot;batch concat&quot;）。合并发生在张量层，需要模型实现 <code>concatenate</code> 类方法——不同模型的布局不同，这就是抽象类存在的意义。</p>
+<h2>乘客下车与整辆车抛锚</h2>
+<p>一个请求什么时候会&quot;到站&quot;？Python 侧的 <code>finish_reason</code> 有三种（<code>proto/v3/generate.proto</code> 的 <code>FinishReason</code>）：<code>FINISH_REASON_LENGTH</code>（生成了 max_new_tokens）、<code>FINISH_REASON_EOS_TOKEN</code>（遇到 EOS）、<code>FINISH_REASON_STOP_SEQUENCE</code>（撞上停止词）。一旦某个请求 finish，Rust 侧要立刻：</p>
+<ol>
+<li>把这个请求的已生成内容通过 SSE 流推回给客户端（<code>send_responses</code>，<code>backends/v3/src/backend.rs</code>）；</li>
+<li>从当前 batch 的 <code>entries</code> 字典里删掉它；</li>
+<li><strong>让 Python 也把它从 cache 里删掉</strong>，并清掉对应的 KV cache blocks（这就是 <code>FilterBatch</code> RPC 干的事情）。</li>
+</ol>
+<p><code>filter_batch</code> 函数（<code>backends/v3/src/backend.rs</code>）写得非常克制：</p>
+<pre><code class="language-rust">batch.request_ids.retain(|id| entries.contains_key(id));
+if batch.request_ids.is_empty() {
+    client.clear_cache(Some(id)).await.unwrap();
+    None
+} else {
+    client.filter_batch(id, batch.request_ids).await.unwrap()
+}
+</code></pre>
+<ul>
+<li><strong>全部下完</strong> → <code>clear_cache(Some(batch_id))</code>，Python 把整个 batch 从 cache 里 <code>delete</code>，班车报废，返回 <code>None</code>，<code>while</code> 循环退出。</li>
+<li><strong>还剩几个</strong> → <code>filter_batch(batch_id, kept_ids)</code>，Python 从 cache <code>pop</code> 出 batch，调 <code>batch.filter(request_ids)</code> 裁掉退出的那些 token 和 block，再 <code>set</code> 回去，把新的 <code>CachedBatch</code> 返回给 Rust。</li>
+</ul>
+<p>注意最后这个 <code>.unwrap()</code>：<strong>如果 FilterBatch 失败，整个进程 panic</strong>。这不是疏忽——如果 Rust 侧已经认为某几个请求下车了，但 Python 侧 block 没释放，后面的 <code>allocate</code> 会一直失败，整个服务逐渐腐烂。与其带病运行，不如让 orchestrator 重启这个 shard。这是非常&quot;失败快速&quot;（fail-fast）的取舍。</p>
+<p>如果<strong>整批</strong>都抛锚了呢？<code>prefill</code> 和 <code>decode</code> 的错误分支会先 <code>clear_cache(Some(batch_id))</code> 把整批的 Python cache 清空，然后 <code>send_errors(err, entries)</code> 给每个 entry 的 response stream 发一个错误，再让 <code>batching_task</code> 继续下一轮。<strong>一个请求出错会影响整个 batch</strong>——这是 batching 的固有代价（见&quot;设计取舍&quot;）。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么不把 Prefill 和 Decode 用同一个 Batch 概念？</strong>
+因为它们的计算特征和生产者完全相反：Prefill 是 compute-bound（一次 forward 处理几百上千个 token），Decode 是 memory-bound（每次 forward 只处理一个 token，但要扫很长的 KV cache）。用同一份 proto 描述会逼着 Prefill 携带 decode 根本不需要的字段，也逼着 Decode 每步传一遍 inputs 字符串。分离 <code>Batch</code> 和 <code>CachedBatch</code> 让每一次 RPC 只携带该阶段真正需要的东西。</p>
+<p><strong>为什么 batch 状态存在 Python 的 <code>Cache</code> 里，Rust 只持有 ID？</strong>
+因为 batch 的真实状态（张量、KV cache 指针、block table）都在 GPU 上，Python 是唯一能持有它们的地方。Rust 只保留&quot;逻辑状态&quot;（entries 字典、finish 判定），通过 <code>CachedBatch.id</code> 索引回到 Python 里的实体。这带来一个成本：<strong>任何一次 RPC 都需要 cache 命中，如果 cache miss（比如 Python 侧先崩了），请求就彻底失败</strong>——没有重试路径。vLLM 的 continuous batching 也有类似的 cache 依赖。</p>
+<p><strong>为什么 chunking 是可选开关，默认关闭？</strong>
+因为 <code>concatenate</code> 需要模型实现自己的语义：把 prefill 的 partial batch 和 decode 的完整 batch 拼在一起，<strong>只在 <code>flashinfer</code> / <code>flashdecoding</code> / <code>flashdecoding-ipex</code> 等现代 attention 实现下正确</strong>（见 <code>server/text_generation_server/models/model.py</code> 里 <code>support_chunking = support_chunking and PREFILL_CHUNKING</code> 以及 <code>ATTENTION not in [...]</code> 的判断）。老模型的 prefill 逻辑假设&quot;输入的每一个 token 都要过一遍 causal mask&quot;，chunking 会破坏这个假设。</p>
+<p><strong>代价一：一个请求出错拖累整批。</strong> <code>prefill</code> / <code>decode</code> 的错误分支直接把整个 batch 的所有 entry 都标错。这是 batch 内部的 K/V 生命共同体——一错全错，没有&quot;救回未出错的请求&quot;路径。</p>
+<p><strong>代价二：<code>FilterBatch</code> 是额外一次 RPC。</strong> 每有一个请求到站，就要来回一轮 gRPC。在一个 32 个请求都几乎同时到站的 batch 里，这会变成 32 次网络的 ping-pong。TGI 没有做批量 coalesce，所以极短输出场景（比如每个请求只生成 1 个 token）下这块开销肉眼可见。</p>
+<p><strong>代价三：<code>next_batch</code> 是带预算检查的线性扫描。</strong> 队列里有 100 个 entry 时，每次 <code>next_batch</code> 都要从队头扫起直到装不下。这是 O(batch_size) 的无锁操作（在 queue 后台 task 里），但<strong>在用户体感上&quot;最早进来的最慢被放行&quot;</strong>：如果队头一个大 prompt，后面小 prompt 跟着一起等。chunking 能缓解，但不是默认开。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：TGI 为什么要区分 <code>Batch</code> 和 <code>CachedBatch</code>？</strong></p>
+<p>答：因为 Prefill 和 Decode 对&quot;batch 信息量&quot;的需求完全不同。<code>Batch</code> 要携带每个请求的完整输入（inputs 字符串、采样参数、blocks 分配结果），因为 Prefill 要做 tokenize 后的 full forward；<code>CachedBatch</code> 只留 request id、max_tokens、current_tokens，因为 Decode 阶段 Python 侧的 cache 已经保存了完整张量，只需要一个&quot;路线指针&quot;和&quot;本步要挪多少 token&quot;的提示。分离带来的好处是 RPC 负载显著降低（一个 100 请求的 decode step 可能只需要几百字节的 proto），坏处是 Rust 和 Python 之间多了一层 ID 间接寻址，且 cache miss 时无法救回。</p>
+<p>常见坑：以为 <code>CachedBatch</code> 只是 <code>Batch</code> 的裁剪版、可以互换使用。实际上 <code>Batch</code> 的 <code>id</code> 是&quot;下一个 batch 的 id&quot;（自增），而 <code>CachedBatch</code> 的 <code>id</code> 是&quot;这个 batch 从 Prefill 那一刻起就固定下来的身份&quot;，两者的语义、生命周期都不同。</p>
+<p><strong>Q2：<code>max_tokens</code> 和 <code>current_tokens</code> 各自解决什么问题？</strong></p>
+<p>答：<code>max_tokens</code> 是&quot;这辆班车整个生命周期最多会占多少 KV slot&quot;，构成是 <code>prefill_tokens + decode_tokens</code>，用于 Python 侧决定 Paged Attention 的 block table 大小——它是<strong>容量预留</strong>。<code>current_tokens</code> 是&quot;这一趟 decode 要处理多少 token&quot;，通常等于当前 batch 里还活着的请求数（每请求一个 token），用于 Rust 侧在下一轮 <code>next_batch</code> 时从 <code>max_batch_prefill_tokens</code> 里扣掉，从而给&quot;并发插入新 prefill&quot;腾出预算。两者混淆的后果是：用 <code>current_tokens</code> 去判断容量会 over-allocate，用 <code>max_tokens</code> 去判断每一步 token 数会 over-reserve。</p>
+<p>常见坑：以为 <code>max_tokens</code> 就是 <code>max_new_tokens</code> 的和。实际上它还包含 <code>input_length</code>（输入侧的 KV 也要占块）、包含 <code>speculate</code>（投机解码的额外 draft token）、减 1（第一个 token 是 prefill 已经生成的）。</p>
+<p><strong>Q3：<code>FilterBatch</code> 为什么不合并进 <code>Decode</code> 的响应里，非要单独一个 RPC？</strong></p>
+<p>答：因为&quot;谁该下车&quot;这个决策<strong>在 Rust 侧</strong>——Python 只负责 forward，判定 <code>finish_reason</code> 的逻辑在 Rust 的 <code>filter_send_generations</code>（<code>backends/v3/src/backend.rs</code>）。Rust 需要先决定保留哪些 request_id，才能告诉 Python 删哪些。如果把它塞进 <code>Decode</code> 的响应里，就变成 Python 反过来指挥 Rust 保留谁——职责倒置，且 Rust 还没机会把已生成内容推给 SSE 客户端。分离 RPC 的代价是每有一次请求下车就多一次网络往返（32 个请求同批到站会产生 32 次 ping-pong），换来的是&quot;决策权和执行权分离&quot;的清晰性。</p>
+<p>常见坑：以为 <code>FilterBatch</code> 会删除 blocks。实际上它只是&quot;从 batch 的视角剔除 request_id&quot;，Python 侧 <code>batch.filter</code> 内部的实现才会真正 <code>block_allocator.free</code> 掉那些 blocks（<code>backends/v3/src/block_allocator.rs</code> 里 <code>BlockAllocation::drop</code> 的触发点）。</p>
+<p><strong>Q4：Prefill Chunking 要解决什么问题？</strong></p>
+<p>答：解决&quot;新请求的 prefill 无法插入正在 decode 的长 batch&quot;造成的队头阻塞。默认模式下，如果当前 batch 已经在 decode，<code>next_batch</code> 拿到的 <code>token_budget</code> 可能已经被预占满，新请求只能等到当前 batch 完全跑完。对于长输出场景（max_new_tokens=1000），新请求可能要等几十秒。chunking 允许把新请求的 prefill 切成若干段（<code>chunk_len</code>），每段精准对齐当前可用的 <code>prefill_token_budget</code>（= <code>max_batch_prefill_tokens - current_tokens</code>），从而在 decode 步之间持续 onboarding 新请求。代价是 Python 侧必须实现 <code>concatenate</code>，并且 attention 实现要支持把&quot;半截 prefill + 完整 decode&quot;混在一个 forward 里——只有 flashinfer / flashdecoding 这条路走得通。</p>
+<p>常见坑：以为开了 <code>support_chunking</code> 就一定启用。实际上 <code>server/text_generation_server/models/model.py</code> 会检查 <code>PREFILL_CHUNKING</code> 环境变量、<code>ATTENTION</code> 类型（只支持 <code>flashinfer</code> / <code>flashdecoding</code> / <code>flashdecoding-ipex</code>），并且 <code>speculate != 0</code> 时会强制关闭（&quot;Prefill chunking does not support speculation yet&quot;）。</p>
+<p><strong>Q5：为什么一个请求出错要整批丢弃？不能只干掉这一个？</strong></p>
+<p>答：因为 KV cache blocks 是按 batch 分配的——这个 batch 里所有请求共享同一次 matmul、同一次 attention，Python 侧一旦 <code>generate_token</code> 抛异，整个张量状态都不可信了（你不知道异常发生在第几层、哪些 block 已经被写过）。局部回滚在 GPU 上的实现成本极高，且无法保证剩下的请求还能正确 decode。所以 TGI 的做法是 <code>clear_cache(Some(batch_id))</code> 清掉整批的 Python cache，向所有 entry 发错误，让客户端自己重试。这是**&quot;batch 内生命同体&quot;**的直接后果——这也是为什么生产环境建议开 <code>best_of</code> 检测 + 快速重试，而不是指望单请求容错。</p>
+<p>常见坑：以为 <code>filter_batch</code> 会做局部容错。它只处理&quot;请求成功完成&quot;的路径，不处理&quot;请求异常&quot;的路径；异常路径走的是 <code>prefill</code>/<code>decode</code> 错误分支里的整批 <code>clear_cache</code>。</p>
+<h2>下一章</h2>
+<p>现在你知道 Batch 是怎么被 Rust 打包、被 Python 消费、被 filter 拆分、被 chunking 拼接的了。但还落下了一个最核心的东西没讲：<strong>Python 端 <code>generate_token</code> 到底拿着这个 Batch 做了什么？</strong></p>
+<p>那背后是模型本身——attention 怎么用 <code>blocks</code> 和 <code>slots</code> 去找 KV cache，forward 怎么被切分成 prefill 和 decode 两条完全不同的路径。这就是下一章 <a href="06_model.html">Model</a> 要讲的故事。</p>
+<nav class="bottom"><span><a href="04_queue.html">← Queue</a></span><span><a href="06_model.html">Model →</a></span></nav>
+</body>
+</html>

@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异步队列、后台任务与事件 — TGI</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>异步队列、后台任务与事件 — TGI</h1>
+<blockquote>
+<p>Lens：<code>ch11-queues-jobs-events</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（benchmark/src/event.rs, integration-tests/models/test_chat_stream_options.py, backends/v2/src/queue.rs, backends/v3/src/queue.rs, integration-tests/models/<strong>snapshots</strong>/test_completion_prompts/test_flash_llama_completion_many_prompts_stream.json, integration-tests/models/<strong>snapshots</strong>/test_completion_prompts/test_flash_llama_completion_stream_usage.json, integration-tests/models/<strong>snapshots</strong>/test_flash_qwen2_5_vl/test_flash_qwen2_5_vl_simple_streaming.json, integration-tests/models/<strong>snapshots</strong>/test_flash_qwen2_vl/test_flash_qwen2_vl_simple_streaming.json…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the async architecture</h2>
+<p><strong>单一写者队列 actor 框住整层。</strong> 这个代码库把请求准入、批选择、预算判断都收进一个由 Tokio <code>mpsc</code> 驱动的后台 <code>queue_task</code>，外面只暴露 <code>Queue</code> 的发送端；<code>append</code> 是发一个命令，<code>next_batch</code> 再用 <code>oneshot</code> 要回一个批次，于是共享状态不需要加锁。不同寻常的是它没有用外部消息队列，而是把“排队 + 组 batch + v3 里的异步 block 分配”放在同一进程、同一条命令流里，并用无界通道和 tracing span 把请求生命周期串起来。</p>
+<p><strong>Background jobs — 单写者批处理队列（Tokio mpsc + oneshot）。</strong> 后台任务 lane 负责把用户请求排进队列，并在 token 预算内拼成下一个推理 batch，这直接决定吞吐和首 token 延迟。请求线程调用 <code>Queue::append</code>，把 <code>Entry</code> 包成 <code>QueueCommand::Append</code> 丢进 <code>mpsc::unbounded_channel</code>；调度端调用 <code>next_batch</code> 时再发 <code>QueueCommand::NextBatch</code>，并通过 <code>oneshot</code> 等待回包。<code>queue_task</code> 是唯一持有 <code>State.entries</code> 的写者，它顺序处理命令，所以 <code>VecDeque</code>、<code>next_id</code>、<code>next_batch_id</code> 和指标更新都不需要互斥锁。教科书替代方案是用 Redis/RabbitMQ 之类的外部队列加独立 worker，或者用 <code>Mutex&lt;VecDeque&gt;</code> 让请求线程自己抢锁。这里没走外部队列，是为了避免每条请求的序列化/反序列化和网络跳转，因为组 batch 需要立刻看到全局队列长度、token budget 和当前 capacity。v3 还把 <code>BlockAllocator::allocate().await</code> 放在 <code>next_batch</code> 里，让内存块不足时能把 entry 放回队首而不是阻塞整个队列。这种设计用无界通道换低延迟，代价是生产者过快时内存会先涨，需要指标和外部限流兜底。Files: <code>backends/v2/src/queue.rs</code>, <code>backends/v3/src/queue.rs</code>.</p>
+<p><strong>Scheduled tasks (cron) — 无 cron，由帧预算定时循环占位。</strong> 从由请求触发的后台批处理切到由时钟触发的循环，这个 lane 在代码里没有 cron 守护进程，只有 benchmark 的帧定时器。它每帧按 <code>fps</code> 算出一个 frame budget，先 sleep 到下一帧，再 poll 终端事件，超时则发一个 <code>Event::Tick</code>，用户看到的是 TUI 不会忙等、按键和 resize 能及时进入事件流。实现用 <code>tokio::select!</code> 同时等 <code>event_loop</code> 和 <code>broadcast::Receiver&lt;()&gt;</code>，关闭信号一到就取消循环，<code>mpsc::Sender&lt;Event&gt;</code> 把 <code>Key</code>/<code>Resize</code>/<code>Tick</code> 送给应用，<code>_shutdown_guard_sender</code> 用来在任务结束时释放守卫。教科书替代方案是 <code>tokio::time::interval</code> 或真正 OS cron/调度器，但这里需要把 crossterm 的非阻塞 poll 和帧预算放在同一个循环里，还要能优雅取消。它没有用 cron 表达式，因为这不是分钟级后台维护，而是交互式 benchmark 的每帧 tick；用 <code>sleep</code> 加 <code>last_frame.elapsed()</code> 可以避免漂移累积。这个 lane 只存在于 benchmark，不在推理服务请求路径上，所以不要把它误解成生产定时任务。Files: <code>benchmark/src/event.rs</code>.</p>
+<p><strong>Outbound webhooks — 空；以 v3 异步 BlockAllocator 占位。</strong> 从每个进程自己的时钟再换到对外通知方向：这个代码库没有 outbound webhook，所以按规则用最重且不归其他 lane 的异步子系统 <code>BlockAllocator</code> 占位。它发生在 batching 任务把 entry 放进 batch 之前：<code>State::next_batch</code> 根据 <code>input_length + max_new_tokens + speculate - 1</code> 向 <code>BlockAllocator</code> 申请 KV cache block，若没有足够空闲块就把请求放回队首并停止本轮组 batch。工具是 v3 的可选 <code>BlockAllocator</code> 和前缀缓存 radix tree；有 <code>prefix_caching</code> 时它会尝试复用匹配前缀，用户要 prefill logprobs 时则故意不传 <code>input_ids</code> 以禁用复用。教科书替代方案是启动时预分配固定 KV cache 槽位，或用同步 allocator 加锁管理空闲块。这里选异步 <code>allocate().await</code>，是因为 Paged Attention 需要按块动态分配，并且分配失败要作为“本 batch 满”的信号，而不是 panic 或阻塞整个进程。把它放在 <code>queue_task</code> 里面而不是拆成独立服务，减少了跨进程一致性成本，但也让 <code>queue_task</code> 承担了内存管理的复杂度。严格说它不是 webhook；这是一个空 lane 的占位，提醒读者本切片没有向第三方发 HTTP 回调的路径。Files: <code>backends/v3/src/queue.rs</code>（v2 没有 block allocator）.</p>
+<p><strong>Real-time connections — 每请求流式响应通道（mpsc）。</strong> 从内存块分配转向客户端的持续输出：这个 lane 是实时连接，具体做法是给每个队列 entry 绑定一条流式响应通道。一旦 batch 被推理运行时处理，<code>Entry.response_tx</code>（<code>mpsc::UnboundedSender&lt;Result&lt;InferStreamResponse, InferError&gt;&gt;</code>）就把 token chunk 或错误逐条推给等待的 <code>Infer</code> 流；客户端不需要等整段生成完才拿到第一个字。队列在组 batch 时还会用 <code>entry.response_tx.is_closed()</code> 过滤掉已断开的请求，避免给已经离开的客户端继续算 token。教科书替代方案是普通 request-response：生成完再一次性返回 JSON，或用独立 WebSocket hub 管连接；这里用 per-request mpsc，是因为推理层天然按 token 产出，通道比中央连接表更直接。集成测试快照显示输出是 <code>chat.completion.chunk</code> 序列，正是这种流式契约的外观证据，而不是队列内部实现。代价是 <code>UnboundedSender</code> 不提供背压，慢客户端可能让缓冲增长；生产上要靠上层限流、超时和取消来兜底。这些文件里看不到 HTTP/SSE 的具体传输，只能确认路由把流式响应接到了这条通道。Files: <code>backends/v2/src/queue.rs</code>, <code>backends/v3/src/queue.rs</code>, <code>integration-tests/models/__snapshots__/test_completion_prompts/test_flash_llama_completion_stream_usage.json</code>, <code>integration-tests/models/__snapshots__/test_tools_llama/test_flash_llama_grammar_tools_choice_stream.json</code>.</p>
+<p><strong>Side-effect cascades — 直接 metrics/tracing，没有事件总线。</strong> 最后从有明确网络目的地的流切到进程内旁路：这个 lane 的触发是 <code>queue_task</code> 处理命令之后的副作用，但代码里没有 <code>order.placed</code> 那种事件总线。<code>append</code> 成功后 <code>metrics::gauge!(&quot;tgi_queue_size&quot;).increment(1.0)</code>，<code>next_batch</code> 后把队列长度 <code>set</code> 回去，丢弃 closed entry 时累加 <code>tgi_request_failure{err=&quot;dropped&quot;}</code>，批大小记 histogram。tracing 用 <code>Span::current()</code>、<code>info_span!(&quot;queued&quot;)</code>、<code>info_span!(&quot;batch&quot;)</code> 和 <code>info_span!(&quot;infer&quot;)</code> 把请求从排队到推理串起来，v3 还用 <code>.instrument(span).await</code> 包住异步的 <code>next_batch</code>。教科书替代方案是进程内 pub/sub 事件发射器或消息总线，让指标、日志、审计、取消等 listener 各自订阅 <code>request.queued</code> / <code>request.batched</code>。这里没上事件总线，是因为当前需要的“级联”只有观测和 dropped 计数，直接调用更便宜，也避免在单写者队列里再维护一套事件顺序。用户看不到这些代码，但队列长度、失败原因和 batch 大小决定了运维能否发现过载和慢客户端。严格说这是空事件的轻量占位；如果未来要加计费、审计或取消级联，才值得把这里升级成真正的 in-process event bus。Files: <code>backends/v2/src/queue.rs</code>, <code>backends/v3/src/queue.rs</code>.</p>
+<pre class="mermaid">flowchart LR
+  subgraph PROC["进程内异步层（Tokio / Rust）"]
+    direction LR
+    REQ["请求入口<br/>append / next_batch"]
+    JOB["背景任务<br/>Queue + queue_task<br/>单写者批处理"]
+    CRON["定时任务<br/>terminal_event_task<br/>帧预算 Tick"]
+    HOOK["出站 webhook<br/>空：BlockAllocator 占位"]
+    RT["实时连接<br/>response_tx<br/>流式 token"]
+    SIDE["副作用级联<br/>metrics + tracing"]
+  end
+
+  CLIENT["客户端"]
+  MODEL["模型运行时 / GPU shards"]
+  METRICS["Metrics / Tracing 后端"]
+  TERM["终端 UI / crossterm"]
+  DB[("数据库<br/>本切片未出现")]
+
+  CLIENT -->|HTTP 请求| REQ
+  REQ -->|Append| JOB
+  REQ -->|NextBatch + oneshot| JOB
+  JOB -->|Batch| MODEL
+  MODEL -->|InferStreamResponse| RT
+  RT -->|chunk / stream| CLIENT
+  JOB -->|allocate blocks| HOOK
+  JOB -->|gauge / counter / histogram| SIDE
+  SIDE -.->|span / metrics| METRICS
+  TERM -->|Key / Resize| CRON
+  CRON -.->|benchmark Event::Tick| REQ
+  DB -.->|未使用| JOB
+</pre>
+<h2>2. Read each background job as a state machine</h2>
+<p>下面只把<strong>自己维护状态的后台作业</strong>当状态机看；<code>integration-tests/models/...</code> 里的 fixture 只是测试启动/健康检查，snapshot 是断言数据，<code>.dockerignore</code> 与作业无关，都跳过。按风险从低到高：终端事件循环 → v2 请求队列 → v3 请求队列。</p>
+<h2>作业 1 — 让 benchmark 的终端界面持续响应输入和刷新帧</h2>
+<p>它服务的是跑 benchmark 的人：终端要能收到按键、窗口大小变化，还要按固定 FPS 产生 <code>Tick</code>，否则界面看起来会卡住。代码在 <code>benchmark/src/event.rs</code>，由 benchmark 启动时 <strong>boot</strong> 阶段 spawn 出来，之后靠内部循环自驱动，不是 cron。<br />
+<strong>状态：</strong> <code>启动 → 轮询运行（发 Key/Resize/Tick）→ 收到 shutdown 后退出</code>；状态少，风险低。<br />
+<strong>失败/恢复：</strong> <code>event::poll/read</code> 用了 <code>expect</code>，终端事件读失败会直接 panic 并杀死任务；发送事件失败被 <code>unwrap_or(())</code> 忽略，所以接收端关掉后任务仍会跑到 shutdown 为止。正常退出靠 <code>broadcast::Receiver&lt;()&gt;</code>，任务结束时 drop <code>_shutdown_guard_sender</code> 给外层一个完成信号。</p>
+<pre><code class="language-rust">tokio::select! {
+    _ = event_loop(fps, event_sender) =&gt; {}
+    _ = shutdown_receiver.recv() =&gt; {}
+}
+
+async fn event_loop(fps: u32, event_sender: mpsc::Sender&lt;Event&gt;) {
+    let per_frame = Duration::from_secs(1) / fps;
+    let mut last_frame = Instant::now();
+    loop {
+        if let Some(sleep) = per_frame.checked_sub(last_frame.elapsed()) {
+            tokio::time::sleep(sleep).await;
+        }
+        if event::poll(Duration::from_secs(0)).expect(&quot;no events available&quot;) {
+            match event::read().expect(&quot;unable to read event&quot;) {
+                event::Event::Key(e) =&gt; event_sender.send(Event::Key(e)).await.unwrap_or(()),
+                event::Event::Resize(_w, _h) =&gt; {
+                    event_sender.send(Event::Resize).await.unwrap_or(())
+                }
+                _ =&gt; (),
+            }
+        }
+        if last_frame.elapsed() &gt;= per_frame {
+            event_sender.send(Event::Tick).await.unwrap_or(());
+            last_frame = Instant::now();
+        }
+    }
+}
+</code></pre>
+<p>这段把“轮询输入 + 发 tick”和“广播关机”放进一个 <code>select!</code>：正常路径跑事件循环，退出路径等 shutdown。</p>
+<h2>作业 2 — 把推理请求按 token 预算合批，装不下就回退队首</h2>
+<p>比上一个只会发事件的循环更危险的是，这个队列任务新增了“请求不能丢”的恢复故事：装不下要回退队首，客户端断开要过滤，批太小要整批放回。对用户来说，它把多个推理请求合成一个 batch，提高 GPU 利用率、控制排队延迟；代码在 <code>backends/v2/src/queue.rs</code>。<code>Queue::new</code> 在 <strong>boot</strong> 时 spawn <code>queue_task</code>，请求处理侧通过 <code>append</code> 以 <strong>inline</strong> 消息投递，批处理循环通过 <code>next_batch</code> 主动拉取并用 <code>oneshot</code> 等结果。<br />
+<strong>状态：</strong> 隐含的 <code>Idle → Append → NextBatch 规划 → OverBudget/TooSmall 回退 → Return batch</code>，中等复杂度。<br />
+<strong>失败/恢复：</strong> 预算超限、<code>min_size</code> 不够、客户端已断开都不是异常，而是塞回队首、过滤或返回 <code>None</code>；真正会“炸”的是 <code>response_sender.send(...).unwrap()</code> / <code>queue_sender.send(...).unwrap()</code> 这类通道发送失败，worker panic 后队列通道关闭，后续生产者也会 panic，恢复基本靠进程重启。</p>
+<pre><code class="language-rust">let (queue_sender, queue_receiver) = mpsc::unbounded_channel();
+tokio::spawn(queue_task(
+    requires_padding, block_size, window_size, speculate, queue_receiver,
+));
+Self { queue_sender }
+
+while let Some(cmd) = receiver.recv().await {
+    match cmd {
+        QueueCommand::Append(entry, span) =&gt; {
+            span.in_scope(|| state.append(*entry));
+            metrics::gauge!(&quot;tgi_queue_size&quot;).increment(1.0);
+        }
+        QueueCommand::NextBatch {
+            min_size, max_size, prefill_token_budget, token_budget,
+            response_sender, span,
+        } =&gt; span.in_scope(|| {
+            let next_batch = state.next_batch(
+                min_size, max_size, prefill_token_budget, token_budget,
+            );
+            response_sender.send(next_batch).unwrap();
+            metrics::gauge!(&quot;tgi_queue_size&quot;).set(state.entries.len() as f64);
+        }),
+    }
+}
+
+// 装不下：放回队首，等下一轮
+if prefill_tokens &gt; prefill_token_budget
+    || (prefill_tokens + decode_tokens + self.speculate) &gt; token_budget
+{
+    self.entries.push_front((id, entry));
+    break;
+}
+</code></pre>
+<p>这段展示 <code>Queue::new</code> spawn worker、worker 串行处理 <code>Append</code>/<code>NextBatch</code>，以及预算不够时把 entry 塞回队首的核心回退。</p>
+<h2>作业 3 — 在 v2 合批之上接入 Paged Attention 块分配和前缀缓存</h2>
+<p>再往前一步，v3 把失败维度从 token 预算扩展到显存块分配：批可能因为拿不到 block 而暂缓，恢复方式是放回队首等块释放。对用户来说，它在同样合批之外尽量复用前缀缓存、按块管理 KV cache，并用 chunking/HPU padding 适配不同后端；代码在 <code>backends/v3/src/queue.rs</code>。触发方式同样是 <code>Queue::new</code> 在 <strong>boot</strong> 时 spawn、<code>append</code> 以 <strong>inline</strong> 消息投递、<code>next_batch</code> 被批处理循环拉取。<br />
+<strong>状态：</strong> <code>Idle → Append → NextBatch → Allocating（await 块分配器）→ PrefixHit/Requeue → Return batch</code>，是这里状态最多、风险最高的作业。<br />
+<strong>失败/恢复：</strong> <code>block_allocator.allocate(...).await</code> 返回 <code>None</code> 不是崩溃，而是把 entry 放回队首并跳出本轮，等后续释放块再试；若整个前缀命中，还会把 <code>prefix_len</code> 减 1 保留至少一个 postfix token。和 v2 一样，<code>send(...).unwrap()</code> 仍是硬失败点；另外 <code>next_batch</code> 变成 async 后，worker 在等待分配器时会串行阻塞其他队列消息。</p>
+<pre><code class="language-rust">let (queue_sender, queue_receiver) = mpsc::unbounded_channel();
+tokio::spawn(queue_task(
+    requires_padding, block_size, prefix_caching, window_size,
+    speculate, max_batch_total_tokens, support_chunking, queue_receiver,
+));
+Self { queue_sender }
+
+QueueCommand::NextBatch { min_size, max_size, prefill_token_budget,
+    token_budget, response_sender, span } =&gt; {
+    let next_batch = state
+        .next_batch(min_size, max_size, prefill_token_budget, token_budget)
+        .instrument(span)
+        .await;
+    response_sender.send(next_batch).unwrap();
+    metrics::gauge!(&quot;tgi_queue_size&quot;).set(state.entries.len() as f64);
+}
+
+// 拿不到显存块：不是丢请求，而是放回队首
+match block_allocator.allocate(tokens, input_ids).await {
+    None =&gt; {
+        tracing::debug!(&quot;Over budget: not enough free blocks&quot;);
+        self.entries.push_front((id, entry));
+        break 'entry_loop;
+    }
+    Some(mut block_allocation) =&gt; {
+        if block_allocation.prefix_len == entry.request.input_length {
+            block_allocation.prefix_len -= 1;
+        }
+        block_allocation
+    }
+}
+</code></pre>
+<p>这段展示 v3 的 worker 要 <code>await state.next_batch(...)</code>，而块分配失败时把 entry 放回队首并跳出本轮批处理。</p>
+<h2>3. Trace one user action across the async lanes it fires</h2>
+<p>我选“在聊天 UI 点击发送，发起一次流式生成请求”作为代表动作。它最中心：一次请求会同时打到 API 入口、queue、batching、inference stream、usage/metrics 几条 lane。爬取文件没有包含 HTTP handler，所以下面把测试 launcher/client 当作进入后端的边界；真实产品里它前面只多一层 Web 点击。</p>
+<ul>
+<li>
+<p><strong>t = +0 ms — 用户/客户端 lane</strong> (<code>integration-tests/models/test_chat_stream_options.py</code> L5–15).<br />
+真实产品里这一步是点击发送后建立流式 HTTP 请求；爬取文件里由测试 launcher 启动模型、<code>chat_client</code> 拿到 client 来触发同样入口。请求进入后端后，后续会走流式分支而不是等完整结果。</p>
+</li>
+<li>
+<p><strong>t = +1 ms — 队列入口 lane</strong> (<code>backends/v3/src/queue.rs</code> L74–82, L225–234).<br />
+请求被包装成 <code>Entry</code> 后，<code>Queue::append</code> 不直接改队列，而是把 <code>QueueCommand::Append</code> 发到 <code>mpsc</code>（多生产者单消费者队列）。后台 <code>queue_task</code> 收到命令后调用 <code>State::append</code>，把 entry 推进 <code>VecDeque</code>，用户请求开始排队。</p>
+</li>
+<li>
+<p><strong>t = +2 ms — 批处理请求 lane</strong> (<code>backends/v3/src/queue.rs</code> L84–114, L117–162).<br />
+batching 循环调用 <code>Queue::next_batch</code>，通过 <code>oneshot</code>（一次性回复通道）等待后台 task 返回结果；<code>queue_task</code> 收到 <code>NextBatch</code> 后串行执行 <code>state.next_batch(...).instrument(span).await</code>。这是把“一个用户请求”和“其他用户请求”拼成同一批的地方。</p>
+</li>
+<li>
+<p><strong>t = +5 ms — 组批/预算 lane</strong> (<code>backends/v3/src/queue.rs</code> L237–285, L287–369).<br />
+<code>State::next_batch</code> 从 <code>VecDeque</code> 弹出 entry，先检查 <code>response_tx.is_closed()</code> 丢掉客户端已断开的请求，再用 <code>prefill_token_budget</code>、<code>token_budget</code> 和 <code>block_allocator.allocate</code> 决定哪些请求能进这个 batch。预算不够就 <code>push_front</code> 放回队列，避免前面的请求被挤掉。</p>
+</li>
+<li>
+<p><strong>t = +10 ms — 推理流 lane</strong> (<code>backends/v3/src/queue.rs</code> L22–37, L141–158).<br />
+每个 <code>Entry</code> 都带一个 <code>response_tx: mpsc::UnboundedSender&lt;Result&lt;InferStreamResponse, InferError&gt;&gt;</code>，推理侧每产生一个 chunk 就 <code>send</code> 回流。客户端因此可以先看到 “Deep”，再看到 “ Learning”，而不是等整段生成完。</p>
+</li>
+<li>
+<p><strong>t = +1 s — 客户端流式渲染 lane</strong> (<code>integration-tests/models/__snapshots__/test_tools_llama/test_flash_llama_grammar_tools_choice_stream.json</code> L1–120).<br />
+快照里 <code>delta.tool_calls[].function.arguments</code> 是一片片到达的，客户端要自己拼接 JSON。这就是“点击后响应已经流回，但完整工具调用还没成型”的中间态。</p>
+</li>
+<li>
+<p><strong>t = +2 s — 完成/usage lane</strong> (<code>integration-tests/models/__snapshots__/test_flash_llama_completion_stream_usage.json</code> L1–120).<br />
+最后一个 <code>choices: []</code> 且 <code>usage</code> 非空的 chunk 表示生成收尾，<code>completion_tokens</code>、<code>prompt_tokens</code> 等用量在这里落定。若后续有计费、审计或指标聚合，它们消费这个收尾信号，而不是阻塞前面的 token 流。</p>
+</li>
+<li>
+<p><strong>t = +N min — 指标/清理 lane</strong> (<code>backends/v3/src/queue.rs</code> L139–158, L281–284).<br />
+<code>queue_task</code> 在 append 时给 <code>tgi_queue_size</code> 加一，在 next_batch 后重设队列长度；被丢弃请求会计入 <code>tgi_request_failure{err=&quot;dropped&quot;}</code>。用户早已拿到回复，系统仍在更新队列水位和失败计数。</p>
+</li>
+</ul>
+<p><strong>What this trace reveals</strong>：这条路径的关键不是某个函数，而是三根通道：<code>mpsc</code> 把队列状态收进单个后台 task 串行化，<code>oneshot</code> 让 batching 调用方等一次结果，<code>response_tx</code> 把推理流单独接回客户端。这样 API 响应、流式 chunk、队列水位和失败计数彼此解耦；用户看到连续 token，后台看到可观测的队列和 batch。代价是所有 append/next_batch 都走同一队列 task，队列 task 的调度延迟会成为隐藏瓶颈。</p>
+<ul>
+<li>
+<p>第一个变体：用户点“停止生成”或直接关掉页面，产品上就是“我不想再等这个回复了”。系统不会立刻从 <code>VecDeque</code> 里找到它删除，而是在组批时用 <code>entry.response_tx.is_closed()</code> 发现接收端已断，跳过这个 entry 并给 <code>tgi_request_failure{err=&quot;dropped&quot;}</code> 加一（<code>backends/v3/src/queue.rs</code> L281–284）。这避免为已经离开的用户继续分配推理预算。</p>
+</li>
+<li>
+<p>换一个触发：用户不是要普通文本，而是要求模型必须调用 <code>get_current_weather</code> 工具。产品上这决定助手返回的是一段可执行工具调用，而不是闲聊文本；流式快照里 <code>delta.tool_calls[].function.arguments</code> 一片片到达，客户端要等 <code>}</code> 才拿到完整 JSON（<code>integration-tests/models/__snapshots__/test_tools_llama/test_flash_llama_grammar_tools_choice_stream.json</code> L1–120）。非流式版本则一次给出完整 <code>tool_calls</code>（同目录 <code>..._nostream.json</code> L1–40）。</p>
+</li>
+<li>
+<p>换一个触发：用户一次提交多条 prompt，并要求全部流式返回。产品上用户会看到多个 <code>index</code> 的回复交错出现，而不是等第一条结束再开始第二条；快照里同一个流里穿插 <code>index: 0..3</code> 的 chunk（<code>integration-tests/models/__snapshots__/test_completion_prompts/test_flash_llama_completion_many_prompts_stream.json</code> L1–120）。对应后端把多个 <code>Entry</code> 放进同一轮 <code>State::next_batch</code>，共享 token 预算。</p>
+</li>
+<li>
+<p>换一个触发：用户不在聊天框点击，而是在 benchmark 的终端界面按键或拖动窗口大小。产品上这是本地 TUI 的即时交互，不是服务端生成请求；<code>terminal_event_task</code> 用 <code>tokio::select!</code> 在事件循环和 shutdown 之间二选一，<code>event_loop</code> 把按键/<code>Resize</code> 通过 <code>mpsc::Sender&lt;Event&gt;</code> 发出，并按 fps 节流补 <code>Tick</code>（<code>benchmark/src/event.rs</code> L17–30, L33–65）。</p>
+</li>
+</ul>
+
+</body>
+</html>

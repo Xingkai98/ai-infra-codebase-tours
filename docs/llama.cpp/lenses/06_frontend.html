@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>前端与交互 — llama.cpp</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>前端与交互 — llama.cpp</h1>
+<blockquote>
+<p>Lens：<code>ch12-frontend</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreview.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItem.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemAudio.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemImage.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemPdf.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemText.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemUnavailable.svelte, ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreviewCurrentItem/ChatAttachmentsPreviewCurrentItemVideo.svelte…）</p>
+</blockquote>
+<h2>1. List every screen in the app</h2>
+<p>以下按聊天主流程列出源码中可见的整屏状态；同一个聊天 URL 下由状态切换的预览模式也按“屏”计算。URL 用 <code>/[id]</code> 表示带会话 id 的聊天路由，源码通过 <code>page.params.id</code> 读取它；错误、删除、空文件等小弹窗属于异常分支，不纳入主路径。聊天屏都是浏览器端渲染的 Svelte 组件树，数据主要来自 <code>serverStore</code>、<code>conversationsStore</code>、<code>chatStore</code> 等客户端 store。</p>
+<p><strong>步骤 1 — 服务/模型加载屏（<code>/</code> 或 <code>/[id]</code>，Svelte 根组件 <code>&lt;ServerLoadingSplash&gt;</code>，由 <code>&lt;ChatScreen&gt;</code> 条件挂载）。</strong> 首次打开应用时，用户先看到一个覆盖聊天区的加载画面，等待后端服务和模型就绪。此时还不能输入消息，页面只是把“正在准备聊天环境”这件事告诉用户。它是浏览器端渲染的等待态，数据来自 <code>serverStore.loading</code>；加载完成后才进入真正的聊天界面。</p>
+<p><strong>步骤 2 — 新会话问候屏（<code>/</code>，Svelte 根组件 <code>&lt;ChatScreen&gt;</code>，内部渲染 <code>&lt;ChatScreenGreeting&gt;</code> 和居中的 <code>&lt;ChatScreenForm&gt;</code>）。</strong> 从加载屏进入后，URL 停在新会话入口，页面多了一个空状态表单：中间是 “Hello there” 和一句开始提示，下面是输入框和上传入口。用户可以直接打字、录音（如果服务支持音频）或上传文件，然后按发送。发送成功后，这个居中表单会收起，页面切换到带会话 id 的消息流。</p>
+<p><strong>步骤 3 — 会话消息屏（<code>/[id]</code>，Svelte 根组件 <code>&lt;ChatScreen&gt;</code>，内部渲染 <code>&lt;ChatMessages&gt;</code> 和底部 <code>&lt;ChatScreenForm&gt;</code>）。</strong> 发送第一条消息后，URL 带上会话 id，页面从空状态换成消息列表：用户消息、正在流式返回的回复、滚动到底部按钮，以及手机端顶部的会话标题和工作目录。用户在这里继续追问、停止生成、上传新附件，或点击消息里的媒体缩略图。它是聊天产品的主工作区，所有后续附件预览都从这个屏上的缩略图打开。</p>
+<p><strong>步骤 4 — 拖放文件覆盖屏（<code>/</code> 或 <code>/[id]</code>，Svelte 根组件 <code>&lt;ChatScreenDragOverlay&gt;</code>）。</strong> 这是一个支线全屏状态：如果用户不是点上传按钮，而是把文件拖到窗口上，页面会盖上一层半透明遮罩，中间写着 “Attach a file / Drop your files here”。松手放下文件会回到聊天屏并开始上传，拖出窗口或取消则回到原来的新会话/会话屏。它不改变 URL，只是把“可以松手了”这个动作反馈放大到整屏。</p>
+<p><strong>步骤 5 — 图片附件预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemImage&gt;</code>）。</strong> 点击消息里的图片缩略图后，同一个 URL 上弹出深色全屏预览：顶部是文件名和大小，中间是尽量大的图片，左右有上一张/下一张，底部有缩略图条。用户可以关闭预览，或在多个附件之间切换。它不离开会话，只是把查看图片这件事放到一个临时覆盖层里。</p>
+<p><strong>步骤 6 — PDF 页面预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemPdf&gt;</code>，<code>pdfViewMode = PAGES</code>）。</strong> 若用户点的是 PDF 缩略图，预览弹窗默认进入页面模式：右上角有 <code>Text</code> / <code>Pages</code> 两个切换按钮，下面把 PDF 逐页转成图片显示，并标出 “Page 1 / Page 2…”。如果当前模型不支持视觉输入，页面还会出现 “Preview only” 提示，说明只有抽取出的文字会发给模型。转换中会显示 “Converting PDF to images...”，失败或没有页面时也会给出状态文字。</p>
+<p><strong>步骤 7 — PDF 文本预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项仍为 <code>&lt;ChatAttachmentsPreviewCurrentItemPdf&gt;</code>，<code>pdfViewMode = TEXT</code>）。</strong> 在 PDF 页面预览里点 <code>Text</code>，当前项不变，但内容从页面图切换成抽取出的文字，用代码/文本块展示，方便复制或检查模型会读到什么。用户再点 <code>Pages</code> 可以切回页面图。抽取过程中会显示 “Extracting PDF text...”，失败或没有文字时也有对应提示。</p>
+<p><strong>步骤 8 — 文本/代码附件预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemText&gt;</code>）。</strong> 如果附件是文本或代码文件，预览区会显示带语法高亮的只读内容，限高并可滚动，而不是图片或播放器。用户可以借此确认文件内容，再关闭预览或切换其他附件。它复用同一套顶部文件信息、左右导航和底部缩略图。</p>
+<p><strong>步骤 9 — 音频附件预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemAudio&gt;</code>）。</strong> 如果附件是音频或语音消息，预览区换成原生音频播放器，并显示语音消息标签或文件名。语音消息如果已有转录，会在播放器下方显示 transcript；还在转写时显示 “Transcribing...”。没有音频源时会退化为 “Audio preview not available”。</p>
+<p><strong>步骤 10 — 视频附件预览屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemVideo&gt;</code>）。</strong> 如果附件是视频，预览区换成原生视频播放器，带播放控件和文件名。没有视频源时显示 “Video preview not available”。用户仍然可以用左右箭头或底部缩略图切换附件，或关闭预览回到会话。</p>
+<p><strong>步骤 11 — 不可预览文件屏（同一会话 URL，Svelte 根组件 <code>&lt;DialogChatAttachmentsPreview&gt;</code>，当前项为 <code>&lt;ChatAttachmentsPreviewCurrentItemUnavailable&gt;</code>）。</strong> 当文件类型既不是图片、PDF、文本、音频，也不是视频时，预览器不会报错，而是显示一个通用文件图标和 “Preview not available for this file type”。用户仍能看到文件名、大小，并用导航或缩略图切走。它是附件预览的兜底屏，保证任何上传文件都有一个可见的落脚点。</p>
+<pre class="mermaid">stateDiagram-v2
+    direction TB
+    state "服务/模型加载屏" as Loading
+    state "新会话问候屏" as NewChat
+    state "会话消息屏" as Conversation
+    state "拖放文件覆盖屏" as DragOverlay
+    state "图片附件预览屏" as ImagePreview
+    state "PDF 页面预览屏" as PdfPages
+    state "PDF 文本预览屏" as PdfText
+    state "文本/代码附件预览屏" as TextPreview
+    state "音频附件预览屏" as AudioPreview
+    state "视频附件预览屏" as VideoPreview
+    state "不可预览文件屏" as UnavailablePreview
+
+    [*] --> Loading: 打开应用
+    Loading --> NewChat: 服务/模型就绪
+    NewChat --> Conversation: 输入并发送
+    NewChat --> DragOverlay: 拖入文件
+    Conversation --> DragOverlay: 拖入文件
+    DragOverlay --> NewChat: 离开/取消（空会话）
+    DragOverlay --> Conversation: 放下文件（已有消息）
+
+    Conversation --> ImagePreview: 点图片缩略图
+    Conversation --> PdfPages: 点 PDF 缩略图
+    Conversation --> TextPreview: 点文本附件
+    Conversation --> AudioPreview: 点音频附件
+    Conversation --> VideoPreview: 点视频附件
+    Conversation --> UnavailablePreview: 点不可预览文件
+
+    PdfPages --> PdfText: 点 Text
+    PdfText --> PdfPages: 点 Pages
+
+    ImagePreview --> Conversation: 关闭
+    PdfPages --> Conversation: 关闭
+    PdfText --> Conversation: 关闭
+    TextPreview --> Conversation: 关闭
+    AudioPreview --> Conversation: 关闭
+    VideoPreview --> Conversation: 关闭
+    UnavailablePreview --> Conversation: 关闭
+</pre>
+<p>预览屏之间还可以用左右箭头或底部缩略图互相切换；为避免连线过密，图中省略了这些横向切换边。</p>
+<h2>2. Open one screen and read the component tree</h2>
+<h2>选中的屏幕：聊天主屏</h2>
+<p>我选 <strong>聊天主屏</strong>（<code>ChatScreen.svelte</code>）：它同时承载消息列表、底部输入区、移动端顶栏、拖拽上传遮罩、加载态和按需对话框，是输入里最“忙”的屏幕。附件预览只是它打开的一个对话框层。</p>
+<h3>1. 线框图：用户看到的区域</h3>
+<pre><code class="language-text">[聊天主屏] (&lt;ChatScreen&gt;)
+  [拖拽上传遮罩] (&lt;ChatScreenDragOverlay&gt;)        ← 拖文件时出现
+  [服务器加载启动页] (&lt;ServerLoadingSplash&gt;)      ← 服务器未就绪时出现
+  [聊天主区域] (&lt;main role=&quot;main&quot;&gt;)
+    [移动端上下文仪表] (&lt;ChatFormContextGauge&gt;)   ← 手机上右上角
+    [移动端顶栏] (&lt;ChatScreenMobileHeader&gt;)
+      [会话标题]
+      [工作目录按钮]
+    [消息列表] (&lt;ChatMessages&gt;)
+    [聊天输入区] (&lt;ChatScreenForm&gt;)
+      [输入框 / 附件 / 发送或停止] (&lt;ChatForm&gt;)
+    [对话框 / 提示层] (&lt;ChatScreenDialogsAndAlerts&gt;)  ← 按需出现
+      [删除 / 错误 / 空文件 / 附件预览等对话框]
+</code></pre>
+<h3>2. 组件树：同样的嵌套，换成组件名和文件路径</h3>
+<ul>
+<li><code>&lt;ChatScreen&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte</code>)
+<ul>
+<li><code>&lt;ChatScreenDragOverlay&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenDragOverlay.svelte</code>)</li>
+<li><code>&lt;ServerLoadingSplash&gt;</code> (<code>#lib/components/app/index.ts</code> 导出；输入未给源文件)</li>
+<li><code>&lt;main role=&quot;main&quot;&gt;</code>（DOM 容器）
+<ul>
+<li><code>&lt;ChatFormContextGauge&gt;</code> (<code>#lib/components/app/index.ts</code> 导出；输入未给源文件)</li>
+<li><code>&lt;ChatScreenMobileHeader&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenMobileHeader.svelte</code>)</li>
+<li><code>&lt;ChatMessages&gt;</code> (<code>#lib/components/app/index.ts</code> 导出；输入未给源文件)</li>
+<li><code>&lt;ChatScreenForm&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenForm.svelte</code>)
+<ul>
+<li><code>&lt;ChatForm&gt;</code> (<code>#lib/components/app/index.ts</code> 导出；输入未给源文件)</li>
+</ul>
+</li>
+<li><code>&lt;ChatScreenDialogsAndAlerts&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenDialogsAndAlerts.svelte</code>)
+<ul>
+<li><code>&lt;DialogFileUploadError&gt;</code> / <code>&lt;DialogConversationDelete&gt;</code> / <code>&lt;DialogEmptyFileAlert&gt;</code> / <code>&lt;DialogChatError&gt;</code> / <code>&lt;DialogChatAttachmentsPreview&gt;</code>（均由 <code>#lib/components/app/index.ts</code> 导出）</li>
+<li><code>&lt;ChatAttachmentsPreview&gt;</code> (<code>ui/apps/chat/src/lib/components/app/chat/ChatAttachments/ChatAttachmentsPreview/ChatAttachmentsPreview.svelte</code>)</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+</li>
+</ul>
+<h3>3. 根组件的 JSX 形状摘录</h3>
+<p>源文件是 Svelte；下面用等价 JSX 形状摘录，方便和线框图、组件树对照。<code>{...}</code> 表示条件渲染或传参。</p>
+<pre><code class="language-jsx">&lt;&gt;
+  {dragAndDrop.isDragOver &amp;&amp; &lt;ChatScreenDragOverlay /&gt;}
+
+  {isServerLoading ? (
+    &lt;ServerLoadingSplash /&gt;
+  ) : (
+    &lt;div className=&quot;chat-screen flex grow flex-col ...&quot; role=&quot;main&quot;&gt;
+      {deviceStore.isMobile &amp;&amp; showContextGauge.current &amp;&amp; (
+        &lt;ChatFormContextGauge corner /&gt;
+      )}
+
+      {deviceStore.isMobile &amp;&amp; page.params.id &amp;&amp; (
+        &lt;ChatScreenMobileHeader onWorkingDirectoryClick={...} /&gt;
+      )}
+
+      {!isEmpty &amp;&amp; (
+        &lt;ChatMessages
+          messages={conversationsStore.activeMessages}
+          onMessagesReady={handleMessagesReady}
+        /&gt;
+      )}
+
+      &lt;div ref={stickPin} aria-hidden=&quot;true&quot; className=&quot;stick-to-bottom-pin&quot; /&gt;
+
+      &lt;div ref={formWrapper} className=&quot;group/chat-form-host ...&quot;&gt;
+        &lt;ChatScreenForm
+          uploadedFiles={fileUpload.uploadedFiles}
+          onSend={handleSendMessage}
+          onStop={...}
+        /&gt;
+      &lt;/div&gt;
+
+      {/* 对话框 / 提示层按需渲染 */}
+      &lt;ChatScreenDialogsAndAlerts ... /&gt;
+    &lt;/div&gt;
+  )}
+&lt;/&gt;
+</code></pre>
+<p>这段缩进和线框图是对齐的：最外层条件分支对应“拖拽遮罩 / 加载页”；<code>&lt;div role=&quot;main&quot;&gt;</code> 是聊天主区域；里面按顺序放入移动端仪表、移动端顶栏、消息列表、输入区和按需对话框层。</p>
+<p><strong>Takeaway：</strong> 屏幕上“消息区在上、输入区贴底、临时浮层覆盖”的布局，直接就是一棵组件树：父组件负责摆放区域，子组件各自负责一块可见内容，状态只决定哪些子组件出现。这种组织方式叫 <strong>组件组合 + 条件渲染</strong>。</p>
+<h2>3. Trace one click through the five trigger kinds</h2>
+<p>我选的核心动作是：<strong>在聊天里发送一条消息（可带附件）</strong>。下面把同一次发送拆成五个触发点，从打开会话一直追到输入框归位、消息出现。</p>
+<p><strong>第 1 步 — 路由变化（route change）：打开一个会话</strong><br />
+用户先在侧栏点一个已有会话，地址变成 <code>/chat/:id</code>；之前是列表或另一个会话，之后 <code>ChatScreen</code> 显示这个会话的消息和输入框。这次点击在框架层被识别为路由变化，触发 <code>onNavigate((navigation) =&gt; { ... })</code>（<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte</code>），它清空 <code>lastScrolledConversationId</code>，并在有 <code>params.id</code> 时调用 <code>disableScrollHandling()</code>。SvelteKit 接管导航，页面组件不会整个重建，而是让同一个 <code>ChatScreen</code> 继续存活并自己管理滚动位置。这样后续发送消息时，消息列表和输入框已经在正确的会话上下文里。</p>
+<p><strong>第 2 步 — 点击（click）：按下发送键</strong><br />
+用户在输入框里写好“总结这个 PDF”，然后点纸飞机按钮；点之前草稿还在输入框里，点下去后浏览器开始提交表单，但 <code>handleSubmit</code> 还没执行完。关键是 <code>ChatScreenForm.svelte</code> 把 <code>onSubmit={handleSubmit}</code> 传给 <code>ChatForm</code>（<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenForm.svelte</code>），发送按钮在这个表单里充当 submit 按钮。浏览器先派发 click，再派发 form 的 submit，这就是同一次物理点击在组件树里变成两个触发点。Svelte 负责把子组件的回调挂到对应 DOM 事件上。</p>
+<p><strong>第 3 步 — 表单提交（form submit）：清空输入框并把消息交给上层</strong><br />
+submit 事件进入 <code>handleSubmit</code>；它先检查消息/附件和模型是否就绪，然后快照 <code>messageToSend</code>、<code>filesToSend</code>，立刻执行 <code>message = ''</code>、<code>uploadedFiles = []</code>、<code>clearDraft()</code>。用户看到输入框和附件条清空，随后 <code>await onSend?.(messageToSend, filesToSend)</code> 把内容交给 <code>ChatScreen</code>。代码在 <code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreenForm.svelte</code>；如果发送失败，下面会把草稿恢复并重新展开输入框。Svelte 5 的 <code>$state</code> 赋值会让读取这些变量的模板重新渲染。</p>
+<p><strong>第 4 步 — 查询结果落地（query result landing）：附件处理完成，回复进入会话</strong><br />
+<code>ChatScreen.svelte</code> 的 <code>sendMessage</code> 先 <code>await parseFilesToMessageExtras(...)</code> 把附件转成消息附加数据，再 <code>await chatStore.sendMessage(message, result?.extras)</code>（<code>ui/apps/chat/src/lib/components/app/chat/ChatScreen/ChatScreen.svelte</code>）。之前用户只看到空输入框；异步结果落地后，<code>conversationsStore.activeMessages</code> 里出现用户消息，随后助手的流式文本也追加进来。这里没有 React Query 或 Next.js，异步状态由 Svelte store/<code>chatStore</code> 承载，读取 store 的组件会自动失效并重绘。对用户来说，就是消息气泡出现、回复开始逐字长出来。</p>
+<p><strong>第 5 步 — 副作用触发（effect firing）：输入框从中间落到底部，界面完成切换</strong><br />
+首条消息让 <code>isEmpty</code> 从 true 变 false；<code>ChatScreen.svelte</code> 的 <code>$effect(() =&gt; { if (isEmpty !== isFormCentered) untrack(() =&gt; void moveForm()); });</code> 监听到这个变化并启动 <code>moveForm()</code>。用户之前看到居中的“Hello there”和输入框；之后问候语淡出，输入框淡出再淡入到底部，消息列表占据主区域。<code>moveForm()</code> 内部用 <code>formWrapper.animate(...)</code> 播放 Web Animations API 动画，Svelte 的 <code>$effect</code> 只负责在依赖变化时触发它。这样最终 UI 变化不是点击直接改的，而是由响应式状态变化后的 effect 完成。</p>
+<p><strong>这条 trace 揭示了什么</strong><br />
+这条链路说明它不是按页面拆逻辑，而是把一个长生命周期的 <code>ChatScreen</code> 当作壳：路由只换上下文，事件从叶子组件向上冒到表单和 <code>ChatScreen</code>，异步结果回到 store，最后 effect 负责滚动、动画等收尾。组件树里大量预览子组件是纯展示，真正的状态和副作用集中在容器和 store，所以 UI 更新可以追踪为“用户事件 → 状态写入 → 派生值变化 → effect/渲染”。SvelteKit 负责路由，Svelte 5 的 runes 和 store 负责把这条链自动串起来。</p>
+
+</body>
+</html>

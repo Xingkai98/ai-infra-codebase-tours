@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>后端 — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>后端 — Ollama</h1>
+<p><em>核心端点：<code>POST /api/chat</code></em></p>
+<p>ollama 是一个本地 LLM 运行时，它将 <code>POST /api/chat</code> 暴露为其核心 HTTP 端点。映射后的代码库以路由和中间件为主：6 个路由文件和 5 个中间件文件承载请求路径，而处理器层、服务层、数据库层和响应层各包含 0 个文件——因此聊天流程是在接近路由的位置实现的，而不是拆分为传统的控制器/服务/持久化模块。</p>
+<h2>流水线</h2>
+<pre class="mermaid">flowchart LR
+  Route[Route<br/>6 files<br/>createFileRoute and beforeLoad] --> Middleware[Middleware<br/>5 files<br/>Gin HandlerFunc and writers]
+  Middleware --> Handler[Handler<br/>0 files<br/>none found]
+  Handler --> Service[Service<br/>0 files<br/>none found]
+  Service --> Database[Database<br/>0 files<br/>none found]
+  Database --> Response[Response<br/>0 files<br/>middleware writers]
+  Response -.->|on_commit| OnCommit[preload chat data and cloud status]
+</pre>
+<h3>第 1 层 — 路由：6 个路由文件，<code>__root.tsx</code> 是启动外壳</h3>
+<p>团队选用了六个 TanStack 路由文件，其中 <code>__root.tsx</code> 作为应用外壳，<code>c.$chatId.tsx</code> 作为聊天入口，<code>onboarding.tsx</code> 作为受保护的设置流程。根路由预加载聊天数据和设置，而 <code>index.tsx</code> 重定向到主聊天，<code>onboarding.tsx</code> 检查 onboarding 版本。<code>connect.tsx</code> 和 <code>settings.tsx</code> 是包装共享布局的轻量屏幕。Shell 技巧：<code>find app/ui/app/src/routes -type f | wc -l</code></p>
+<h3>第 2 层 — 中间件：5 个 Go 文件，<code>openai.go</code> 和 <code>anthropic.go</code> 是协议适配器</h3>
+<p>接下来是中间件，它是一道共享关口，负责转换协议请求并包装响应。团队在这里选了五个 Go 文件，主要包括用于 OpenAI 兼容聊天和 Responses 的 <code>openai.go</code>、用于 Messages 流式传输和 Web 搜索的 <code>anthropic.go</code>，以及用于后续聊天循环的 <code>web_search.go</code>。<code>metrics.go</code> 和 <code>thinking.go</code> 是用于 token 计算和模型 thinking 查找的小型辅助文件。Shell 技巧：<code>grep -R &quot;func .*Middleware&quot; middleware | wc -l</code></p>
+<h3>第 3 层 — 处理器：0 个处理器文件，校验位于中间件中</h3>
+<p>在中间件之后，处理器层通常会校验单个请求，但本次梳理没有处理器文件。团队把这项工作合并进了中间件，由 <code>AnthropicMessagesMiddleware</code>、<code>ChatMiddleware</code> 和 <code>ResponsesMiddleware</code> 绑定 JSON、检查必填字段并重写请求体。流式传输和 Web 搜索分支仍留在这些相同的中间件函数中，而不是拆分出处理器。Shell 技巧：<code>find . -type f -name '*handler*.go' | wc -l</code></p>
+<h3>第 4 层 — 服务：0 个服务文件，Web 搜索循环持有规则</h3>
+<p>接下来是服务层，业务规则通常会在校验后在这里被调用，而本次梳理没有服务文件。这些规则存在于中间件循环中，主要是 <code>anthropic.go</code> 中的 Anthropic Web 搜索循环、<code>openai.go</code> 中的 Responses Web 搜索循环，以及 <code>web_search.go</code> 中的共享后续聊天辅助函数。这些循环决定何时搜索、追加工具结果、在达到最大值时停止，并返回最终答案。Shell 技巧：<code>find . -type f -name '*service*.go' | wc -l</code></p>
+<h3>第 5 层 — 数据库：0 个数据库文件，React Query 接触远程 API</h3>
+<p>然后是数据库层，也就是读取或写入持久状态的地方，而本次梳理没有数据库文件。可见的数据接触点是客户端 API 调用：<code>__root.tsx</code> 中的设置查询、<code>c.$chatId.tsx</code> 中的聊天加载器，以及 <code>preloadChatData</code> 中的启动预加载。React Query 在客户端缓存这些结果，而 Go 中间件只调用 Ollama 聊天 API。Shell 技巧：<code>find . -type f \( -name '*.sql' -o -name '*repository*.go' -o -name '*store*.go' \) | wc -l</code></p>
+<h3>第 6 层 — 响应：0 个响应文件，写入器位于中间件中</h3>
+<p>最后，响应层会打包结果，而本次梳理没有单独的响应文件。团队把响应塑形放进了中间件写入器中：<code>AnthropicWriter</code> 用于 SSE Messages 事件，<code>ChatWriter</code> 用于 OpenAI 聊天块和结束块，<code>ResponsesWriter</code> 用于 Responses API 条目和错误。虚线 on_commit 边指向启动工作，例如 <code>preloadChatData</code> 和 <code>useCloudStatus</code>，这些工作在外壳渲染后尽力执行。Shell 技巧：<code>grep -R &quot;func (w \*.*Writer) Write&quot; middleware | wc -l</code></p>
+<h2>代码</h2>
+<h3>第 1 层 — 路由：标准</h3>
+<p>遵循 TanStack Router 的基于文件的模式——<code>createFileRoute</code>/<code>createRootRouteWithContext</code>、用于守卫和预加载的 <code>beforeLoad</code>/<code>loader</code>，以及用于渲染的组件；这里没有任何自定义路由包装器。</p>
+<h3>第 2 层 — 中间件：新颖</h3>
+<p>接下来，中间件是 Gin 普通的 <code>c.Next()</code> 链变成协议适配器的地方：响应通常直接从处理器流向 Gin 的 <code>ResponseWriter</code>，但在这里，团队会解析 OpenAI/Anthropic JSON，将其转换为 Ollama 的内部聊天请求，重写 <code>c.Request.Body</code>，并换入一个自定义 writer。中间件工厂在设置时运行，而所有解析/转换都在返回的 <code>gin.HandlerFunc</code> 内部按请求发生；<code>ChatMiddleware</code> 使用 <code>ShouldBindJSON</code>、<code>openai.FromChatRequest</code>、<code>bytes.Buffer</code> 和 <code>c.Writer = &amp;ChatWriter{...}</code>，然后调用 <code>c.Next()</code>，使正常的 Ollama 处理器保持不变地运行。Web 搜索变体更进一步，拦截工具调用并在发出合成的工具/结果事件之前运行后续聊天循环。</p>
+<pre><code class="language-go">		var b bytes.Buffer
+
+		thinking := modelThinking(thinkingLookup, req.Model)
+		chatReq, err := openai.FromChatRequest(req, thinking)
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusBadRequest, openai.NewError(http.StatusBadRequest, err.Error()))
+			return
+		}
+
+		if err := json.NewEncoder(&amp;b).Encode(chatReq); err != nil {
+			c.AbortWithStatusJSON(http.StatusInternalServerError, openai.NewError(http.StatusInternalServerError, err.Error()))
+			return
+		}
+
+		c.Request.Body = io.NopCloser(&amp;b)
+
+		w := &amp;ChatWriter{
+			BaseWriter:    BaseWriter{ResponseWriter: c.Writer},
+			stream:        req.Stream,
+			id:            fmt.Sprintf(&quot;chatcmpl-%d&quot;, rand.Intn(999)),
+			streamOptions: req.StreamOptions,
+		}
+
+		c.Writer = w
+		c.Next()
+</code></pre>
+<p>同样的惯用法在 <code>middleware/anthropic.go</code>、<code>middleware/openai.go</code>（其他请求中间件和 <code>ResponsesMiddleware</code>）以及共享的循环/辅助文件 <code>middleware/web_search.go</code> 和 <code>middleware/metrics.go</code> 中反复出现。</p>
+<h3>第 3 层 — 处理器：标准</h3>
+<p>继续向下，处理器层遵循标准模式——没有爬取任何处理器文件，因此没有需要仔细阅读的团队特定处理器惯用法。</p>
+<h3>第 4 层 — 服务：标准</h3>
+<p>接下来，服务层遵循标准模式——没有爬取任何服务文件，因此没有可检查的自定义服务层。</p>
+<h3>第 5 层 — 数据库：标准</h3>
+<p>然后，数据库层遵循标准模式——没有爬取任何数据库文件，因此这里没有自定义的数据访问惯用法。</p>
+<h3>第 6 层 — 响应：标准</h3>
+<p>最后，响应层在这一层遵循标准模式——没有爬取任何响应文件；有趣的响应转换位于中间件中，而不是单独的响应层。</p>
+<h2>追踪</h2>
+<p><strong>端点：</strong> <code>POST /api/chat</code>
+<strong>操作：</strong> 用户从应用发送一条聊天消息，并等待助手的流式回复。</p>
+<h3>追踪</h3>
+<pre class="mermaid">flowchart LR
+  Route --> Middleware --> Handler --> Service --> Database --> Response
+  Response -.-> WebSearch
+</pre>
+<ul>
+<li>
+<p><strong>层 1 — 路由</strong> <em>挂载将触发 POST 的聊天界面</em> —— URL 匹配的路由加载会话（当 <code>chatId</code> 为 <code>new</code> 时加载空白会话）并渲染 <code>&lt;Chat /&gt;</code>；对 <code>/api/chat</code> 的实际 <code>fetch</code> 发生在客户端 API 模块中，由提交处理程序触发（加载器位于 <code>app/ui/app/src/routes/c.$chatId.tsx:18</code>，<code>&lt;Chat /&gt;</code> 渲染位于 <code>:62</code>）。这里没有状态变更——只是把界面接起来。</p>
+</li>
+<li>
+<p><strong>层 2 — 中间件</strong> <em>将原生请求直接透传</em> —— <code>/api/chat</code> 没有做格式转换的中间件；Gin 的路由器会把请求直接交给聊天处理器。你看到的写入器只位于 <code>/v1/chat/completions</code>（<code>middleware/openai.go:475</code>，<code>ChatMiddleware</code>）和 <code>/v1/messages</code>（<code>middleware/anthropic.go:1090</code>，<code>AnthropicMessagesMiddleware</code>）之前，因此原生路径会跳过二者。没有外部状态。</p>
+</li>
+<li>
+<p><strong>层 3 — 处理器</strong> <em>绑定并校验请求</em> —— 处理器解码 <code>api.ChatRequest</code>，确认模型可用，并启动流式响应。该文件不在爬取范围内；它就是 <code>c.Next()</code> 会到达的 Gin 处理器。仍然是只读的——没有写入任何持久化内容。</p>
+</li>
+<li>
+<p><strong>层 4 — 服务</strong> <em>运行模型——第一个外部状态边界</em> —— 调度器加载模型并执行提示词。对于云模型，这是一次发往提供方的出站 HTTP 调用，由 <code>isCloudModelName</code> 和 <code>internalcloud.Status()</code> 保护（<code>middleware/anthropic.go:1150</code>）；在本地则是 GPU 计算。这是请求在通过所有检查后可能失败的第一个点。</p>
+</li>
+<li>
+<p><strong>层 5 — 数据库</strong> <em>不写入任何内容</em> —— Ollama 不在服务端持久化会话；此路径附近唯一持久化的对象是磁盘上的模型 blob，它在模型加载时读取一次。没有提交步骤，因此 HTTP 200 不会保证消息已保存——应用通过 react-query 预加载在客户端保留历史记录（<code>app/ui/app/src/routes/__root.tsx:22</code>）。</p>
+</li>
+<li>
+<p><strong>层 6 — 响应</strong> <em>流式输出 token，并按客户端方言进行转换</em> —— 写入器在模型生成时发出 JSON/SSE 块，而 200 在 token 仍在流动时就已经到达这里。OpenAI 客户端会收到 <code>chatcmpl-*</code> 增量块和 <code>[DONE]</code>（<code>middleware/openai.go:55</code>）；Anthropic 客户端会收到 message/event 对（<code>middleware/anthropic.go:78</code>）。<strong>第二个外部状态边界：</strong> 如果模型发出 <code>web_search</code> 调用，写入器会停止透传，调用外部搜索后端，并在 <strong>200 已经发出之后</strong> 重新运行推理（<code>middleware/anthropic.go:160</code>、<code>:255</code>）。</p>
+</li>
+</ul>
+<h3>这条追踪揭示了什么</h3>
+<p>Ollama 的聊天端点没有提交边界——它是一台无状态的 token 泵，因此 200 意味着“生成已开始”，而不是“消息已存储”。正常路径上唯一的外部状态就是模型运行时本身：本地是 GPU，云模型则是外部提供方。Web 搜索是唯一可能在客户端已经持有 200 之后才发生失败的地方，这就是 Web 搜索写入器会缓冲并重组响应，而不是仅转发块的原因。</p>
+<h3>变体 — OpenAI 兼容客户端</h3>
+<p>最常见的替代入口是将 OpenAI SDK 指向同一服务器。层 2 不再是透传：<code>ChatMiddleware</code> 解析 <code>ChatCompletionRequest</code>，将其转换为 <code>api.ChatRequest</code>，并在 <code>c.Next()</code> 之前替换请求体（<code>middleware/openai.go:475</code>）。然后层 6 将每个原生块转换为 <code>chatcmpl-*</code> 增量块，并以 <code>data: [DONE]</code> 结束（<code>middleware/openai.go:55</code>）；处理器、服务以及无数据库规则保持不变。</p>
+<h3>变体 — 使用 web_search 的 Anthropic 客户端</h3>
+<p>现在将客户端切换到 Anthropic 的 Messages API，并把内置的 <code>web_search</code> 工具交给模型。层 2 的 <code>AnthropicMessagesMiddleware</code> 会转换请求并设置 <code>relax_thinking</code>（<code>middleware/anthropic.go:1090</code>），然后层 6 换入 <code>WebSearchAnthropicWriter</code>，它会拦截工具调用，调用搜索后端（<strong>外部状态边界</strong>），并重新调用模型以生成 <code>server_tool_use</code> + <code>web_search_tool_result</code> 块（<code>middleware/anthropic.go:220</code>）。由于 200 已经提交，搜索失败会以带内错误事件的形式返回，而不是 5xx（<code>middleware/anthropic.go:160</code>）。</p>
+<h3>变体 — 在禁用云功能的安装上使用云模型</h3>
+<p>拿同一个 Anthropic 请求，在云功能已关闭的机器上以云模型为目标。层 2 会检查 <code>internalcloud.Status()</code>，并在处理器解析模型之前就以 403 中止（<code>middleware/anthropic.go:1150</code>）。服务从未被调用，没有联系任何外部提供方，也没有写入任何内容——这是系统中最廉价的失败。</p>
+<h3>变体 — 格式错误的请求</h3>
+<p>最后，是那种永远到不了推理阶段的失败：错误的请求体。层 2 会终止它——<code>ChatMiddleware</code> 在 <code>messages</code> 为空时返回 400（<code>middleware/openai.go:475</code>），而 <code>AnthropicMessagesMiddleware</code> 在缺少 <code>model</code>、<code>max_tokens</code> 或 <code>messages</code> 时返回 400（<code>middleware/anthropic.go:1090</code>）。处理器、服务、数据库和流式响应都不会运行；错误会由 <code>BaseWriter.writeError</code> 按客户端的方言序列化（<code>middleware/openai.go:47</code>）。</p>
+
+</body>
+</html>

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm_graph_context</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: llm_graph_context</h1>
+<p>你刚在聊天框里敲下一句话，<code>llama-server</code> 把它切成 6 个 token，权重已经在内存里，KV cache 也准备好了。可模型还是不知道“怎么算”：第 0 层先做哪个归一化？Q/K/V 从哪个权重张量取？第 17 层是普通 FFN 还是 MoE？最后 logits 从哪个张量读？</p>
+<p>这些问题的答案不能写死在 <code>llama_context</code> 里。<code>llama_context</code> 管的是运行时状态、KV cache、后端调度；它不应该知道 Llama 有多少层、Qwen 的 MoE 路由长什么样。真正把“模型架构”翻译成“一串 ggml 算子”的，是本章的主角 <strong><code>llm_graph_context</code></strong>。</p>
+<p>你可以把它想成装修前的<strong>施工蓝图</strong>：它不搬砖、不刷墙，只负责在图纸上画清楚“先走水电，再铺地砖，最后装柜子”。真正施工的是后面的后端调度器，也就是第 8 章《<a href="08_ggml_backend_t.html">ggml_backend_t</a>》要讲的内容。</p>
+<blockquote>
+<p>本章行号基于当前仓库快照，可能随重构漂移；函数名和文件名是稳定锚点。</p>
+</blockquote>
+<h2>7.1 它在流水线上的位置</h2>
+<p>到第 6 章为止，输入侧已经齐了：第 4 章《<a href="04_llama_model.html">llama_model</a>》保存了静态权重，第 5 章《<a href="05_llama_batch.html">llama_batch</a>》把 token 打成了批次，第 6 章《<a href="06_llama_kv_cache.html">llama_kv_cache</a>》保存了历史 K/V。现在 <code>llama_context</code> 拿到一个 ubatch，要回答一个问题：<strong>这一次前向计算，到底要执行哪些算子，它们怎么连？</strong></p>
+<p>入口在模型侧。以 Llama 为例，<code>build_arch_graph</code> 只做一件事：把 <code>llm_graph_params</code> 交给一个模型专用的 graph 子类。</p>
+<pre><code class="language-cpp">std::unique_ptr&lt;llm_graph_context&gt;
+llama_model_llama::build_arch_graph(const llm_graph_params &amp; params) const {
+    return std::make_unique&lt;graph&lt;false&gt;&gt;(params);
+}
+</code></pre>
+<p>这段在 <code>src/models/llama.cpp:94</code>。<code>graph&lt;false&gt;</code> 表示普通解码图，<code>graph&lt;true&gt;</code> 表示只取 embedding 的图。它们都继承 <code>llm_graph_context</code>，所以 <code>llama_context</code> 不需要知道 Llama 的细节，只需要拿到一个“能建图的上下文对象”。</p>
+<p>这个设计很像餐厅后厨：前台只把订单交给“做意面的厨师”，不关心他用几号锅。不同菜系有不同厨师，但都要遵守同一套出餐接口。</p>
+<h2>7.2 上下文里装了什么</h2>
+<p><code>llm_graph_context</code> 不是执行器，它不调用 GPU，也不修改 KV cache。它主要持有五类东西：</p>
+<ul>
+<li><code>params</code>：这一批计算的运行时参数，比如 ubatch、graph 类型、memory context。</li>
+<li><code>model</code> / <code>hparams</code> / <code>cparams</code>：模型结构、超参数、上下文参数，用来决定“这一层有没有 MoE”“用 RMSNorm 还是 LayerNorm”。</li>
+<li><code>ctx0</code>：一个 <code>ggml_context</code>。所有 <code>ggml_*</code> 调用都往这里追加节点，像在蓝图上画线，而不是真的拧螺丝。</li>
+<li><code>res</code>：一个 <code>llm_graph_result</code>，像最终交付的鞋盒，里面装 <code>t_logits</code>、<code>t_embd</code>、每层输入 <code>t_layer_inp</code> 等结果张量。</li>
+<li><code>cb</code>：一个回调，给张量起名字、打标签，方便调试和后端分配。</li>
+</ul>
+<p>模型 graph 的构造函数第一行就能看到它：</p>
+<pre><code class="language-cpp">template &lt;bool embed&gt;
+llama_model_llama::graph&lt;embed&gt;::graph(const llm_graph_params &amp; params)
+    : llm_graph_context(params) {
+</code></pre>
+<p><code>src/models/llama.cpp:99</code>。从这里开始，<code>this</code> 就是一个 <code>llm_graph_context</code>，后面的 <code>build_norm</code>、<code>build_qkv</code>、<code>build_attn</code> 都是基类提供的“施工工具”。</p>
+<p>结果张量在构造过程中被逐步填进去：<code>res-&gt;t_layer_inp[il] = inpL</code> 记录每层输入（<code>src/models/llama.cpp:127</code>），最后 <code>res-&gt;t_embd = cur</code> 保存最终隐藏状态（<code>src/models/llama.cpp:220</code>），<code>res-&gt;t_logits = cur</code> 保存词表 logits（<code>src/models/llama.cpp:227</code>）。<code>llama_context</code> 之后只读这些指针，不关心图里中间有多少节点。</p>
+<h2>7.3 先铺输入：embedding、位置、注意力输入</h2>
+<p>Llama 的图构造从三个输入开始：</p>
+<pre><code class="language-cpp">inpL = build_inp_embd(model.tok_embd);
+ggml_tensor * inp_pos = build_inp_pos();
+inp_attn_type * inp_attn = build_attn_inp_kv();
+</code></pre>
+<p>对应 <code>src/models/llama.cpp:108</code>、<code>:111</code>、<code>:119</code>。</p>
+<p><code>build_inp_embd</code> 把 token id 变成 <code>[n_embd, n_batch]</code> 的 embedding 矩阵。<code>build_inp_pos</code> 准备 RoPE 需要的位置。<code>build_attn_inp_kv</code> 创建一个 <code>llm_graph_input_attn_kv</code> 对象，里面暂时只有占位张量；真正的 K/V 下标、attention mask，要等 <code>set_input</code> 从 ubatch 和 KV cache 里填。</p>
+<p>这正是 <code>llm_graph_context</code> 的一个重要设计：<strong>图结构</strong>和<strong>输入数据</strong>分开。建图时只画“这里需要一个 mask 张量”，不关心这一批 mask 具体长什么样。这样同一张图在形状不变时可以复用，不必每来一个 token 就重新画一遍。</p>
+<h2>7.4 一层 Transformer：归一化、QKV、RoPE、注意力</h2>
+<p>进入 <code>for (int il = 0; il &lt; n_layer; ++il)</code> 后，每一层都按同样的骨架展开。先做注意力前的归一化：</p>
+<pre><code class="language-cpp">cur = build_norm(inpL, model.layers[il].attn_norm, NULL,
+                 LLM_NORM_RMS, il);
+</code></pre>
+<p><code>src/models/llama.cpp:132</code>。<code>build_norm</code> 会根据 <code>LLM_NORM_RMS</code> 选择 RMSNorm，并自动处理可选的 bias 张量。不同模型可能用 LayerNorm、RMSNorm、GroupNorm，但调用方只传一个枚举。</p>
+<p>接着算 Q/K/V：</p>
+<pre><code class="language-cpp">auto [Qcur, Kcur, Vcur] = build_qkv(model.layers[il], cur,
+        n_embd_head, n_head, n_head_kv, il);
+Qcur = build_rope(Qcur, inp_pos, il);
+Kcur = build_rope(Kcur, inp_pos, il);
+</code></pre>
+<p><code>src/models/llama.cpp:140</code>、<code>:143</code>、<code>:144</code>。<code>build_qkv</code> 会看这一层是分开的 <code>wq/wk/wv</code>，还是融合的 <code>wqkv</code>；<code>build_rope</code> 把位置信息注入 Q/K。随后 <code>build_attn</code> 把 Q、K、V 连成完整的注意力子图：QK 点积、mask、softmax、乘 V、输出投影。</p>
+<pre><code class="language-cpp">cur = build_attn(inp_attn,
+        model.layers[il].wo, model.layers[il].wo_b,
+        Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, kq_scale, il);
+</code></pre>
+<p><code>src/models/llama.cpp:157</code>。注意这里传的是 <code>inp_attn</code> 对象，不是具体 KV 张量。<code>build_attn</code> 会从输入对象里取 K/V 视图和 mask，顺便把当前 token 的 K/V 写回 cache。这样 Llama 的图构造函数不用关心 KV cache 是连续还是分页、是普通 cache 还是 SWA cache。</p>
+<p>注意力输出和残差输入相加，得到 <code>ffn_inp</code>（<code>src/models/llama.cpp:166</code>），然后进入前馈网络。</p>
+<h2>7.5 FFN 还是 MoE：同一个残差，两条支路</h2>
+<p>前馈网络这里有一个非常典型的分叉：</p>
+<pre><code class="language-cpp">if (model.layers[il].ffn_gate_inp == nullptr) {
+    cur = build_ffn(cur, up, up_b, gate, gate_b, down, down_b,
+                    NULL, LLM_FFN_SILU, LLM_FFN_PAR, il);
+} else {
+    cur = build_moe_ffn(cur, gate_inp, up_exps, gate_exps, down_exps,
+                        nullptr, n_expert, n_expert_used, ...);
+}
+</code></pre>
+<p>精简自 <code>src/models/llama.cpp:170</code> 和 <code>:191</code>。</p>
+<p><code>ffn_gate_inp</code> 是 MoE 的路由器。如果它为空，说明这一层是普通稠密 FFN：先 up/gate 投影，过 SiLU，再乘 down 投影。如果它存在，说明这一层是 MoE：先算 router logits，选 top-k 个专家，再对每个 token 做专家矩阵乘，最后按门控权重加权求和。</p>
+<p>两条支路输出形状一样，所以后面都能接同一个残差加法。对 <code>llm_graph_context</code> 来说，这就是它存在的意义：<strong>把“不同架构的差异”关在模型子类里，把“共通的图搭建动作”沉到基类里</strong>。新模型接入时，作者只需要写“这一层先 norm，再 qkv，再 attention，再 MoE”，不用重新实现 mask、RoPE、KV 写入这些细节。</p>
+<h2>7.6 收尾：最终归一化和 lm_head</h2>
+<p>所有层跑完后，图还要做最终归一化：</p>
+<pre><code class="language-cpp">cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+res-&gt;t_embd = cur;
+cur = build_lora_mm(model.output, cur);
+res-&gt;t_logits = cur;
+</code></pre>
+<p><code>src/models/llama.cpp:215</code>、<code>:220</code>、<code>:224</code>、<code>:227</code>。</p>
+<p>如果模板参数 <code>embed</code> 为真，图到这里就结束，调用方只拿 <code>t_embd</code> 做 embedding。否则还要过 <code>lm_head</code>，把隐藏状态投影成词表大小的 logits，写入 <code>res-&gt;t_logits</code>。后续 sampler 从 <code>t_logits</code> 里采样下一个 token。</p>
+<p>到这里，<code>llm_graph_context</code> 的工作就结束了：它交出一张完整的 ggml 计算图，以及一组结果张量。它没有执行任何矩阵乘，也没有碰 GPU。执行是下一章的事。</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as llama_context
+    participant M as llama_model
+    participant G as graph builder
+    participant H as GGML
+    participant B as Backend
+
+    C->>M: Ask for the architecture graph
+    M->>G: Construct model specific graph
+    G->>H: Create tensors and operators
+    G->>G: Connect attention and feed forward blocks
+    G-->>M: Return graph result
+    M-->>C: Return completed graph
+    C->>B: Schedule and execute graph
+</pre>
+<p>这张图里，<code>graph builder</code> 就是 <code>llm_graph_context</code> 的子类。它只负责“画图”，不负责“施工”。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用基类 + 模型子类，而不是一个巨型 switch？</strong><br />
+llama.cpp 支持大量架构，每种的层结构、归一化、MoE 路由、位置编码都不一样。如果把所有架构塞进一个 <code>build_graph</code> 函数，代码会变成几千行的 <code>if (arch == LLM_ARCH_LLAMA) ... else if ...</code>，新增模型时极易碰坏旧模型。基类 + 子类的做法把共通动作（<code>build_norm</code>、<code>build_attn</code>、<code>build_ffn</code>）抽出来，模型子类只描述“这一层的顺序”。代价是继承层次多，调试时要沿着基类找 helper，初学者容易迷路。</p>
+<p><strong>为什么把输入对象单独拆出来？</strong><br />
+<code>llm_graph_input_attn_kv</code> 这类对象把“图里要用的数据”和“图的结构”解耦。建图时只创建占位张量，<code>set_input</code> 时再填 position、KV 下标、mask。好处是图可以复用；坏处是多了一层 <code>can_reuse</code> 逻辑，如果输入对象没实现好复用检查，就可能拿到上一批的旧数据。这是典型的“用复杂度换性能”。</p>
+<p><strong>为什么不在图里直接读 ubatch？</strong><br />
+如果 <code>build_attn</code> 直接读 <code>ubatch</code>，图就和这一批 token 绑死，下一批必须重建。把数据放进 input 对象后，图只依赖张量形状，不依赖具体 token。这样在 batch 形状不变时，llama.cpp 可以复用整张图，减少建图开销。代价是“图结构”和“数据填充”必须严格同步，否则会出现形状对得上、内容对不上的隐蔽 bug。</p>
+<p><strong>图复用的边界在哪里？</strong><br />
+只要 batch 大小、KV cache 长度、输出数量、mask 形状有一个变了，图就可能要重建。长上下文推理时，<code>n_kv</code> 不断增长，attention mask 的形状跟着变，这是图复用最容易失效的地方。MoE 模型还有 top-k 路由，不同 token 选不同专家，<code>MUL_MAT_ID</code> 的索引张量也会影响图的行为。所以“复用”不是无条件的，必须靠输入对象的 <code>can_reuse</code> 一项项检查。</p>
+<p><strong>这个设计在高压下会怎样？</strong><br />
+并发序列多时，ubatch 被切得更碎，attention mask 和 KV 下标更复杂，图节点数上升；MoE 层还会引入额外的路由和 gather 节点。建图本身是 CPU 上的轻量操作，但节点一多，调度器的分配和复用检查就会变成瓶颈。<code>cb</code> 回调在调试时很有用，但在生产路径上要避免做重活。整体上，这是一个“用建图复杂度换执行灵活性”的取舍。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>llm_graph_context</code> 和 <code>llama_context</code> 有什么区别？</strong><br />
+<code>llama_context</code> 是运行时大管家，持有 KV cache、输出缓冲、后端调度器，负责真正执行；<code>llm_graph_context</code> 是一次建图的上下文，只往 <code>ggml_context</code> 里追加算子，最后交出 <code>llm_graph_result</code>。它不拥有权重，也不执行计算。常见坑是把 <code>llm_graph_context</code> 说成“执行图的东西”，实际上执行发生在后端调度器里。</p>
+<p><strong>Q2：llama.cpp 怎么支持这么多模型架构？</strong><br />
+每个模型有一个 <code>build_arch_graph</code> 工厂，返回模型专用的 <code>llm_graph_context</code> 子类；子类只写层与层的连接，共通动作沉到基类的 <code>build_norm</code>、<code>build_qkv</code>、<code>build_attn</code>、<code>build_ffn</code> 里。这样新增模型时改的是模型文件，不是 <code>llama_context</code>。常见坑是以为所有架构都在一个巨大 switch 里，实际是“工厂 + 继承 + 模板”。</p>
+<p><strong>Q3：为什么注意力输入要单独做成 <code>llm_graph_input_attn_kv</code>？</strong><br />
+因为图结构要稳定，输入数据每批都在变。<code>build_attn_inp_kv</code> 只创建占位张量，真正的 KV 下标、mask 在 <code>set_input</code> 时填。这样同一张图在形状不变时可以复用。常见坑是以为 <code>build_attn</code> 直接读 ubatch；实际上它读的是输入对象，数据填充是后置步骤。</p>
+<p><strong>Q4：MoE 层是怎么接进同一张图的？</strong><br />
+先看 <code>ffn_gate_inp</code> 是否存在：为空走稠密 <code>build_ffn</code>，存在走 <code>build_moe_ffn</code>。MoE 分支会算 router logits、选 top-k 专家、做专家矩阵乘、按门控权重合并，输出形状和稠密 FFN 一样，所以后面能接同一个残差。常见坑是把 MoE 当成完全独立的模型，忽略它和稠密 FFN 共享同一套残差和归一化骨架。</p>
+<p><strong>Q5：图复用的条件是什么？</strong><br />
+形状要一致：batch 大小、KV 长度、输出数量、mask 形状都不能变；输入对象的类型和 <code>can_reuse</code> 检查也要通过。KV cache 增长、并发序列变化、输出数量变化，都会让旧图失效。常见坑是以为“同一个模型就能复用图”，忽略了每一批的 <code>n_kv</code> 和 mask 可能不同。</p>
+<p>图已经画好了。下一步，<code>llama_context</code> 要把这张图交给后端调度器，决定哪些节点跑在 CPU、哪些跑在 GPU、中间张量放在哪块显存里。这就是第 8 章《<a href="08_ggml_backend_t.html">ggml_backend_t</a>》要讲的故事。</p>
+<nav class="bottom"><span><a href="06_llama_kv_cache.html">← llama_kv_cache</a></span><span><a href="08_ggml_backend_t.html">ggml_backend_t →</a></span></nav>
+</body>
+</html>

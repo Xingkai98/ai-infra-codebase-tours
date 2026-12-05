@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目录结构与分层 — Triton Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>目录结构与分层 — Triton Server</h1>
+<blockquote>
+<p>Lens：<code>ch17-folder-structure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：15 个（.pre-commit-config.yaml, CMakeLists.txt, README.md, pyproject.toml, enhancements/README.md, src/CMakeLists.txt, src/main.cc, deploy/alibaba-cloud/README.md…）</p>
+</blockquote>
+<h2>1. Read the root: Deduce the layout pattern</h2>
+<pre><code class="language-json">{
+  &quot;folders&quot;: [
+    {
+      &quot;name&quot;: &quot;.github&quot;,
+      &quot;role&quot;: &quot;CFG&quot;,
+      &quot;desc&quot;: &quot;GitHub 仓库的自动化与协作配置，包含 CI 工作流、Issue 模板和 PR 模板。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;deploy&quot;,
+      &quot;role&quot;: &quot;CFG&quot;,
+      &quot;desc&quot;: &quot;把服务部署到不同云平台和容器集群的配置与模板。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;docker&quot;,
+      &quot;role&quot;: &quot;BUILD&quot;,
+      &quot;desc&quot;: &quot;构建容器镜像所需的 Dockerfile、入口脚本和运行环境配置。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;docs&quot;,
+      &quot;role&quot;: &quot;DOCS&quot;,
+      &quot;desc&quot;: &quot;面向用户和开发者的使用说明、教程、协议说明与参考文档。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;enhancements&quot;,
+      &quot;role&quot;: &quot;DOCS&quot;,
+      &quot;desc&quot;: &quot;记录重大功能改进提案的设计文档，类似技术方案目录。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;python&quot;,
+      &quot;role&quot;: &quot;CTRL&quot;,
+      &quot;desc&quot;: &quot;用 Python 实现的 OpenAI 兼容 API 入口层，把外部请求接到推理服务。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;qa&quot;,
+      &quot;role&quot;: &quot;TEST&quot;,
+      &quot;desc&quot;: &quot;按功能场景组织的大量测试套件，覆盖后端、客户端、性能和回归检查。&quot;
+    }
+  ],
+  &quot;pattern&quot;: &quot;LAYER&quot;,
+  &quot;reasoning&quot;: &quot;顶层目录主要按技术职责划分——仓库配置、部署、容器构建、文档、Python 入口和测试——而不是按业务功能分块。&quot;,
+  &quot;first_file&quot;: &quot;README.md&quot;
+}
+</code></pre>
+<h2>2. Open each folder: Contract or junk drawer?</h2>
+<p><strong>src/ — 心脏：服务器可执行程序的源码。</strong></p>
+<ul>
+<li>purpose：用户通过 HTTP/gRPC（两种客户端和服务器通信的协议）发推理请求，真正把 Triton 服务启动起来、接上各个入口的代码在这里，是整个仓库最“重”的文件夹。</li>
+<li>contract：构建契约，不是框架魔法——根 <code>CMakeLists.txt</code> 明确把 <code>src/</code> 指定为 <code>triton-server</code> 的源码目录，<code>src/CMakeLists.txt</code> 再用 CMake（C/C++ 项目的构建工具）定义可执行文件 <code>main</code>，输出名是 <code>tritonserver</code>；<code>src</code> 这个名字本身只是团队习惯，工具真正读的是里面的 <code>CMakeLists.txt</code>。</li>
+<li>open_first：<code>src/main.cc</code>。它是程序入口，能一眼看到命令行参数、Triton 核心服务器，以及 HTTP/gRPC/metrics/SageMaker/Vertex AI 这些入口是怎么按编译开关接起来的；只看文件夹名猜不到这些“接线”都藏在这里。</li>
+</ul>
+<p>看完“发动机”，接下来看团队在动工前怎么把想法写成可评审的提案。</p>
+<p><strong>enhancements/ — 设计议事厅：TEP 提案和架构决策。</strong></p>
+<ul>
+<li>purpose：在改大功能或改架构之前，团队先在这里写 Triton Enhancement Proposals（TEP，增强提案），用模板、Code-Owner/Maintainer（代码负责人/维护者）和 Review Date（评审日期）把讨论定下来。</li>
+<li>contract：团队约定，不是工具强制——没有框架会自动扫描这个目录；<code>README.md</code> 里的模板命名和流程是大家要遵守的“议事规则”。</li>
+<li>open_first：<code>enhancements/README.md</code>。它解释 TEP 怎么起草、找谁做 Sponsor（推动者）、什么时候进入评审；从外面看“enhancements”很容易误以为是代码优化，而不是一套提案流程。</li>
+</ul>
+<p>想法和代码都有了，最后看它们怎么被搬到真实机器和云上。</p>
+<p><strong>deploy/ — 搬家说明书：把 Triton 部署到不同环境。</strong></p>
+<ul>
+<li>purpose：给用户和运维看的“怎么把服务器跑起来”的配方，覆盖 Alibaba Cloud PAI-EAS、AWS/GCP 的 Kubernetes、Fleet Command、GKE Marketplace、本地 Kubernetes，甚至还有一个 MLflow Triton 插件。</li>
+<li>contract：顶层 <code>deploy/</code> 只是分类标签，没有统一框架契约；但里面的 Kubernetes 子目录通常遵循 Helm 的约定（<code>Chart.yaml</code>、<code>values.yaml</code>、<code>templates/</code>，Helm 是 Kubernetes 的包管理器），MLflow 插件则遵循 Python <code>setup.py</code> 的打包约定。</li>
+<li>open_first：<code>deploy/k8s-onprem/README.md</code>。它不是最花哨的平台，但把 Helm 部署、模型仓库、Prometheus/Grafana 监控、扩缩容和负载均衡这条主线串起来；新人不看它，容易以为 <code>deploy/</code> 只是零散云厂商脚本。</li>
+</ul>
+<h2>3. Trace one ticket across every layer it touches</h2>
+<h2>选的 ticket</h2>
+<p><strong>给 Prometheus metrics endpoint 增加可配置的 HTTP 工作线程数：新增命令行参数 <code>--metrics-thread-count</code>，默认值为 <code>1</code>，保持现有行为。</strong></p>
+<p>产品意义：在大规模集群里，Prometheus 会按固定间隔高频拉取 <code>/metrics</code>。如果 metrics endpoint 永远只有单线程，监控请求可能排队，甚至影响排障时效。这个 ticket 让运维可以调大处理 <code>/metrics</code> 的 worker 数量，而不改变默认行为。</p>
+<p>这条请求的流动路径是：</p>
+<p><code>tritonserver --metrics-thread-count=4</code><br />
+→ 命令行解析<br />
+→ 写入内存中的 <code>TritonServerParameters</code><br />
+→ <code>main()</code> 启动 metrics 服务<br />
+→ <code>HTTPMetricsServer::Create()</code><br />
+→ 底层 HTTP server 用指定线程数处理 <code>/metrics</code><br />
+→ 文档与测试</p>
+<blockquote>
+<p>这个 repo 没有数据库式“数据层”；配置只存在内存里的 <code>TritonServerParameters</code>。也没有额外后台任务，metrics 服务是启动阶段拉起的 HTTP endpoint。</p>
+</blockquote>
+<h2>要改的文件（按请求流排序）</h2>
+<ul>
+<li><code>src/command_line_parser.cc</code> — 解析 <code>--metrics-thread-count</code>，校验必须是正整数，并写入参数对象。</li>
+<li><code>src/command_line_parser.h</code> — 在 <code>TritonServerParameters</code> 增加 <code>metrics_thread_cnt_</code> 字段，声明默认值和解析入口。</li>
+<li><code>src/main.cc</code> — 在 <code>StartMetricsService()</code> 中读取 <code>g_triton_params.metrics_thread_cnt_</code>，传给 <code>HTTPMetricsServer::Create()</code>。</li>
+<li><code>src/http_server.h</code> — 修改 <code>HTTPMetricsServer::Create()</code> 签名，让它接收 metrics HTTP 线程数。</li>
+<li><code>src/http_server.cc</code> — 创建 <code>HTTPMetricsServer</code> 时使用传入的线程数，替换现在硬编码的 <code>1 /* HTTP thread count */</code>。</li>
+<li><code>docs/user_guide/metrics.md</code> — 记录 <code>--metrics-thread-count</code> 的默认值、用途和调优建议。</li>
+<li><code>src/test/command_line_parser_test.cc</code> — 断言默认值为 <code>1</code>、合法值能解析、非法值会报错。</li>
+<li><code>src/test/http_server_test.cc</code> — 更新 <code>HTTPMetricsServer::Create()</code> 的测试调用，并验证 metrics server 能按配置线程数启动、默认行为不回归。</li>
+</ul>
+<p>不需要改 <code>src/CMakeLists.txt</code>：这里复用的是已经在 <code>main</code> 和 <code>http-endpoint-library</code> 中编译的现有文件；只有新增独立源文件或独立测试文件时，才需要改对应 CMake 列表。</p>
+
+</body>
+</html>

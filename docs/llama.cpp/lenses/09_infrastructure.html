@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — llama.cpp</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — llama.cpp</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（.github/workflows/build-openvino.yml, .github/workflows/ci-self-hosted-openvino.yml, .github/workflows/build-3rd-party.yml, .github/workflows/build-and-test-snapdragon.yml, .github/workflows/build-android.yml, .github/workflows/build-apple-daily.yml, .github/workflows/build-apple.yml, .github/workflows/build-cache.yml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<p>输入实际包含 <strong>24 个 GitHub Actions workflow 文件</strong>，不是 5 个。先说结论：这是 <code>llama.cpp</code> 这类 C++ 推理引擎/CLI 的 CI 仓库，不是带 <code>docker-compose.yml</code> 或 Kubernetes 的线上服务仓库。因此：</p>
+<ul>
+<li><strong>(A) 运行平台本身的配置</strong>：GitHub Actions 的 workflow、runner 标签、CI 容器、<code>env</code>、<code>secrets</code> 引用。</li>
+<li><strong>(B) 平台运行来“部署应用”的代码</strong>：workflow 的 <code>run:</code> 里的 CMake / ctest / 容器命令；但它们只构建、测试、上传产物，<strong>没有生产部署</strong>。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>回答文件</th>
+<th>最显眼计数</th>
+<th>Reading</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td>无 <code>docker-compose.yml</code> / k8s / <code>Procfile</code> / systemd；最接近的是 <code>.github/workflows/*.yml</code></td>
+<td>0 个常驻 service；24 个 workflow；约 42 个 job 定义；12 个 job 指定 <code>container:</code></td>
+<td><strong>(A)</strong> 只有 CI 任务，不是线上服务</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像 / 构建？</td>
+<td><code>.github/workflows/*.yml</code> 的 <code>run:</code>；提供的文件里无 <code>Dockerfile</code></td>
+<td>多后端 CMake 构建：CPU、CUDA、HIP、MUSA、SYCL、Vulkan、OpenCL、OpenVINO、Android、Apple、WASI/WASM 等；CI 借用 <code>nvidia/cuda:12.6.2-devel-ubuntu24.04</code>、<code>rocm/dev-ubuntu-22.04:6.3.4</code> 等外部镜像</td>
+<td><strong>(B)</strong> 构建/测试命令，产出二进制和测试结果</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/*.yml</code></td>
+<td>24 个 workflow；覆盖 20 多种平台/后端组合；<code>build-cann.yml</code> 没有 active job</td>
+<td><strong>(A)</strong> CI 平台配置；其中 <code>run:</code> 是 <strong>(B)</strong> 构建命令</td>
+</tr>
+<tr>
+<td>4</td>
+<td>部署？</td>
+<td>无</td>
+<td>0 个 deploy script / Terraform / Ansible / release job；只有 4 个 <code>actions/upload-artifact</code> 步骤</td>
+<td><strong>(B) 缺失</strong>：只上传构建产物，不部署生产</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置与密钥？</td>
+<td><code>.github/workflows/*.yml</code> 的 <code>env:</code> / <code>secrets.*</code> / <code>permissions:</code></td>
+<td>常见 5 个 env：<code>GGML_NLOOP</code>、<code>GGML_N_THREADS</code>、<code>LLAMA_ARG_LOG_COLORS</code>、<code>LLAMA_ARG_LOG_PREFIX</code>、<code>LLAMA_ARG_LOG_TIMESTAMPS</code>；secrets 引用：<code>HF_TOKEN_CI</code>、<code>HF_TOKEN_CACHE_OUTPUT</code>、<code>QDC_API_KEY</code>、<code>github.token</code></td>
+<td><strong>(A)</strong> CI 平台配置；无 <code>.env</code> 或 secrets manager 文件</td>
+</tr>
+</tbody>
+</table>
+<p><strong>缺失说明</strong></p>
+<ul>
+<li>没有 Compose / k8s / <code>Procfile</code> / systemd，说明这个仓库不负责跑常驻服务；它是被构建和测试的库/工具。</li>
+<li>没有 <code>Dockerfile</code>，说明它不定义自己的运行时镜像；CI 直接用外部镜像做构建环境。</li>
+<li>没有 deploy / Terraform / Ansible / release 发布逻辑，说明这些 workflow 只到“构建、测试、上传产物”；正式发版如果在别处，不在这批文件里。</li>
+<li>没有 <code>.env</code>，密钥只在 <code>${{ secrets.* }}</code> 中出现，真实值在 GitHub 仓库或组织设置里。</li>
+</ul>
+<p><strong>配置在哪里？</strong><br />
+在 <code>.github/workflows/*.yml</code>。顶层看 <code>on</code>、<code>env</code>、<code>permissions</code>、<code>concurrency</code>；每个 job 看 <code>runs-on</code>、<code>container</code>、<code>strategy.matrix</code>、<code>steps</code>。密钥只写引用，不写明文。</p>
+<p><strong>部署逻辑在哪里跑？</strong><br />
+这批文件里没有部署逻辑。构建/测试逻辑跑在 GitHub-hosted runner（如 <code>ubuntu-26.04</code>、<code>windows-2025</code>、<code>macos-latest</code>）或 self-hosted runner（如 <code>[self-hosted, Linux, Intel, OpenVINO]</code>、<code>[self-hosted, Linux, gb10]</code>）上，部分 job 在 <code>container:</code> 指定的镜像内执行。Android、Snapdragon、Apple xcframework 等会通过 <code>actions/upload-artifact</code> 上传产物，但没有生产部署或发布步骤。</p>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（运行什么）：<code>.github/workflows/build-and-test-snapdragon.yml</code> 定义 3 个 job，构建并远程测试 Snapdragon 产物。</strong>
+仓库里没有 <code>docker-compose.yml</code>、k8s manifest 或 <code>Procfile</code> 那种常驻服务定义，最接近“现在跑什么”的是一组 GitHub Actions job。三个 job 是 <code>android-ndk-snapdragon</code>、<code>linux-iot-snapdragon</code> 和 <code>test-snapdragon-qdc</code>，分别做 Android 构建、Linux IoT 构建，以及 Qualcomm 设备云测试（L35、L69、L103）。测试矩阵只有 <code>SM8850</code>、<code>QCS9075M</code> 两个设备，说明团队把“能在真实终端侧跑”当成 CI 的验收线（L111）。这告诉读者：这是 llama.cpp/ggml 的多后端基础设施仓库，不是常驻 Web 服务。</p>
+<p><strong>2（镜像/构建）：<code>.github/workflows/build-cuda-ubuntu.yml</code> 用 3 个容器镜像分别编译 CUDA、HIP、MUSA 产物。</strong>
+第二个问题从“跑哪些 job”转到“每个二进制在哪个镜像里编出来”：这个工作流不是 Dockerfile，而是把构建环境直接钉在容器镜像里。<code>cuda</code> job 用 <code>nvidia/cuda:12.6.2-devel-ubuntu24.04</code>，<code>hip</code> job 用 <code>rocm/dev-ubuntu-22.04:6.3.4</code>，<code>musa</code> job 用 <code>registry.mthreads.com/.../musa_sdk:5.2.0-devel-ubuntu22.04-s5000</code>（L45、L101、L152）。实际构建命令是 CMake，例如 CUDA 分支用 <code>-DGGML_CUDA=ON</code> 并执行 <code>cmake --build build</code>（L77-L85）。这体现团队用“供应商镜像 + CMake 开关”隔离不同 GPU 后端，而不是维护很多 Dockerfile。</p>
+<p><strong>3（构建与发布）：<code>.github/workflows/build-android.yml</code> 有 3 个 job，并把 1 个 Android CPU 产物上传成 artifact。</strong>
+编译成功之后要问“谁能拿到产物”：这里 CI 负责构建和上传 artifact，但没有看到 registry push 或 release 发布。三个 job 是 <code>default</code>、<code>ndk</code>、<code>arm64</code>（L39、L66、L104）；其中 <code>ndk</code> job 在 <code>ghcr.io/snapdragon-toolchain/arm64-android:v0.3</code> 容器里用 CMake 构建并安装到 <code>pkg-adb/llama.cpp</code>（L69、L93-L95）。上传名是 <code>llama-cpp-android-arm64-cpu</code>，路径是 <code>pkg-adb/llama.cpp</code>（L97-L102）。这说明当前仓库的“发布”还停留在 CI artifact 层，适合测试和下游客端取用，不是生产部署发布。</p>
+<p><strong>4（部署时跑什么）：没有 deploy 文件；最接近的是 <code>test-snapdragon-qdc</code> 远程测试，不是部署。</strong>
+artifact 上传之后本来该有“怎么上线/回滚”，但材料里没有 <code>deploy.sh</code>、Terraform、Ansible 或 release 发布 job。唯一像“对真实环境执行”的是 QDC job：它 <code>needs</code> 两个构建 job，然后下载 artifact，再用 <code>scripts/snapdragon/qdc/run_qdc_jobs.py</code> 在 <code>SM8850</code>/<code>QCS9075M</code> 上跑测试（L103-L105、L153）。它需要 <code>QDC_API_KEY</code> secret 才会执行（L146-L151）。所以这个仓库不负责生产部署；部署和回滚逻辑要么在别的仓库，要么就是人工/外部流程。</p>
+<p><strong>5（靠什么粘合）：<code>ci-self-hosted-openvino.yml</code> 用 1 个 secret 和 6 个 env 项控制 CI。</strong>
+最后，这些 job 靠什么拿到版本、日志开关和外部 token？答案是 GitHub Actions 的 <code>env:</code> 和 <code>secrets</code>，不是 <code>.env</code> 文件或 secrets manager。<code>ci-self-hosted-openvino.yml</code> 顶部有 <code>HF_TOKEN: ${{ secrets.HF_TOKEN_CI }}</code>，再加 <code>GGML_NLOOP</code>、<code>GGML_N_THREADS</code>、<code>LLAMA_ARG_LOG_*</code> 等 5 个环境变量（L41-L48）。OpenVINO 版本则被硬编码在 job env 里：<code>OPENVINO_VERSION_MAJOR</code> 和 <code>OPENVINO_VERSION_FULL</code>（<code>build-openvino.yml</code> L51-L54）；Snapdragon 测试用 <code>QDC_API_KEY</code>（<code>build-and-test-snapdragon.yml</code> L146-L148）。这告诉读者团队用 CI 变量保证可重复构建，用 secret 接外部模型缓存和设备云，配置边界清楚但散在各工作流里。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>先说明：给出的文件全是 <code>.github/workflows/build-*.yml</code>，没有生产部署脚本、Compose、Dockerfile 或 registry push 步骤；因此不存在真正的“新版本接流量、旧实例停止”链路。下面选最接近发布的一次交付作为代表：<code>CI (android)</code> 的 NDK job 把 Android arm64 产物上传为 GitHub Actions Artifact。</p>
+<ul>
+<li>
+<p><strong>Hop 1（触发 CI）</strong>：用户还看不到新版本；这次推送只决定“是否开始交付”。<code>on.push.branches: [master]</code> 且 <code>paths</code> 命中 <code>.github/workflows/build-android.yml</code> 等文件时，GitHub 创建 <code>CI (android)</code> workflow run（<code>.github/workflows/build-android.yml:5-15</code>），touches CI。<code>concurrency.cancel-in-progress: true</code> 会取消被新推送取代的旧 run（<code>:27-29</code>），但这不是下线线上旧版本。</p>
+</li>
+<li>
+<p><strong>Hop 2（分配 runner 与容器）</strong>：上一跳只排队，这一跳把工作交给干净执行环境；对用户而言编译尚未开始，但可复现环境已确定。<code>ndk</code> job 调度到 <code>ubuntu-26.04</code>，并用 <code>container.image: ghcr.io/snapdragon-toolchain/arm64-android:v0.3</code> 启动容器（<code>.github/workflows/build-android.yml:66-69</code>），touches what-runs/image。</p>
+</li>
+<li>
+<p><strong>Hop 3（取源码）</strong>：环境就绪后，职责变成把要发布的代码放进工作区；用户仍看不到产物。<code>actions/checkout@v6</code> 拉取仓库，配置 <code>fetch-depth: 0</code>、<code>lfs: false</code>（<code>.github/workflows/build-android.yml:79-83</code>），touches config/CI。</p>
+</li>
+<li>
+<p><strong>Hop 4（装编译依赖）</strong>：源码到位后，这一跳补齐容器内缺少的编译工具；对最终产物可用性而言，它保证后续命令不会因环境缺包失败。<code>apt-get update &amp;&amp; apt-get install -y build-essential</code>（<code>.github/workflows/build-android.yml:85-88</code>），touches what-runs/config。</p>
+</li>
+<li>
+<p><strong>Hop 5（CMake 配置）</strong>：依赖装好后，职责从“准备机器”转为“确定 Android 构建参数”；产品层面开始决定产物针对哪种 ABI 和 CPU 能力。<code>cmake -D ANDROID_ABI=arm64-v8a -D ANDROID_PLATFORM=android-31 -D CMAKE_TOOLCHAIN_FILE=${ANDROID_NDK_ROOT}/build/cmake/android.toolchain.cmake -G Ninja ... -B build</code>（<code>.github/workflows/build-android.yml:90-93</code>），touches config。</p>
+</li>
+<li>
+<p><strong>Hop 6（编译）</strong>：配置完成后，这一跳真正把 C/C++ 源码变成可运行二进制；这是用户最终下载内容的核心。<code>cmake --build build</code>（<code>.github/workflows/build-android.yml:90-94</code>），touches what-runs。</p>
+</li>
+<li>
+<p><strong>Hop 7（安装/打包到 prefix）</strong>：编译成功后，职责转为把 <code>build</code> 目录里的产物整理成可交付目录；用户拿到的是干净包，而不是中间文件。<code>cmake --install build --prefix pkg-adb/llama.cpp</code>（<code>.github/workflows/build-android.yml:95</code>），touches deploy。</p>
+</li>
+<li>
+<p><strong>Hop 8（上传 artifact，发布完成；旧版未由本代码退休）</strong>：打包完成后，这一跳把新版本放到 GitHub Actions Artifact 供下游下载；对产品而言，“新版本可用”等价于该 run 的 artifact 可获取。<code>actions/upload-artifact@v6</code>，<code>name: llama-cpp-android-arm64-cpu</code>，<code>path: pkg-adb/llama.cpp</code>（<code>.github/workflows/build-android.yml:97-102</code>），touches deploy。代码里没有 registry push、健康检查或旧 artifact 删除；旧版本只会在 GitHub 保留期到期后由平台清理，不是这次 deploy 主动“退休”。</p>
+</li>
+</ul>
+<p>这段追踪暴露的是：该仓库把 CI 当成交付边界，产物通过 GitHub Actions Artifact 交给下游，而不是通过镜像仓库和编排系统发布到服务器。所谓“新版本上线”实际是某次 workflow run 的 artifact 可下载，“旧版本退休”依赖平台保留策略而非 deploy 代码。若要真正生产部署，还缺少 registry、部署脚本、健康检查、流量切换和旧实例停止这些环节。</p>
+
+</body>
+</html>

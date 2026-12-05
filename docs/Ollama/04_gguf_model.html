@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gguf.Model</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: gguf.Model</h1>
+<p>你下载了一个 40 GB 的模型，它躺在磁盘上是五个文件：</p>
+<pre><code>sha256-3a1f...-00001-of-00005.gguf
+sha256-3a1f...-00002-of-00005.gguf
+...
+</code></pre>
+<p>现在调度器要回答三个问题，才能决定这次请求能不能跑：</p>
+<ul>
+<li>这个模型有多少参数、什么架构？</li>
+<li>它的训练上下文长度是多少？用户请求 32k，会不会超？</li>
+<li>需要多少 VRAM？</li>
+</ul>
+<p>注意：<strong>这三个问题都不需要读那 40 GB 的权重</strong>。权重是书的正文，而这三个问题只需要书的目录和索引——第几章讲什么、总共多少页、索引里某个词出现在哪几页。</p>
+<p><code>gguf.Model</code> 就是 Ollama 对「这本书的目录和索引」的抽象。它把 GGUF 文件的元数据（key-value）和张量信息（tensor info）读出来，聚合成一个逻辑模型；多个分片文件在它眼里是一本书的多个分册，而不是五本独立的书。</p>
+<blockquote>
+<p>本章引用采用 <code>path:line</code> 形式，行号与文末所附源码片段一致；片段未覆盖的 <code>File</code>/<code>Open</code>/<code>readArrayData</code>/<code>TensorReader</code> 细节保留原意并标注「待核」。</p>
+</blockquote>
+<hr />
+<h2>4.1 先看 GGUF 文件里到底有什么</h2>
+<p>GGUF 文件是<strong>顺序</strong>排布的，从头到尾分四段：</p>
+<pre><code>[ magic &quot;GGUF&quot; ][ version ][ tensor 数量 ][ key-value 数量 ]
+[ key-value 表 ]        ← 元数据：架构、层数、上下文长度、tokenizer 词表……
+[ tensor info 表 ]      ← 每个张量的名字、维度、类型、相对偏移
+[ 对齐填充 ]
+[ tensor data ]         ← 真正的权重，占 99% 的体积
+</code></pre>
+<p>关键点：<strong>前两段（目录）在文件开头，最后一段（正文）在文件末尾</strong>。所以你可以只读文件头几 MB 就拿到全部结构信息，然后关掉文件走人。</p>
+<p><code>File</code> 是对单个 GGUF 文件的「只读目录」句柄；它内部的 <code>lazy</code> 字段、<code>Open</code> 入口以及按 <code>maxArraySize</code> 跳过数组的具体实现不在本章所附片段中，相关行号与细节「待核」。本章真正要展开的是 <code>fs/gguf/model.go</code>：它把多个 <code>File</code> 的目录信息聚合成一个逻辑模型。</p>
+<p><code>Model</code> 小得让人意外（<code>fs/gguf/model.go:14</code>）：</p>
+<pre><code class="language-go">type Model struct {
+	files    []string
+	fileSize uint64
+	kv       *Metadata
+	tensors  Tensors
+}
+</code></pre>
+<p>四个字段，每个都对应一个「索引」维度：</p>
+<ul>
+<li><code>files</code>：这本书由哪几个分册组成，主文件在第一个；</li>
+<li><code>fileSize</code>：所有分册的字节数总和，用来估磁盘、内存或传输成本；</li>
+<li><code>kv</code>：合并后的 key-value 目录；</li>
+<li><code>tensors</code>：合并后的张量索引，外加总字节数。</li>
+</ul>
+<p>入口是 <code>ReadModel</code>（<code>fs/gguf/model.go:24</code>）：</p>
+<pre><code class="language-go">func ReadModel(path string, maxArraySize int, shards ...string) (*Model, error) {
+	paths := make([]string, 1, len(shards)+1)
+	paths[0] = path
+	paths = append(paths, shards...)
+	// ... 逐个读
+}
+</code></pre>
+<p>第一个参数是主文件，<code>shards</code> 是其余分片。<strong>顺序很重要</strong>，因为主文件决定了「这本书的元数据以谁为准」。</p>
+<hr />
+<h2>4.2 maxArraySize：为什么要「假装没看见」一个大数组</h2>
+<p>GGUF 的 key-value 里有几个<strong>巨大</strong>的数组：<code>tokenizer.ggml.tokens</code>（十几万个字符串）、<code>tokenizer.ggml.merges</code>（几十万个字符串）。它们是给 tokenizer 用的，加起来可能有几十 MB。</p>
+<p>但对「这个模型能不能跑」这个问题，它们毫无用处。</p>
+<p>所以读取层提供了 <code>maxArraySize</code>：数组太大时，跳过内容，但记住长度，让文件指针正确前移，后续解析不受影响。具体的 <code>readArrayData</code>/<code>readArrayString</code> 跳过逻辑不在本章所附片段中，相关实现「待核」。</p>
+<p>从调用方看，这个参数不是全局常量，而是由场景决定的：</p>
+<table>
+<thead>
+<tr>
+<th>调用方</th>
+<th style="text-align:right">maxArraySize</th>
+<th>为什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>server/model.go</code>（create 时读 blob）</td>
+<td style="text-align:right"><code>1</code></td>
+<td>只要 <code>general.*</code> 标量和参数计数，越省越好；调用点见 <code>server/model.go:80</code></td>
+</tr>
+<tr>
+<td><code>llm.LoadModel</code>（调度加载）</td>
+<td style="text-align:right"><code>1024</code></td>
+<td>需要少量小数组（如 per-layer 配置），不需要词表；调用点见 <code>server/sched.go:570</code></td>
+</tr>
+<tr>
+<td><code>gguf.Open</code>（公开 API）</td>
+<td style="text-align:right"><code>-1</code></td>
+<td>全都要，调用方自己负责；该入口不在所附片段中，行号「待核」</td>
+</tr>
+</tbody>
+</table>
+<p><strong>代价是什么？</strong> 跳过之后你就真的拿不到那个数组了，只有长度。如果某个上层逻辑后来发现需要词表，它必须重新打开文件、用更大的 <code>maxArraySize</code> 再读一遍。这是用「可能重复读」换「每次都少读几十 MB」。</p>
+<hr />
+<h2>4.3 <code>Model</code>：四个字段，一个逻辑模型</h2>
+<p>真正的聚合发生在 <code>fs/gguf/model.go</code>。<code>ReadModel</code> 对每个路径逐个读取元数据（<code>fs/gguf/model.go:37</code>），并通过 <code>os.Stat</code> 累积文件大小。它没有缓存：每次进来都会重新打开分片、重新读元数据头和 <code>stat</code> 文件。这也是后面「负载下的表现」要讨论的成本来源。</p>
+<p>循环体里的第一个分支是主文件：</p>
+<pre><code class="language-go">if i == 0 {
+	kvCopy := *metadata
+	kvCopy.values = maps.Clone(metadata.values)
+	kv = &amp;kvCopy
+	architecture = metadata.Architecture()
+	fileType = metadata.FileType()
+}
+</code></pre>
+<p>第 0 个文件：把它整个 key-value 表<strong>克隆</strong>一份作为基准。为什么要 <code>maps.Clone</code>（<code>fs/gguf/model.go:51</code>）？因为 <code>metadata</code> 来自 <code>ReadFileMetadata</code>，它可能被别处持有或复用；如果直接在上面写 <code>general.parameter_count</code>（后面确实要写），就会污染别人的数据。这是「值语义防御」——花一次浅拷贝，换掉一整类隐蔽 bug。</p>
+<p>第 1 到 N 个文件：<strong>不合并 key-value</strong>，只做两件事——校验一致性，累积计数。这样做的好处是规则简单：主片决定元数据，分片只负责证明「我们确实属于同一本书」。</p>
+<hr />
+<h2>4.4 分片聚合的三道校验</h2>
+<p><code>ReadModel</code> 对每个分片做严格检查。这三段代码值得逐行看，因为如果它们缺失，模型加载失败通常会表现为「跑到一半崩溃」或「输出乱码」，极难排查。</p>
+<p><strong>第一道：架构必须一致。</strong></p>
+<p>在 <code>fs/gguf/model.go:56</code>：</p>
+<pre><code class="language-go">if arch := metadata.Architecture(); architecture != &quot;unknown&quot; &amp;&amp; arch != &quot;unknown&quot; &amp;&amp; arch != architecture {
+	return nil, fmt.Errorf(&quot;%w GGUF shard %q architecture %q does not match %q&quot;,
+		ErrUnsupported, path, arch, architecture)
+}
+</code></pre>
+<p>注意 <code>!= &quot;unknown&quot;</code> 这个条件：有些工具生成的 GGUF 不写 <code>general.architecture</code>，这时候不能误判成「不一致」。只有<strong>两边都明确知道</strong>且不相等时才报错。</p>
+<p><strong>第二道：量化类型必须一致。</strong></p>
+<p>同样的形状，在 <code>fs/gguf/model.go:59</code> 检查 <code>FileType()</code>。一个 <code>q4_K_M</code> 的主文件和 <code>q8_0</code> 的分片混在一起，加载器会因为张量类型对不上而崩溃——但那是在分配了几十 GB 之后。</p>
+<p><strong>第三道：张量名不能重复。</strong></p>
+<p>在 <code>fs/gguf/model.go:70</code>：</p>
+<pre><code class="language-go">for _, tensor := range metadata.tensors {
+	if _, ok := tensorNames[tensor.Name]; ok {
+		return nil, fmt.Errorf(&quot;%w GGUF contains duplicate tensor %q&quot;, ErrUnsupported, tensor.Name)
+	}
+	tensorNames[tensor.Name] = struct{}{}
+</code></pre>
+<p>用一个跨分片的 <code>map[string]struct{}</code> 记录所有见过的张量名。这挡住的是最经典的用户错误：<strong>同一片被传了两次</strong>（比如 shard 列表里把 <code>00001-of-00005</code> 写了两次，而漏了 <code>00002</code>）。没有这道检查，加载器会看到「同名张量两份」，然后要么后者覆盖前者（悄悄算错），要么在 GPU 上分配两倍显存。</p>
+<p>除了这三道，还有一组<strong>溢出检查</strong>，看起来啰嗦但必要。文件大小累加、参数计数累加、张量字节数累加之前都要检查是否越过 <code>math.MaxUint64</code>。为什么？因为这些数字后来会被拿去<strong>算显存</strong>。如果 <code>parameterCount</code> 因溢出变成一个很小的数，调度器会兴奋地说「这个 40B 模型只要 2 GB 显存」，然后 <code>llama-server</code> 在 CUDA 里 OOM。宁可在读元数据时报错，也不要让错误数字流进调度器。</p>
+<p>所有这些问题共用同一个 sentinel：<code>ErrUnsupported</code>。上层可以用 <code>errors.Is(err, gguf.ErrUnsupported)</code> 统一判断「这个文件我读不了」；create 路径也有自己的错误分类，具体转换点不在本片段中，「待核」。</p>
+<hr />
+<h2>4.5 聚合后必须改写的那一行</h2>
+<p>循环结束后只有两行收尾代码，但它是整个函数最微妙的地方（<code>fs/gguf/model.go:86</code>）：</p>
+<pre><code class="language-go">kv.parameterCount = parameterCount
+kv.values[&quot;general.parameter_count&quot;] = Value{value: parameterCount}
+</code></pre>
+<p>为什么非改不可？因为<strong>每个分片文件里都写着自己的 <code>general.parameter_count</code>，那是它自己那部分</strong>。主文件说「我有 8B 参数」，五个分片加起来其实是 40B。如果不改写，上层拿到的永远是第一册的页数，而不是全书的页数。</p>
+<p>这行代码也解释了为什么前面要 <code>maps.Clone</code>——不 clone 就是在别人的 map 上动手。</p>
+<p><code>Tensors</code> 的构造同理：</p>
+<pre><code class="language-go">return &amp;Model{
+	files:    paths,
+	fileSize: fileSize,
+	kv:       kv,
+	tensors:  Tensors{items: tensors, size: tensorBytes},
+}, nil
+</code></pre>
+<p><code>tensorBytes</code> 是循环里逐张量累加出来的：先取 <code>tensor.NumBytes()</code>，溢出检查后累加。<strong>这个数字是调度器的输入</strong>，不是事后从文件大小推的——因为文件大小包含了对齐填充和 key-value 表，而 <code>tensorBytes</code> 才是真正的权重字节数。</p>
+<p><code>fileSize</code> 也有独立用途。比如 split 模型物化时，优先使用 <code>Model.FileSize()</code>，拿不到再退回 <code>os.Stat</code>。这部分调用在完整源码中存在，具体行号不在本章所附片段中，「待核」。</p>
+<hr />
+<h2>4.6 谁在用它，怎么用</h2>
+<p>先看调度器这一侧。<code>server/sched.go:570</code> 在决定要不要加载模型之前，先把元数据捞出来：</p>
+<pre><code class="language-go">f, loadErr = llm.LoadModel(req.model.ModelPath, 1024, req.model.ModelShardPaths...)
+if loadErr != nil {
+	req.errCh &lt;- loadErr
+	return false
+}
+</code></pre>
+<p>拿到 <code>f *gguf.Model</code> 之后，马上用两样东西：纠偏后的上下文长度和显存预估。<code>PredictServerVRAM</code> 需要 <code>f</code> 里的张量字节数，才能算出「这个模型在这些 GPU 上要占多少显存」。也就是说：<strong><code>gguf.Model</code> 存在的意义，是让调度器在承诺分配显存之前，就能拿到足够多的确定性答案。</strong></p>
+<p>再看真正的加载路径，<code>llm/server.go:111</code> 有一个很典型的「用元数据纠偏」：</p>
+<pre><code class="language-go">trainCtx := f.KV().ContextLength()
+if opts.NumCtx &gt; int(trainCtx) &amp;&amp; trainCtx &gt; 0 {
+	slog.Warn(&quot;requested context size too large for model&quot;, &quot;num_ctx&quot;, opts.NumCtx, &quot;n_ctx_train&quot;, trainCtx)
+	opts.NumCtx = int(trainCtx)
+}
+</code></pre>
+<p>用户请求 <code>num_ctx=131072</code>，但模型的 <code>n_ctx_train</code> 只有 32768。不是报错拒绝，而是<strong>静默截断到训练长度并打一条 warn</strong>。判断依据就是 <code>f.KV().ContextLength()</code>（<code>llm/server.go:111</code>）——一个纯粹的元数据查询，不需要碰任何权重。</p>
+<p>同样的规则也会提前在调度阶段用一次，因为显存预估要基于纠偏后的 <code>num_ctx</code>。<strong>同一个元数据被两处消费</strong>——这正是把元数据抽象成对象的好处：不需要两套解析逻辑。</p>
+<p>下面这张图串起一次完整的加载决策：</p>
+<pre class="mermaid">sequenceDiagram
+    participant S as Scheduler
+    participant L as Loader
+    participant R as ReadModel
+    participant F as Shard File
+    S->>L: Ask for model metadata
+    L->>R: ReadModel with primary path and shards
+    loop Each shard
+        R->>F: Read header and key value table
+        F-->>R: Metadata plus tensor index
+    end
+    R->>R: Validate architecture and merge counts
+    R-->>L: Aggregated metadata only
+    L-->>S: Model handle
+    S->>S: Clamp context to training length
+</pre>
+<p>请注意最后一步之前的所有箭头：<strong>没有一个箭头触碰 tensor data</strong>。</p>
+<hr />
+<h2>4.7 <code>Tensors</code>：按前缀算账</h2>
+<p><code>Tensors</code> 是一个只读视图，只有两个主要方法。<code>Items</code> 按前缀筛选张量；实现里如果没有传前缀，就返回全部；否则只按第一个前缀匹配，并把命中的张量逐个 clone。为什么不支持多个前缀？因为 <code>Items</code> 的典型用途是诊断和展示，简单可预期比「一次匹配很多模式」更重要。</p>
+<p><code>Size</code> 按前缀累加字节数（<code>fs/gguf/model.go:150</code>）：</p>
+<pre><code class="language-go">func (t Tensors) Size(prefixes ...string) uint64
+</code></pre>
+<p>为什么是<strong>前缀</strong>而不是精确名字？因为张量命名有规律。一个 Transformer 的注意力层张量大概长这样：</p>
+<pre><code>blk.0.attn_q.weight
+blk.0.attn_k.weight
+blk.0.attn_v.weight
+blk.0.ffn_gate.weight
+...
+blk.31.attn_q.weight
+</code></pre>
+<p>想知道「注意力部分占多少字节」，就传 <code>blk.*.attn_</code> 之类的前缀。想知道「MoE 专家总共多大」，就传对应的前缀。<strong>不需要遍历全部张量名再自己 grep</strong>。</p>
+<p>两个方法有一个重要的不对称：</p>
+<ul>
+<li><code>Items()</code> 会逐个 clone 张量信息，把每个张量的 <code>Shape</code> 切片也复制一份——调用方拿到的是一份可以随便改的独立数据；</li>
+<li><code>Size()</code> 不复制任何东西，只是累加 <code>tensor.NumBytes()</code>（<code>fs/gguf/model.go:150</code>）。</li>
+</ul>
+<p>所以热路径（显存预估）用 <code>Size</code>，冷路径（诊断、展示、逐层分析）用 <code>Items</code>。这是一个非常朴素的取舍：<strong>防御性拷贝按需提供，不在高频路径上白花分配。</strong></p>
+<p><code>Model</code> 自己的访问器也遵循同样的原则：<code>Files()</code> 返回克隆后的文件列表，但 <code>KV()</code> 和 <code>Tensors()</code> 直接返回内部指针或值。所有访问器都有 nil 检查，<code>nil</code> 的 <code>*Model</code> 返回零值而不是 panic——这让「模型还没加载时打印元数据」这类调试代码不用到处写 <code>if m != nil</code>。</p>
+<hr />
+<h2>4.8 <code>Model</code> 有意不提供的东西</h2>
+<p>回头看 <code>Model</code> 的方法列表：<code>Files</code>、<code>FileSize</code>、<code>KV</code>、<code>Tensors</code>。<strong>没有 <code>TensorReader</code>。</strong></p>
+<p><code>File</code> 侧可能提供按张量读取数据的能力，但 <code>Model</code> 不暴露它。为什么？因为<strong>张量的 <code>Offset</code> 是相对于各自文件的数据区起点的</strong>。聚合之后，<code>blk.17.ffn_down.weight</code> 到底在第 3 片的哪个字节？<code>Tensors</code> 里只剩一个 <code>TensorInfo</code>，没有「它来自哪个文件」的信息。<code>File</code> 侧如何计算绝对偏移、如何做完整性校验，本章所附片段未包含，相关实现「待核」。</p>
+<p>这是刻意的边界：<code>gguf.Model</code> 是<strong>元数据层</strong>，不是<strong>读取层</strong>。真正要读权重的是 <code>llama-server</code> 子进程，它拿到的是文件路径列表，自己按 GGUF 规范打开分片。Go 侧不需要重复实现一遍分片寻址。分片物化与别名目录的处理在 <code>llm/model_split.go</code> 中有独立逻辑，但那属于启动准备，不属于 <code>gguf.Model</code> 的元数据职责。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么不在 <code>ReadModel</code> 里就把张量数据加载进来？</strong></p>
+<p>因为调用它的两个场景都不需要数据。调度器要的是「多少字节」，加载器要的是「上下文多长」，create 路径要的是「参数多少」。如果要加载数据，一个 40 GB 模型的首次请求会多花几十秒在磁盘 IO 上，而结果只用来填三个整数。反过来，代价是：任何真正要读权重的场景都必须自己再走一遍分片寻址逻辑，这份逻辑在 Go 侧和 <code>llama-server</code> 侧各有一份。<code>llama-server</code> 侧实现细节「待核」。</p>
+<p><strong>为什么元数据只用第一个分片，而不是逐字段合并？</strong></p>
+<p>GGUF 分片的约定就是「每片都带一份完整的 <code>general.*</code> 元数据，但只有主片的 <code>tokenizer.*</code> 是权威的」。<code>ReadModel</code> 只把第 0 个文件的 key-value 克隆为基准（<code>fs/gguf/model.go:51</code>），后续分片只校验架构（<code>fs/gguf/model.go:56</code>）和量化类型（<code>fs/gguf/model.go:59</code>）。逐字段合并需要一个「哪个 key 该信谁」的规则表，规则表本身会成为维护负担和 bug 来源。取主片、只校验架构与量化类型一致，是<strong>用严格换简单</strong>：不一致就报错，让用户重新下载，而不是猜。</p>
+<p>代价是：如果某个工具生成的分片主片缺了某些可选字段，聚合后的 <code>Model</code> 就拿不到这些字段。此时应把它当作生成器的问题，而不是让聚合器承担「猜字段」的职责。</p>
+<p><strong>为什么用 <code>lazy</code> 而不是「打开时全扫一遍」？</strong></p>
+<p>因为一次完整的 key-value 扫描意味着要读完那几十 MB 的 tokenizer 数组。<code>lazy</code> 与 <code>maxArraySize</code> 的具体实现不在本章所附片段中，「待核」；但从调用方可以确认：create 路径用 <code>maxArraySize=1</code>（<code>server/model.go:80</code>）在毫秒级完成元数据提取，调度加载用 <code>1024</code>（<code>server/sched.go:570</code>）。代价是<strong>错误延迟暴露</strong>：打开成功不代表文件没问题，真正的解析错误可能等到访问 <code>KeyValues()</code> 或 <code>TensorInfos()</code> 时才浮现。只调用打开接口而不消费内容，你永远不知道这个文件是不是坏的。</p>
+<p><strong>负载下的表现如何？</strong></p>
+<p><code>ReadModel</code> 没有缓存。每次调度器尝试加载模型，都会重新读全部分片的元数据（<code>fs/gguf/model.go:37</code>）。对于一个 5 分片的模型，这是 5 次打开文件、读头几 MB。在单模型、低频加载的场景下完全无所谓；但在「多个模型反复换入换出」的压力测试里，这部分开销会稳定地出现在每个 load 尝试上。张量索引表的扫描量约为 <code>张量数 × 每条记录大小</code>（该估算「待核」），1000 个张量并不大——真正的成本在打开文件和读 key-value 表头，不在数据量。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：为什么 GGUF 把元数据和张量数据分成两段，<code>gguf.Model</code> 只读前一段？</strong></p>
+<p>答：因为「这个模型是什么」和「这个模型的权重是什么」是两个不同频率的问题。前者每次加载都要问，答案只有几 KB；后者只有推理时才需要，答案是几十 GB。把两者放在文件的不同位置，就能用一次顺序读拿到结构、用 mmap 或分块读拿到权重。<code>ReadModel</code> 的入口在 <code>fs/gguf/model.go:24</code>，调度器通过 <code>LoadModel</code> 调用它（<code>server/sched.go:570</code>），拿到的只是元数据；加载器后来读 <code>ContextLength()</code>（<code>llm/server.go:111</code>），同样不碰权重。边界是：任何需要读权重按字节寻址的场景，必须回到单个 <code>File</code>，因为聚合后的 <code>TensorInfo</code> 不再携带「来自哪个分片」的信息。</p>
+<p><em>常见误区</em>：说「因为元数据小所以放在前面」。大小不是原因，<strong>访问频率和时序</strong>才是——如果元数据也很大（比如词表几十 MB），仍然会放在前面，只是要用 <code>maxArraySize</code> 跳过。</p>
+<p><strong>Q2：分片 GGUF 聚合时要做哪些一致性校验？漏掉一个会怎样？</strong></p>
+<p>答：三道：架构名一致（<code>fs/gguf/model.go:56</code>）、量化类型一致（<code>fs/gguf/model.go:59</code>）、张量名不重复（<code>fs/gguf/model.go:70</code>）。另外还有一组溢出检查，防止累加后的参数计数或字节数回绕成小数字。漏掉架构校验，加载器会在启动 <code>llama-server</code> 后用错的计算图配置；漏掉量化类型校验，会在分配了几十 GB 显存之后才因为张量类型不匹配崩溃；漏掉张量名去重，同一分片被传两次时会出现「同名张量两份」，要么静默覆盖算错，要么双倍分配显存。所有错误都用 <code>ErrUnsupported</code> 包装，让上层能统一识别。</p>
+<p><em>常见误区</em>：只提「检查文件是否存在 / 大小是否对」。这些是文件层的事，<code>ReadModel</code> 关心的是<strong>跨文件的语义一致性</strong>。</p>
+<p><strong>Q3：<code>maxArraySize</code> 这个参数解决什么问题？代价是什么？</strong></p>
+<p>答：GGUF 的 key-value 里有几个几十 MB 的数组（tokenizer 词表、merge 规则），对「模型能不能跑」这个问题毫无用处。读取层在数组长度超过 <code>maxArraySize</code> 时不读内容、只记长度，然后文件指针照样前移；具体跳过实现不在本章片段中，「待核」。这样 create 路径可以用 <code>maxArraySize=1</code> 在毫秒级完成元数据提取（<code>server/model.go:80</code>），调度加载用 <code>1024</code>（<code>server/sched.go:570</code>）。代价是：被跳过的数组之后就拿不到了，上层如果后来发现需要，必须重新打开文件再读一遍——用「可能重复读」换「每次都少读几十 MB」。</p>
+<p><em>常见误区</em>：以为这是「流式解析」或「懒加载」。懒加载和主动丢弃是两件事，<code>maxArraySize</code> 解决的是「明知道不需要的大数组不要读」。</p>
+<p><strong>Q4：<code>Tensors.Items()</code> 和 <code>Tensors.Size()</code> 为什么一个有防御性拷贝、一个没有？</strong></p>
+<p>答：<code>Items()</code> 返回 <code>[]TensorInfo</code>，每个 <code>TensorInfo</code> 里有一个 <code>Shape []uint64</code> 切片。如果不 clone，调用方改一下 shape 就污染了 <code>Model</code> 的内部状态——而这个 <code>Model</code> 可能正被调度器共享。所以 <code>Items()</code> 在追加命中项时会 clone 张量信息，连 <code>Shape</code> 也复制。<code>Size()</code> 只返回一个 <code>uint64</code>（<code>fs/gguf/model.go:150</code>），没有任何共享的可变状态，所以不需要拷贝。热路径（显存预估）走 <code>Size</code>，冷路径（诊断展示）走 <code>Items</code>，这样高频调用不产生额外分配。这是一个典型的「按需为安全性付费」的取舍。</p>
+<p><em>常见误区</em>：说「Go 里切片是引用类型所以要拷贝」。真正的原因是<strong>跨边界共享可变状态</strong>，而不是语言特性——如果 <code>Shape</code> 是定长数组，这个问题就不存在了。</p>
+<p><strong>Q5：如果聚合后的 <code>Model</code> 需要读某个张量的原始字节，应该怎么办？</strong></p>
+<p>答：不应该让 <code>gguf.Model</code> 承担这个职责。<code>Model</code> 是元数据层，聚合后的 <code>TensorInfo</code> 没有携带「来自哪个分片」的信息；片段中的 <code>Model</code> 访问器也只暴露文件列表、文件大小、KV 和 Tensors。需要读权重时，应回到单个 <code>File</code> 或交给真正加载权重的子进程，由它按分片路径和 GGUF 规范自行寻址。这样边界清晰：元数据层回答「是什么、多大、上下文多长」，读取层回答「字节在哪里、怎么读」。至于 <code>File</code> 侧具体的 <code>TensorReader</code>/偏移校验实现，本章所附片段未包含，「待核」。</p>
+<p>这也正是 <code>gguf.Model</code> 作为元数据层的边界：它把能提前回答的问题答完，把必须读权重的问题留给真正的加载器。</p>
+<nav class="bottom"><span><a href="03_chatrequest.html">← ChatRequest</a></span><span><a href="05_manifest.html">manifest →</a></span></nav>
+</body>
+</html>

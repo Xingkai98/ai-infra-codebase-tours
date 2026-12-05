@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — TensorRT-LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — TensorRT-LLM</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/cross_layer_expert_prefetch/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/indexer_layer_front/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/kernels/k3_moe_engines/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/attention/index_score_runtime.py, tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/api/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/kernels/moe/engine/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/kernels/moe/engine/fused/<strong>init</strong>.py, tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/runtime/<strong>init</strong>.py…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<h2>范围说明</h2>
+<p>下面只根据给定爬取片段建图；完整 TRT-LLM 中还有大量文件未出现在输入里。箭头右边的“未给出”表示该 import 目标不在本次输入中，不代表库里不存在。行数按爬取内容计，末尾空行不计；<code>modelConfig.h</code> 是截断片段，按已有 284 行计。</p>
+<hr />
+<h2>依赖图：谁 import 谁</h2>
+<pre><code class="language-text">GLM_PREFETCH
+  -&gt; ...dispatch                         (未给出)
+  -&gt; .spec_experts                       (未给出)
+
+GLM_INDEXER_FRONT
+  -&gt; ...native_ops                       (未给出)
+  -&gt; ...dispatch.register                (未给出)
+  -&gt; .cp_indexer_decode                   (未给出)
+  -&gt; .query_proj                          (未给出)
+  -&gt; .rope                                (未给出)
+
+M3_INDEX_RUNTIME
+  -&gt; cutlass
+  -&gt; torch
+  -&gt; cutlass.cute
+  -&gt; tensorrt_llm.logger
+  -&gt; .m3_index_score                      (未给出)
+  -&gt; tensorrt_llm._torch.kernels.blackwell.cute_ptx_utils  (方法内，未给出)
+  -&gt; tensorrt_llm._utils                  (方法内，未给出)
+
+TP4C1_API
+  -&gt; .contracts                           (未给出)
+  -&gt; .ctx                                 (未给出)
+  -&gt; .modules                             (未给出)
+  -&gt; .params                              (未给出)
+  -&gt; .pdl                                 (未给出)
+  -&gt; .stage                               (未给出)
+  -&gt; .variant                             (未给出)
+
+PY_MODEL_CONFIG
+  -&gt; dataclasses
+  -&gt; typing
+  -&gt; .._utils                             (未给出)
+  -&gt; ..llmapi.kv_cache_type               (未给出)
+  -&gt; ..quantization                       (未给出)
+
+CPP_MODEL_CONFIG
+  -&gt; tensorrt_llm/common/assert.h
+  -&gt; tensorrt_llm/common/logger.h
+  -&gt; tensorrt_llm/common/quantization.h
+  -&gt; tensorrt_llm/runtime/common.h
+  -&gt; tensorrt_llm/runtime/loraModule.h
+  -&gt; tensorrt_llm/runtime/speculativeDecodingMode.h
+  -&gt; tensorrt_llm/runtime/speculativeDecodingModule.h
+  -&gt; tensorrt_llm/common/tllmDataType.h
+  -&gt; &lt;array&gt;
+
+无出边、只做包声明或文档说明的文件：
+KIMI_K3_MOE
+MOE_ENGINE
+MOE_FUSED
+TP4C1_RUNTIME
+M3_LAYER_TP8
+GLM5_LAYERS
+GLM_KERNELS
+GLM_ACT
+GLM_ATTN_K
+GLM_COMM
+GLM_COMMON
+GLM_ELEM
+</code></pre>
+<p><code>.claude/*.md</code> 是参考文档，不是可 import 的运行时模块；它们不进入上面的 import 图。</p>
+<hr />
+<h2>Tier 1 — 入口与公共契约：把“调用哪个名字”稳定下来，并给出运行时配置的数据形状。</h2>
+<p><strong>Tier 1 是模型 setup 或外部代码最先碰到的面。</strong> 这里大多数文件都很薄，复杂实现被推到同包的其他文件里。</p>
+<ul>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/cross_layer_expert_prefetch/__init__.py</code> (29 行)<br />
+把 <code>link_layers</code> 和 <code>join</code> 注册到 <code>dispatch</code>，让模型的 <code>setup_aliases</code> 和 forward 末尾能找到跨层专家预取钩子。设计选择：<code>__init__.py</code> 只做注册和导出，真正的每层钩子放在 <code>spec_experts</code>，所以入口稳定、实现可换。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/indexer_layer_front/__init__.py</code> (53 行)<br />
+注册 <code>dsa_proj</code>、<code>mla_rope_generation</code>、<code>cp_indexer_decode</code> 三个入口，并导出 <code>IndexerFrontConfig</code> 和 <code>IndexerFrontQueryProjection</code>。设计选择：三个 fork 共用一个包名，调用方只认 dispatch 名字，不需要 import 子模块。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/api/__init__.py</code> (53 行)<br />
+这是 <code>tp4c1</code> 的 Slot API 门面，重新导出 contracts、ctx、modules、params、pdl、stage、variant，并给出 <code>API_VERSION=&quot;2.3&quot;</code>。设计选择：文件头明确写“Import from here, not from submodules”，用 <code>__all__</code> 固定公共面。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/runtime/model_config.py</code> (103 行)<br />
+定义 Python 侧 <code>ModelConfig</code> dataclass，承载 batch、层数、KV cache、量化、LoRA、Mamba/RNN 等运行时配置。设计选择：<code>from_model_config_cpp</code> 允许从 C++ 绑定构造一个“部分初始化”的 Python 配置，Python 和 C++ 字段可以不完全一致。</p>
+</li>
+<li>
+<p><code>cpp/include/tensorrt_llm/runtime/modelConfig.h</code> (284 行，截断片段)<br />
+C++ 侧 <code>ModelConfig</code>，定义模型变体、层类型、KV cache 类型、RnnConfig，并用 <code>getFirstLocalLayer</code>、<code>getNbLayers</code>、<code>getNbAttentionLayers</code> 等方法计算 pipeline parallel 下的层分配。设计选择：层拆分和 LoRA 层计数放在配置类里，运行时问配置要答案，而不是在各处重算。</p>
+</li>
+</ul>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls \
+  tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/{cross_layer_expert_prefetch,indexer_layer_front}/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/api/__init__.py \
+  tensorrt_llm/runtime/model_config.py \
+  cpp/include/tensorrt_llm/runtime/modelConfig.h
+</code></pre>
+<hr />
+<h2>Tier 2 — 目标模型的内部装配：把模型目录映射成内核子包和 layer 命名空间。</h2>
+<p><strong>第一层解决“从哪里进来”，这一层解决“模型目录里的内核怎么分组”。</strong> 这里很多 <code>__init__.py</code> 只是包声明，设计意图是让 import path 本身表达结构，并避免一 import 包就拉起重依赖。</p>
+<ul>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/layers/__init__.py</code> (3 行)<br />
+声明 GLM5-Next 的 layers 包，说明里面有 KDA、sparse MLA、FFN 和 mHC。设计选择：layer 包只做命名空间，具体实现按 layer 类型分文件。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/__init__.py</code> (7 行)<br />
+说明该 target 的 CuTe DSL kernels 按 <code>ops/</code> 类别拆成子包，<code>common/</code> 放多个类别共用的 helper。设计选择：用目录约定表达 kernel 分类，不在根 <code>__init__</code> 里汇总 import。</p>
+</li>
+<li>
+<p><code>.../glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/activation/__init__.py</code> (2 行)<br />
+空包声明，给 activation kernel 一个 import path。设计选择：保持空 <code>__init__</code>，避免 import 包时编译或加载内核。</p>
+</li>
+<li>
+<p><code>.../kernels/attention/__init__.py</code> (2 行)<br />
+空包声明，给 attention kernel 一个命名空间。设计选择同上：包边界清晰，加载惰性。</p>
+</li>
+<li>
+<p><code>.../kernels/comm/__init__.py</code> (2 行)<br />
+空包声明，给通信 kernel 一个命名空间。设计选择：目录名直接成为 API 的一部分。</p>
+</li>
+<li>
+<p><code>.../kernels/common/__init__.py</code> (2 行)<br />
+空包声明，放跨类别共享 helper。设计选择：把“共用”显式放在 <code>common</code>，减少类别之间的横向 import。</p>
+</li>
+<li>
+<p><code>.../kernels/elementwise/__init__.py</code> (2 行)<br />
+空包声明，给 elementwise kernel 一个命名空间。设计选择：kernel 类别与子包一一对应。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/kernels/k3_moe_engines/__init__.py</code> (2 行)<br />
+Kimi K3 MoE engines 的包占位。设计选择：只给目录一个 import 身份，不在这里拉起 engine 实现。</p>
+</li>
+<li>
+<p><code>tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_layer/__init__.py</code> (14 行)<br />
+Minimax M3 的 layer 包占位，只有 license 头。设计选择：包声明与实现分离，layer 代码放在同目录其他文件。</p>
+</li>
+<li>
+<p><code>.../tp4c1/kernels/moe/engine/__init__.py</code> (3 行)<br />
+说明 MoE engine 把 routed experts、shared expert、combine 以及“推入下一个 front”放在一个 kernel 里。设计选择：一个 engine 包对应一次融合的 MoE 执行单元。</p>
+</li>
+<li>
+<p><code>.../tp4c1/kernels/moe/engine/fused/__init__.py</code> (3 行)<br />
+说明这里是 host launch 代码和按配置加载的 CuTe DSL kernel。设计选择：host 侧 launch 与 device 侧 kernel 放在同一 fused 子包，但职责分开。</p>
+</li>
+<li>
+<p><code>.../tp4c1/runtime/__init__.py</code> (3 行)<br />
+说明 runtime 包管 arenas、comm arena、preload、receipt、BuildContext，并注明 <code>debug.py</code> 是唯一读环境变量的地方。设计选择：把环境变量读取收口到一个文件，方便排查和替换。</p>
+</li>
+</ul>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls \
+  tensorrt_llm/_torch/modeling_v2/models/glm5_next/glm_5_3_flash_fp8__sm_10x__tp4/layers/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/{activation,attention,comm,common,elementwise}/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/kernels/k3_moe_engines/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp8/kernels/m3_layer/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/kernels/moe/engine/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/kernels/moe/engine/fused/__init__.py \
+  tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp4/kernels/hoist/tp4c1/runtime/__init__.py
+</code></pre>
+<hr />
+<h2>Tier 3 — 内核编译核心：把配置变成可缓存的 CuTe kernel，并让多个 decode step 复用一次编译。</h2>
+<p><strong>装配层只摆目录；真正把配置变成可运行 kernel 的代码在这一层。</strong> 在给定文件里，这一层最实质的模块是 <code>IndexScoreRunner</code>。</p>
+<ul>
+<li><code>tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/attention/index_score_runtime.py</code> (127 行)<br />
+<code>IndexScoreRunner</code> 判断当前 GPU、dtype、head dim、page size、decode query 长度是否支持 index scorer；然后用 CuTe fake tensor 构造 <code>IndexDecodeScoreKernel</code> 并 <code>cute.compile</code>，结果按 <code>(q_dtype, num_heads, max_decode_query_len, head_dim, split_k, early)</code> 缓存在 <code>kernel_cache</code>。设计选择：batch、query-token 数、page 数、block-table 宽度保持 symbolic，所以同一个编译结果可以服务该 key 下多个 decode step。</li>
+</ul>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/attention/index_score_runtime.py
+</code></pre>
+<hr />
+<h2>Tier 4 — 外部依赖：库自己的代码脚下的 DSL、运行时和头文件。</h2>
+<p><strong>前三层都是库自己的代码；这一层是它们依赖的外部工具和基础头文件。</strong> 这里不按库内模块分 tier，只列依赖角色。</p>
+<ul>
+<li><code>cutlass</code> / <code>cutlass.cute</code>：CuTe DSL、fake tensor、<code>cute.compile</code>、TMA 相关布局和编译选项。<code>index_score_runtime.py</code> 的编译核心全靠它。</li>
+<li>`</li>
+</ul>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<h2><strong><code>ModelConfig</code>：启动时决定“每张卡分到哪些层”的设置对象</strong></h2>
+<p>这是你在启动引擎时最终会读到的设置对象：它告诉 runtime 模型有多少层、每层是 attention 还是 recurrent，以及在 pipeline parallel（把模型按层切到多张 GPU）下本 rank 应该分到哪些层。它不跑模型，但后面所有 layer 计数、LoRA 层分配、KV cache 形状都从它这里拿答案。这个模块押在 <code>mLayerTypes</code> 这个“按 layer 顺序排列的枚举数组”上；<code>countLocalLayers()</code> 只是在这个数组的一个切片里数某类层出现几次。如果 <code>mLayerTypes</code> 为空，代码会退化到“均匀分布”假设，所以混合层模型要特别小心。C++ 的 <code>ModelConfig</code> 是原生实现，Python 的 <code>@dataclass ModelConfig</code> 是给 Python 侧看的镜像和转换入口。</p>
+<pre><code>// cpp/include/tensorrt_llm/runtime/modelConfig.h:156-173
+[[nodiscard]] SizeType32 countLocalLayers(
+    LayerType layerType, SizeType32 pipelineParallelism = 1, SizeType32 pipelineParallelismRank = 0) const
+{
+    TLLM_CHECK_WITH_INFO(pipelineParallelism &gt; 0, &quot;Invalid pipelineParallelism: %d&quot;, pipelineParallelism);
+    auto const firstLocalLayer = getFirstLocalLayer(pipelineParallelism, pipelineParallelismRank);
+    auto const numLocalLayers = getNbLayers(pipelineParallelism, pipelineParallelismRank);
+    auto const firstLocalLayerIt = mLayerTypes.cbegin() + firstLocalLayer;
+    return std::count(firstLocalLayerIt, firstLocalLayerIt + numLocalLayers, layerType);
+}
+
+[[nodiscard]] SizeType32 getFirstLocalLayer(
+    SizeType32 pipelineParallelism = 1, SizeType32 pipelineParallelismRank = 0) const
+{
+    auto const numBaseLayers = mNbLayers / pipelineParallelism;
+    auto const numExtraLayers = mNbLayers % pipelineParallelism;
+    // If num_layers % pp_size = n != 0, first n ranks get one extra layer
+    return pipelineParallelismRank * numBaseLayers + std::min(pipelineParallelismRank, numExtraLayers);
+}
+</code></pre>
+<p>一句话：层归属完全由 <code>mLayerTypes</code> 和 pipeline parallel 的除法取余决定；这就是 <code>ModelConfig</code> 押的数据结构。<br />
+接着看：<code>cpp/include/tensorrt_llm/runtime/modelConfig.h</code>、<code>tensorrt_llm/runtime/model_config.py</code>。</p>
+<hr />
+<h2><strong><code>IndexScoreRunner</code>：decode 时 index-score kernel 的编译与缓存调度器</strong></h2>
+<p>上一张卡看的是配置如何分层的静态决定；这张卡接着负责的是运行前把 index-score kernel 编译成可复用变体。它是 decode 阶段 index scorer 的“编译调度器”：先判断当前 GPU、dtype、head dim、page size 是否支持，再按 dtype、head 数、query 长度、head dim、split_k、early issue 这些参数编译并缓存 kernel。它押在 <code>kernel_cache</code> 这个 dict 上，key 是那组参数元组；同一个 key 的后续 decode step 直接复用编译结果，不会重复编译。<code>is_supported()</code> 把不支持的形状挡在门外，<code>_compile()</code> 只在 cache miss 时干活。</p>
+<pre><code># tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/attention/index_score_runtime.py:53-75
+    @classmethod
+    def _compile(
+        cls,
+        q_dtype: torch.dtype,
+        num_heads: int,
+        max_decode_query_len: int,
+        head_dim: int,
+        split_k: int,
+        early: bool,
+    ) -&gt; None:
+        from tensorrt_llm._torch.kernels.blackwell.cute_ptx_utils import TORCH_TO_CUTE_DTYPE
+
+        key = (q_dtype, num_heads, max_decode_query_len, head_dim, split_k, early)
+        if key in cls.kernel_cache:
+            return
+        cute_dtype = TORCH_TO_CUTE_DTYPE[q_dtype]
+        page_size = cls.SUPPORTED_PAGE_SIZE
+        sym_total_tokens = cute.sym_int()
+        sym_batch = cute.sym_int()
+
+        # 16-element divisibility on every non-innermost stride is what the TMA descriptors for Q and K assume.
+        def _sym_stride():
+            return cute.sym_int64(divisibility=16)
+</code></pre>
+<p>一句话：<code>key</code> 元组 + <code>kernel_cache</code> 就是整套编译复用逻辑；命中就返回，不命中才进入 CuTe 编译。<br />
+接着看：<code>tensorrt_llm/_torch/modeling_v2/models/minimax_m3/kernels/attention/index_score_runtime.py</code>、同目录的 <code>m3_index_score.py</code>。</p>
+<hr />
+<h2><strong><code>indexer_layer_front</code>：把 full-layer query front 挂到 dispatch 表</strong></h2>
+<p>kernel 编译缓存解决的是算子级选择；这张卡再往上走一层，负责把 full-layer query front 的三条实现挂到 dispatch 表里。对使用者来说，这就是“按名字拿实现”的入口：<code>dsa_proj</code> 管 absorbed query 投影，<code>mla_rope_generation</code> 管 MLA 的 rope 生成，<code>cp_indexer_decode</code> 管跨 rank 的 decode indexer。它押在 <code>register(...)</code> 维护的 dispatch 表上，key 是 <code>(module_name, entry_point)</code>；调用方只认名字，不直接 import 具体 kernel。这个文件本身很薄，真正的计算在 <code>query_proj.py</code>、<code>rope.py</code>、<code>cp_indexer_decode.py</code> 里。</p>
+<pre><code># tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/indexer_layer_front/__init__.py:15-24,37-45
+&quot;&quot;&quot;indexer_layer_front: the full-layer query front.
+
+Requires ``absorbed_query``, ``indexer_topk``, ``draft_absorbed_query``, ``rope_kv_append`` and
+``cross_rank_topk`` (the selector closure). Three forks, each byte-identical to the package it
+forks:
+
+* ``query_proj.dsa_proj``: absorbed_query's / draft_absorbed_query's full-layer query kernel
+  (``kernels.front_qproj_indexer_kernel``) triggering its dependents after
+  each program's last global load and reading positions after its wait.
+&quot;&quot;&quot;
+from ... import native_ops
+from ...dispatch import register
+from .cp_indexer_decode import try_cp_indexer_decode
+from .query_proj import IndexerFrontConfig, IndexerFrontQueryProjection, dsa_proj
+from .rope import mla_rope_generation
+
+register(&quot;indexer_layer_front&quot;, &quot;dsa_proj&quot;, dsa_proj)
+register(&quot;indexer_layer_front&quot;, &quot;mla_rope_generation&quot;, mla_rope_generation)
+register(&quot;indexer_layer_front&quot;, &quot;cp_indexer_decode&quot;, try_cp_indexer_decode)
+</code></pre>
+<p>一句话：三个 <code>register(...)</code> 是这张卡的全部控制流：把名字映射到函数；具体 query/rope/CP decode 逻辑在三个子模块。<br />
+接着看：<code>indexer_layer_front/query_proj.py</code>、<code>rope.py</code>、<code>cp_indexer_decode.py</code>。</p>
+<hr />
+<h2><strong><code>cross_layer_expert_prefetch</code>：跨层 MoE expert 预取的生命周期钩子</strong></h2>
+<p>单层 query front 是“这一层怎么算”；这张卡把视角拉到跨层，负责在模型 setup 和 forward 结束时安排 MoE expert 预取。它的用户可见效果是：在 MoE 模型里提前把下一层可能用到的 routed expert 权重拉到 L2 缓存，减少真正计算时的等待。它押在每个 MoE layer 的 <code>_expert_prefetch_link</code> 上：<code>link_layers()</code> 在 setup 时把 <code>ExpertPrefetchLink</code> 挂到各层，<code>join()</code> 在目标模型 forward 结束时收尾。这个 <code>__init__.py</code> 只做导出和注册，钩子方法的实现都在 <code>spec_experts.py</code>。</p>
+<pre><code># tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tp8/kernels/cross_layer_expert_prefetch/__init__.py:15-29
+&quot;&quot;&quot;cross_layer_expert_prefetch: cross-layer speculative routed-expert L2 prefetch.
+
+Registered entry points: ``link_layers(layers, num_hidden_layers)`` (from the
+model's ``setup_aliases``) and ``join()`` (end of the target model's forward).
+Per-layer hooks are methods of the ``ExpertPrefetchLink`` bound to each MoE layer
+as ``_expert_prefetch_link``.
+&quot;&quot;&quot;
+
+from ... import dispatch
+from .spec_experts import ExpertPrefetchLink, config, join, link_layers
+
+dispatch.register(&quot;cross_layer_expert_prefetch&quot;, &quot;link_layers&quot;, link_layers)
+dispatch.register(&quot;cross_layer_expert_prefetch&quot;, &quot;join&quot;, join)
+
+__all__ = [&quot;ExpertPrefetchLink&quot;, &quot;config&quot;, &quot;join&quot;, &quot;link_layers&quot;]
+</code></pre>
+<p>一句话：<code>dispatch.register</code> 把 <code>link_layers</code> 和 <code>join</code> 挂到跨层预取的入口；真正的每层钩子在 <code>spec_experts.ExpertPrefetchLink</code>。<br />
+接着看：<code>cross_layer_expert_prefetch/spec_experts.py</code>，本文件只负责导出和注册。</p>
+<hr />
+<h2><strong>汇总卡：剩下的都是门面、命名空间和参考资料，不掌握控制流</strong></h2>
+<ul>
+<li><code>tp4c1/api/__init__.py</code> 是 Slot API 的门面，只 re-export <code>Contract</code>、<code>BuildCtx</code>、<code>Stage</code>、<code>Variant</code>、<code>PdlSpec</code> 等类型；没有执行逻辑。</li>
+<li>一组只有版权头或一句 docstring 的 <code>__init__.py</code>：<code>k3_moe_engines</code>、<code>glm_5_2.../kernels/{activation,attention,comm,common,elementwise}</code>、<code>minimax.../moe/engine</code>、<code>.../moe/engine/fused</code>、<code>.../runtime</code>、<code>glm5_next/.../layers</code>、<code>m3_layer</code>。它们是包边界/命名空间，告诉读者内核按 ops 分类或层按组件分类，但文件本身没有分支、循环或调用。</li>
+<li><code>glm_moe_dsa/.../kernels/__init__.py</code> 只有说明“每个 subpackage 对应一个 <code>ops/</code> 类别，<code>common/</code> 放共享 helper”，也不掌握控制流。</li>
+<li><code>.claude/skills/.../api-core.md</code>、<code>api-runtime-utils.md</code>、<code>kernel-triton-writing/.../api-core.md</code> 和 <code>perf-regression-cookbook/.../model-engine-per-request-attr-overhead.md</code> 是 API 参考/性能案例文档，不是运行时代码；它们描述怎么写 kernel 或怎么排查回归，不会在请求路径上执行。</li>
+</ul>
+<p>结论：上面四张卡覆盖了配置决策、kernel 编译缓存、单层 dispatch、跨层预取生命周期；其余模块都是门面、空包标记、docstring 或文档，没有 request/call control flow。</p>
+<h2>3. Trace one real request through the modules</h2>
+<h2>选定的 common-case</h2>
+<p>我选 <strong>一次 <code>IndexScoreRunner._compile(...)</code> 的新变体编译请求</strong>。<br />
+理由：给定样本里大量文件只是 <code>__init__.py</code> 注册壳或包文档，看不到完整模型 forward；而 <code>index_score_runtime.py</code> 是少数能从入口参数一路走到 <code>cute.compile</code>、最终产出 GPU 可执行字节的闭合路径。它服务的是 decode 阶段的 index scorer：同一组 <code>(dtype, heads, query length, head dim, split_k, early)</code> 首次编译，之后命中缓存。</p>
+<p>最终“bytes”不是 HTTP 响应，而是 <code>cute.compile</code> 生成的 GPU 可执行体；运行时它会把 <code>Float32</code> score 写回 score 缓冲区，供注意力选择器使用。</p>
+<hr />
+<p><strong>1. 导入先接上编译器与内核类</strong>（<code>index_score_runtime.py</code> L8-L14，Tier 0: import boundary）：<br />
+Python 导入时并不执行 GPU 内核，只是把 CuTe DSL 编译器、CUTLASS 类型和实际 kernel 类绑定进来；像先把车床和图纸装好。</p>
+<pre><code class="language-python">import cutlass
+import torch
+from cutlass import cute
+
+from tensorrt_llm.logger import logger
+from .m3_index_score import IndexDecodeScoreKernel
+</code></pre>
+<p>解释：<code>cute</code> 是后续编译入口，<code>IndexDecodeScoreKernel</code> 是待编译的 GPU kernel 描述。</p>
+<hr />
+<p><strong>2. 编译请求到达入口：先查缓存表</strong>（<code>index_score_runtime.py</code> L65-L67，Tier 1: runtime API）：<br />
+用户要的是一份可复用的 GPU 程序，不是每次重新解释 Python；入口先把六个参数压成 cache key，命中就直接返回。</p>
+<pre><code class="language-python">key = (q_dtype, num_heads, max_decode_query_len, head_dim, split_k, early)
+if key in cls.kernel_cache:
+    return
+</code></pre>
+<p>解释：只有“新变体”才继续往下编译；cache hit 时后面所有编译步骤都不发生。</p>
+<hr />
+<p><strong>3. 跨进 CuTe 类型系统：把 PyTorch 参数翻译成编译期规则</strong>（<code>index_score_runtime.py</code> L68-L75，Tier 2: CuTe compile setup）：<br />
+这里把 PyTorch 的 dtype 翻成 CuTe dtype，并用符号整数表示运行时才知道的维度；<code>divisibility=16</code> 是在满足 TMA 的访存对齐要求。</p>
+<pre><code class="language-python">cute_dtype = TORCH_TO_CUTE_DTYPE[q_dtype]
+page_size = cls.SUPPORTED_PAGE_SIZE
+sym_total_tokens = cute.sym_int()
+sym_batch = cute.sym_int()
+
+def _sym_stride():
+    return cute.sym_int64(divisibility=16)
+</code></pre>
+<p>解释：<code>symbolic int</code> 是“编译时未知、运行时才定”的整数；这样 batch、token 数、page 数可以留到运行时变化。</p>
+<hr />
+<p><strong>4. 创建 fake tensors：给编译器看的“形状模具”</strong>（<code>index_score_runtime.py</code> L77-L100，Tier 2: CuTe compile setup）：<br />
+真实数据还没来，编译器只需要知道张量的形状、步幅、对齐和 dtype；fake tensor 就是没有数据的占位张量。</p>
+<pre><code class="language-python">q_fake = cute.runtime.make_fake_tensor(
+    cute_dtype,
+    (sym_total_tokens, num_heads, head_dim),
+    stride=(_sym_stride(), _sym_stride(), 1),
+)
+...
+fake_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+</code></pre>
+<p>解释：Q/K、block table、score、sequence length 都先以“模具”形式描述；因此一份编译结果能服务很多 decode step。</p>
+<hr />
+<p><strong>5. 选调度策略并实例化 kernel</strong>（<code>index_score_runtime.py</code> L101-L112，Tier 2: CuTe compile setup）：<br />
+真正决定 GPU 代码形态的 flags 在这里进入 kernel：是否 early issue、预取深度、是否 prestage old block；不同选择会产生不同二进制。</p>
+<pre><code class="language-python">kernel = IndexDecodeScoreKernel(
+    cute_dtype,
+    num_heads,
+    max_decode_query_len,
+    split_k,
+    head_dim,
+    prefetch_old=True,
+    early_issue=early,
+    prefetch_depth=cls.EARLY_PREFETCH_DEPTH if early else 0,
+    prestage_old=early and cls.PRESTAGE_OLD,
+    early_trigger=cls.EARLY_TRIGGER,
+)
+</code></pre>
+<p>解释：<code>early=True</code> 会限制/改变预取行为；它是 variant 请求里最直接会改编译结果的一个开关。</p>
+<hr />
+<p><strong>6. 跨进编译器：<code>cute.compile</code> 生成 GPU 程序并放入缓存</strong>（<code>index_score_runtime.py</code> L117-L126，Tier 3: CuTe compiler）：<br />
+这是从 Python 设置跨到 CUTLASS/CuTe 编译器的边界；编译器接收 kernel 描述和 fake tensors，产出可调用的编译对象。</p>
+<pre><code class="language-python">cls.kernel_cache[key] = cute.compile(
+    kernel,
+    q_fake,
+    k_fake,
+    bt_fake,
+    score_fake,
+    sl_fake,
+    fake_stream,
+    options=&quot;--enable-tvm-ffi&quot;,
+)
+</code></pre>
+<p>解释：<code>_compile</code> 本身返回 <code>None</code>，真正产物被放进 <code>cls.kernel_cache[key]</code>；后续 decode step 直接复用这个 callable。</p>
+<hr />
+<p><strong>7. 最终产物：cubin 字节与运行时的 score 输出</strong>（<code>.claude/skills/kernel-cute-writing/references/api-core.md</code> L62-L72，Tier 4: GPU binary/runtime）：<br />
+编译对象里带着 GPU 可执行字节；运行时用真实张量调用它，kernel 把 <code>Float32</code> score 写回 score 缓冲区，供后续选择器消费。</p>
+<pre><code class="language-python">compiled = cute.compile(fn, *args, options=&quot;&quot;)
+compiled(*runtime_args)
+
+# Access generated code
+compiled.__ptx__    # PTX assembly string
+compiled.__cubin__  # Binary kernel bytes
+compiled.__mlir__   # MLIR IR string
+</code></pre>
+<p>解释：<code>__cubin__</code> 是最终 GPU 二进制字节；本样本的 <code>_compile</code> 只到“缓存可执行体”，launch 与写回由后续调用同一 callable 完成。</p>
+<hr />
+<h2>变体请求</h2>
+<ol>
+<li>
+<p><strong>Cache hit：同一配置再次请求</strong><br />
+只点亮步骤 1 和步骤 2；步骤 2 的 <code>if key in cls.kernel_cache: return</code> 直接返回，不进入 CuTe 类型翻译、fake tensor 创建和编译。<br />
+原因：六个 key 参数完全相同，复用已有 cubin。</p>
+</li>
+<li>
+<p><strong><code>early=True</code> 与 <code>early=False</code> 切换</strong><br />
+步骤 2 的 key 不同，步骤 5 的 <code>early_issue</code>、<code>prefetch_depth</code>、<code>prestage_old</code> 改变，步骤 6 重新编译出不同 GPU 代码。<br />
+原因：early issue / prefetch 策略影响访存调度，必须生成不同二进制。</p>
+</li>
+<li>
+<p><strong><code>is_supported</code> 判定失败：head_dim/page_size/block_q 不满足</strong><br />
+在进入步骤 2 之前，<code>is_supported</code> 的返回条件就会失败，步骤 3-7 全部不执行，调用方走 fallback 路径。<br />
+原因：源码固定 <code>SUPPORTED_HEAD_DIM=128</code>、<code>SUPPORTED_PAGE_SIZE=IndexDecodeScoreKernel.BLOCK_K</code>，并限制 <code>num_heads * max_decode_query_len &lt;= MAX_BLOCK_Q</code>。</p>
+</li>
+<li>
+<p><strong>改变 <code>split_k</code>、<code>num_heads</code> 或 <code>max_decode_query_len</code></strong><br />
+步骤 2 生成新 key，步骤 3-6 完整重跑，cache 中多一个编译变体；运行时再按新 key 取 callable。<br />
+原因：这些参数进入 kernel 模板和 fake tensor 形状，不能复用旧 cubin。</p>
+</li>
+<li>
+<p><strong>dtype 不在 <code>TORCH_TO_CUTE_DTYPE</code> 中，或 GPU 不是 SM 100f</strong><br />
+<code>is_supported</code> 直接返回 <code>False</code>，不会走到 <code>cute.compile</code>；这是硬件/类型层面的快筛。<br />
+原因：CuTe 编译路径只支持映射表里的 dtype 和目标 SM。</p>
+</li>
+</ol>
+
+</body>
+</html>

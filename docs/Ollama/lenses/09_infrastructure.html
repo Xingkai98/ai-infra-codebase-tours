@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — Ollama</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（scripts/build_docker.sh, scripts/build_darwin.sh, scripts/build_linux.sh, scripts/env.sh, scripts/push_docker.sh, .github/scripts/prepare_mlx_darwin.sh, .github/workflows/latest.yaml, .github/workflows/release.yaml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<h1>Ollama 基础设施地图：五问，两读</h1>
+<p>先说结论：这个仓库的“部署”不是把服务推到云上，而是把 <strong>Ollama 平台本身</strong>做成二进制和容器镜像，发到 GitHub Release / Docker Hub，用户自己下载运行。所以读法 <strong>(A) 平台自身</strong> 很完整；读法 <strong>(B) 平台替用户部署 app</strong> 是空的。</p>
+<blockquote>
+<p>输入里的 <code>Dockerfile</code> 和 <code>release.yaml</code> 末尾被截断，下面的计数按可见内容算。</p>
+</blockquote>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>回答文件</th>
+<th>最显著计数</th>
+<th>读法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td><code>Dockerfile</code>（最终镜像阶段）、<code>scripts/build_docker.sh</code></td>
+<td>0 个 Compose/k8s 服务；1 个镜像仓库 <code>ollama/ollama</code>；7 种后端变体（<code>cpu</code>、<code>cuda_v12</code>、<code>cuda_v13</code>、<code>rocm_v7_2</code>、<code>vulkan</code>、<code>cuda_jetpack6</code>、<code>mlx</code>）× 2 个架构</td>
+<td><strong>(A)</strong> 平台自身</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像/构建？</td>
+<td><code>Dockerfile</code>；<code>scripts/build_docker.sh</code>、<code>build_linux.sh</code>、<code>build_darwin.sh</code>、<code>push_docker.sh</code>；<code>CMakeLists.txt</code>、<code>CMakePresets.json</code></td>
+<td>约 32 个 <code>FROM</code> 阶段；4 个构建/推送脚本；2 个 CMake configure preset</td>
+<td><strong>(A)</strong> 平台自身</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/</code> 下 7 个 workflow；<code>.github/scripts/prepare_mlx_darwin.sh</code></td>
+<td>7 个 workflow + 1 个 helper；release 可见 2 个构建 job（darwin、windows）；Windows 7 个 preset；Linux payload 9 个组合</td>
+<td><strong>(A)</strong> 平台自身</td>
+</tr>
+<tr>
+<td>4</td>
+<td>部署？</td>
+<td><code>scripts/push_docker.sh</code>；<code>.github/workflows/latest.yaml</code>、<code>release.yaml</code>、<code>test-install.yaml</code></td>
+<td>0 个 Terraform/Ansible/k8s/deploy.sh；1 个 push 脚本；1 个 latest 标记 job；4 类发布制品（<code>.tgz</code>、<code>.tar.zst</code>、<code>.zip</code>、<code>.dmg</code>）</td>
+<td><strong>(A)</strong> 平台自身</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置与密钥？</td>
+<td><code>scripts/env.sh</code>；workflow 的 <code>env:</code>；GitHub <code>release</code> environment；<code>.dockerignore</code></td>
+<td>6 个核心环境变量；13 个透传 build args；8 个 secret/var 引用；1 个受保护 environment；10 条 dockerignore</td>
+<td><strong>(A)</strong> 平台自身</td>
+</tr>
+<tr>
+<td>—</td>
+<td>平台替用户部署 app？</td>
+<td>无</td>
+<td>0 个部署编排文件</td>
+<td><strong>(B)</strong> 为空</td>
+</tr>
+</tbody>
+</table>
+<h2>关键缺席，以及它意味着什么</h2>
+<ul>
+<li><strong>没有 Compose / k8s / systemd / Procfile</strong>：这不是“一台服务器上跑几个服务”的仓库。交付单位是单二进制或单容器，用户在自己的机器上运行，仓库不负责多服务编排。</li>
+<li><strong>没有 Terraform / Ansible / Helm / deploy.sh</strong>：没有“把新版本推到生产服务器”的步骤。这里的“部署”等于<strong>发布制品</strong>：上传 GitHub Release、推 Docker 镜像。</li>
+<li><strong>(B) 为空</strong>：没有平台替用户创建服务器、配置网络、部署应用的代码。Ollama 是用户自托管的软件，发布流程只负责把平台本身做出来。</li>
+<li>输入里还混进了 <code>cmd/decide.go</code>、<code>create/qwen35_decision.go</code>、<code>decision/autotrust_decision_test.go</code> 等 Go 文件。它们是产品运行时和测试（CLI 的决策模型、模型导入量化策略），<strong>不是基础设施</strong>。如果一定要把“模型”当作被部署的 app，<code>create/</code> 是导入/量化逻辑，<code>cmd/decide.go</code> 是运行模型的 CLI；但它们不创建服务器、不配置网络、不发布版本，所以不占 (B) 的部署格。</li>
+</ul>
+<h2>配置住哪？</h2>
+<ul>
+<li><strong>构建时配置中心是 <code>scripts/env.sh</code></strong>。它被各个 <code>build*.sh</code> source，统一设置：
+<ul>
+<li><code>VERSION</code>：从 <code>git describe</code> 生成；</li>
+<li><code>GOFLAGS</code>：把版本号和 <code>server.mode=release</code> 编进 Go 二进制；</li>
+<li><code>PLATFORM</code>：默认 <code>linux/arm64,linux/amd64</code>；</li>
+<li><code>DOCKER_ORG</code>、<code>FINAL_IMAGE_REPO</code>；</li>
+<li><code>OLLAMA_COMMON_BUILD_ARGS</code>：转发 13 个可选 build args，例如 <code>CUDA12VERSION</code>、<code>ROCMVERSION</code>、<code>VULKANVERSION</code>、<code>APT_MIRROR</code>、<code>OLLAMA_MLX_BUILD_JOBS</code>。</li>
+</ul>
+</li>
+<li><strong>CI 时配置在 workflow 的 <code>env:</code> 和 matrix 里</strong>：例如 <code>CGO_CFLAGS</code>、<code>CGO_CXXFLAGS</code>、<code>GOFLAGS</code>、<code>VERSION</code>，以及 Windows 的 7 个 preset。</li>
+<li><strong>密钥不在仓库里</strong>，在 GitHub 的 <code>release</code> environment 中注入：<code>DOCKER_USER</code>、<code>DOCKER_ACCESS_TOKEN</code>、<code>APPLE_IDENTITY</code>、<code>APPLE_ID</code>、<code>APPLE_PASSWORD</code>、<code>APPLE_TEAM_ID</code>、<code>MACOS_SIGNING_KEY</code>、<code>MACOS_SIGNING_KEY_PASSWORD</code>，共 8 个 secret/var 引用。</li>
+<li><code>.dockerignore</code> 排除 10 项，包括 <code>.env</code>、<code>dist</code>、<code>build</code>、<code>.cache</code>、<code>app</code>、<code>macapp</code>，避免把本地状态和密钥打进镜像。</li>
+<li><code>.golangci.yaml</code> 启用 16 个 linter、2 个 formatter；这是代码质量门禁，不是部署配置。</li>
+</ul>
+<h2>部署逻辑在哪跑？</h2>
+<p><strong>不在服务器上，在 GitHub Actions 的 runner 上；产物去 GitHub Release 和 Docker Hub。</strong></p>
+<pre><code class="language-text">tag v* ──&gt; release.yaml ──&gt; GitHub Actions runners
+                          ├─ macOS: build_darwin.sh ──&gt; .dmg / .zip / .tgz
+                          ├─ Linux: Dockerfile targets ──&gt; .tar.zst
+                          └─ Windows: CUDA / ROCm / Vulkan / MLX presets ──&gt; payloads
+                                      │
+                                      └─&gt; GitHub Release
+
+push_docker.sh / latest.yaml ──&gt; Docker Hub
+                                 ollama/ollama:VERSION
+                                 ollama/ollama:latest
+</code></pre>
+<p>几个具体入口：</p>
+<ul>
+<li><code>release.yaml</code> 在 push <code>v*</code> tag 时触发；<code>setup-environment</code> 先算出 <code>VERSION</code> 和 <code>GOFLAGS</code>，然后 <code>darwin-build</code> 在 macOS runner 上跑 <code>build_darwin.sh</code>，做签名、公证、打包；Windows job 按 7 个 preset 安装 CUDA/ROCm/Vulkan 并构建 payload。</li>
+<li><code>scripts/push_docker.sh</code> 负责把 <code>ollama/ollama</code> 和版本 tag 推到 Docker Hub。</li>
+<li><code>latest.yaml</code> 在 GitHub Release 发布后运行，调用 <code>scripts/tag_latest.sh</code> 把版本镜像提升为 <code>latest</code>。<code>tag_latest.sh</code> 未在输入中，但入口很清楚。</li>
+<li><code>test-install.yaml</code> 在 PR 改到 <code>scripts/install.sh</code> 时，在 Ubuntu 和 macOS 上跑一遍安装脚本，确认 <code>ollama --version</code> 能出来。这是最接近“部署到用户机器”的检查，但它是<strong>用户主动安装</strong>，不是服务端部署。<code>scripts/install.sh</code> 也未在输入中，只看到它的测试入口。</li>
+</ul>
+<h2>一句话地图</h2>
+<pre><code class="language-text">(A) 平台自身
+  Dockerfile ──&gt; build_*.sh ──&gt; GitHub Actions ──&gt; GitHub Release / Docker Hub
+  配置：scripts/env.sh + workflow env + release environment secrets
+
+(B) 平台替用户部署 app
+  （空）
+</code></pre>
+<p>如果要继续挖，优先看两个被引用但未提供的脚本：<code>scripts/tag_latest.sh</code>（发布提升）和 <code>scripts/install.sh</code>（用户安装）。它们分别对应“发布之后怎么变成 latest”和“用户怎么把平台装到自己机器上”。</p>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（What runs）：没有 <code>docker-compose.yml</code> / k8s / <code>Procfile</code>；<code>Dockerfile</code> 只组装 1 个 <code>/bin/ollama</code> 和 5 类原生 payload。</strong><br />
+这不是一个多服务 web 仓库。<code>Dockerfile</code> 的 <code>publish-go</code> 阶段把 Go 主程序放到 <code>/bin/ollama</code>，后面的 assembly 阶段把 <code>llama-server</code> 的 CPU、CUDA 12、CUDA 13、Vulkan、MLX payload 放进 <code>/lib/ollama</code>（<code>Dockerfile:256-258</code>，<code>Dockerfile:264-286</code>）。但最终 <code>FROM ${TARGETARCH}-a</code> 在截断处结束，看不到 <code>CMD</code> 或 <code>ENTRYPOINT</code>；因此这些文件能证明“产物是什么”，不能证明“容器启动命令是什么”。缺少 Compose/k8s 说明部署编排不在仓库里，用户拿镜像或安装包自行运行。</p>
+<p><strong>2（Image/build）：<code>Dockerfile</code> 加 3 个构建脚本覆盖 2 个架构和至少 6 种加速后端。</strong><br />
+<code>Dockerfile</code> 是多阶段构建：先按 <code>amd64</code>/<code>arm64</code> 建 base，再分别准备 <code>cpu-deps</code>、<code>cuda-12-deps</code>、<code>cuda-13-deps</code>、<code>rocm-7-deps</code>、<code>vulkan-deps</code>、<code>jetpack-6</code>、<code>mlx</code> 等阶段（<code>Dockerfile:5-9</code>，<code>Dockerfile:45-75</code>，<code>Dockerfile:84-156</code>，<code>Dockerfile:162-227</code>）。<code>scripts/build_docker.sh</code> 通过 <code>docker buildx build --platform=${PLATFORM}</code> 构建多架构镜像，并在 amd64 上额外传 <code>--build-arg FLAVOR=rocm</code> 生成 ROCm 变体（<code>scripts/build_docker.sh:18-34</code>）。<code>scripts/build_linux.sh</code> 用 <code>--target archive</code> 导出 Linux 包并压成 <code>tar.zst</code>，还检查 2 GiB 的 GitHub release 资产上限（<code>scripts/build_linux.sh:37-43</code>）；<code>scripts/build_darwin.sh</code> 则把 amd64/arm64 合成 universal binary 并打包/签名（<code>scripts/build_darwin.sh:28</code>，<code>scripts/build_darwin.sh:118-126</code>）。这些命名说明团队把“同一产品支持多种 GPU/OS”当成核心工程工作，而不是只维护一个通用镜像。</p>
+<p><strong>3（Build/publish）：<code>.github/workflows/release.yaml</code> 由 <code>v*</code> tag 触发，可见 3 个 job；<code>latest.yaml</code> 负责 latest 标签。</strong><br />
+发布是 tag 驱动的：<code>release.yaml</code> 在 push <code>v*</code> 时启动，<code>setup-environment</code> 计算 <code>GOFLAGS</code>、<code>VERSION</code> 和由 <code>LLAMA_CPP_VERSION</code>、<code>MLX_VERSION</code>、<code>MLX_C_VERSION</code> 组成的 <code>vendorsha</code>（<code>.github/workflows/release.yaml:3-6</code>，<code>.github/workflows/release.yaml:13-27</code>）。<code>darwin-build</code> 用 Apple 签名/公证 secrets 和 Xcode 构建，<code>windows-depends</code> 用 matrix 覆盖 CUDA 12/13、ROCm、Vulkan、MLX 等预设（<code>.github/workflows/release.yaml:29-43</code>，<code>.github/workflows/release.yaml:76-140</code> 可见矩阵开头）。<code>latest.yaml</code> 在 GitHub release 发布后登录 Docker Hub，把已发布版本重打成 latest（<code>.github/workflows/latest.yaml:3-5</code>，<code>.github/workflows/latest.yaml:13-24</code>）；<code>scripts/push_docker.sh</code> 则直接推 <code>ollama/ollama</code> 和 <code>ollama/ollama:$VERSION</code>（<code>scripts/push_docker.sh:5-14</code>）。这说明发布不是手工点按钮，而是 CI 多平台矩阵加签名流程。</p>
+<p><strong>4（Deploy）：没有 deploy/terraform/k8s；最接近“部署”的是 <code>scripts/push_docker.sh</code> 推 2 个镜像 tag。</strong><br />
+<code>push_docker.sh</code> 是实际发货动作：它用 <code>docker build --push --platform=linux/arm64,linux/amd64</code> 构建多架构镜像，并打上 <code>ollama/ollama</code> 和 <code>ollama/ollama:$VERSION</code> 两个 tag（<code>scripts/push_docker.sh:5-14</code>）。<code>scripts/build_docker.sh</code> 用 <code>PUSH=1</code> 把 <code>--load</code> 切换成 <code>--push</code>，说明本地构建和发布共用同一条构建路径（<code>scripts/build_docker.sh:7-16</code>）。<code>latest.yaml</code> 在 release 后调用 <code>scripts/tag_latest.sh</code>，但仓库没有环境级 deploy job、回滚脚本或 Terraform/Ansible；这暗示“部署”被留给用户安装或运行容器，仓库只负责产出并发布制品。</p>
+<p><strong>5（Glue/config）：<code>scripts/env.sh</code> 集中 1 个版本来源、2 个默认平台和 13 个可转发 build arg；密钥放在 GitHub environment。</strong><br />
+<code>env.sh</code> 用 <code>git describe</code> 生成 <code>VERSION</code>，把版本和 <code>server.mode=release</code> 写进 <code>GOFLAGS</code>，并默认 <code>PLATFORM=linux/arm64,linux/amd64</code>、<code>DOCKER_ORG=ollama</code>、<code>FINAL_IMAGE_REPO=ollama/ollama</code>（<code>scripts/env.sh:3-9</code>）。它循环转发 13 个 build arg，例如 <code>CUDA12VERSION</code>、<code>CUDA13VERSION</code>、<code>ROCMVERSION</code>、<code>VULKANVERSION</code>、<code>APT_MIRROR</code>，还支持用 <code>OLLAMA_MLX_SOURCE</code> / <code>OLLAMA_MLX_C_SOURCE</code> 覆盖本地 MLX 源码（<code>scripts/env.sh:18-42</code>）。密钥不在 <code>.env</code> 里：<code>.dockerignore</code> 直接排除 <code>.env</code>，CI 用 <code>vars.DOCKER_USER</code> / <code>secrets.DOCKER_ACCESS_TOKEN</code> 登录 Docker Hub，用 Apple signing secrets 做 macOS 公证（<code>.dockerignore:7</code>，<code>.github/workflows/latest.yaml:14-17</code>，<code>.github/workflows/release.yaml:34-41</code>）。这告诉读者：构建配置集中化，发布凭据交给 GitHub release environment 管理。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>我选最常见的 Docker Hub 镜像发布路径：手动执行 <code>scripts/push_docker.sh</code>。这个 repo 还有 tag/release workflow，但给定文件里 <code>scripts/push_docker.sh</code> 是唯一完整展示“构建并推送 <code>ollama/ollama</code>（即 <code>latest</code>）和版本 tag”的部署路径；下面按这条路径走。</p>
+<ul>
+<li><strong>Hop 1（发起部署）</strong>：运维执行发布命令后，新版本才开始进入发布通道；这一步是手动部署触发，不是自动 Git push。<code>VERSION=0.x.y ./scripts/push_docker.sh</code>（<code>scripts/push_docker.sh:1-5</code>），touches deploy。</li>
+<li><strong>Hop 2（固定版本和编译参数）</strong>：这一跳把人为给的版本号写进 Go 链接参数，负责让镜像里的二进制知道自己的版本和 release 模式。<code>export VERSION=${VERSION:-0.0.0}</code>、<code>GOFLAGS=&quot;...-X=github.com/ollama/ollama/version.Version=$VERSION...&quot;</code>（<code>scripts/push_docker.sh:5-6</code>），touches config。</li>
+<li><strong>Hop 3（启动多架构镜像构建）</strong>：这一跳把源码、构建参数和目标平台交给 Docker，负责启动 <code>linux/amd64</code> 与 <code>linux/arm64</code> 两个架构的镜像构建并直接推送。<code>docker build --push --platform=linux/arm64,linux/amd64 --build-arg=GOFLAGS -f Dockerfile -t ollama/ollama -t ollama/ollama:$VERSION .</code>（<code>scripts/push_docker.sh:8-14</code>），touches image。</li>
+<li><strong>Hop 4（准备各架构编译环境）</strong>：这一跳准备每个 CPU 架构的基础镜像和工具链，负责让同一份源码能在 <code>arm64</code> 和 <code>amd64</code> 上编出原生二进制。<code>FROM base-${TARGETARCH} AS base</code> 后安装 CMake/Ninja（<code>Dockerfile:28-38</code>），touches image。</li>
+<li><strong>Hop 5（编译 Ollama 主程序）</strong>：这一跳真正编译 Ollama 的 Go 主程序，负责产出容器里最终要执行的 <code>ollama</code> 二进制。<code>go build -trimpath -buildmode=pie -o /bin/ollama .</code>（<code>Dockerfile:233-249</code>），touches image。</li>
+<li><strong>Hop 6（编译推理后端原生库）</strong>：这一跳编译 CPU/CUDA/ROCm/Vulkan/MLX 等推理后端，负责让模型在不同硬件上能跑起来。<code>cmake -S llama/server --preset ... &amp;&amp; cmake --build ... --component llama-server --strip</code>（<code>Dockerfile:84-156</code>，MLX 另见 <code>Dockerfile:189-224</code>），touches what-runs。</li>
+<li><strong>Hop 7（组装最终镜像文件系统）</strong>：这一跳把主程序和各后端库装进同一个镜像文件系统，负责把“零件”组装成最终可运行镜像。<code>FROM --platform=linux/amd64 scratch AS amd64</code>、<code>FROM --platform=linux/arm64 scratch AS arm64</code> 并 <code>COPY --from=... /lib/ollama /lib/ollama/</code>（<code>Dockerfile:264-286</code>），touches image。</li>
+<li><strong>Hop 8（推送并切换 latest）</strong>：这一跳把构建结果推到镜像仓库并移动 <code>latest</code> 标签，负责让新版本对用户可见、旧 <code>latest</code> 退役。<code>docker build --push ... -t ollama/ollama -t ollama/ollama:$VERSION .</code> 中不带版本号的 <code>ollama/ollama</code> 默认就是 <code>ollama/ollama:latest</code>（<code>scripts/push_docker.sh:8-14</code>），touches deploy。</li>
+</ul>
+<p>这条 trace 的核心是“构建产物分层 + 浮动标签切流”：Dockerfile 把 Go 主程序、原生后端和最终文件系统拆成多个 stage，<code>docker build --push</code> 一次性完成编译和推送。真正的用户可见切换发生在 <code>ollama/ollama</code> 这个 <code>latest</code> 别名指向新 digest 的瞬间；旧版本镜像还在仓库里，但不再被 <code>latest</code> 引用。这个设计让版本 tag 可回滚、<code>latest</code> 可发布，但发布命令同时承担构建和部署两个责任，失败时要在 registry 侧检查半成品。</p>
+
+</body>
+</html>

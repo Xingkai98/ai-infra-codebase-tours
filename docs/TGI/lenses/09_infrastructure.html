@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — TGI</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — TGI</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（.github/workflows/ci_build.yaml, .github/workflows/build.yaml, .github/workflows/build_documentation.yaml, .github/workflows/build_pr_documentation.yaml, .github/workflows/nix_build.yaml, .github/workflows/autodocs.yaml, .github/workflows/client-tests.yaml, .github/workflows/codeql.yml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<p>一句话：这个仓库不是“把业务 App 部署到集群”的仓库，它把 <strong>TGI 推理平台</strong>打成容器；CI 负责构建/测试/推送镜像，容器启动时由 entrypoint 读环境变量并调用 <code>text-generation-launcher</code> 拉起模型服务。生产集群的 rollout 清单不在这个仓库里。</p>
+<h3>一页地图</h3>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>文件</th>
+<th>最显眼的计数</th>
+<th>读法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td><code>Dockerfile</code> 的最终 <code>ENTRYPOINT</code>、<code>tgi-entrypoint.sh</code>、<code>sagemaker-entrypoint.sh</code></td>
+<td>0 个 Compose/k8s/Procfile/systemd；2 个入口脚本；最终启动 <code>text-generation-launcher</code></td>
+<td>(A) 平台容器运行时；<code>sagemaker-entrypoint.sh</code> 偏 (B) 启动模型服务</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像/构建？</td>
+<td><code>Dockerfile</code>、<code>.dockerignore</code>、<code>Makefile</code>、<code>.github/workflows/nix_build.yaml</code>、<code>launcher/build.rs</code></td>
+<td><code>Dockerfile</code> 有 16 个 <code>FROM</code> 阶段；最终镜像装 3 个 Rust 二进制 + Python server；Nix 也能构建镜像</td>
+<td>(A) 平台自身如何变成可运行镜像</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/*.yaml</code>、<code>Makefile</code></td>
+<td>16 个 workflow；<code>ci_build.yaml</code> 用 7 个硬件矩阵；覆盖构建、测试、文档、安全、Nix、load test</td>
+<td>(A) 平台自身的自动化</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Deploy？</td>
+<td><code>ci_build.yaml</code> -&gt; <code>build.yaml</code>、<code>nix_build.yaml</code>、两个 entrypoint 脚本</td>
+<td>0 个 Terraform/Ansible/k8s 部署脚本；镜像推送到内部 registry、<code>ghcr.io</code>、<code>docker.io</code>；启动部署逻辑在 entrypoint</td>
+<td>(A) 发布镜像；真正的模型启动在 (B)</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Config &amp; secrets？</td>
+<td>workflows 的 <code>env</code>/<code>secrets</code>/<code>vars</code>、<code>sagemaker-entrypoint.sh</code>、<code>Dockerfile</code> 的 <code>ENV</code></td>
+<td>5 个 SageMaker 环境变量；多个 Actions secrets；0 个 <code>.env</code></td>
+<td>(A) CI/平台密钥 + (B) 运行时模型配置</td>
+</tr>
+</tbody>
+</table>
+<h3>缺什么，意味着什么</h3>
+<ul>
+<li><strong>没有 Compose/k8s/Procfile/systemd</strong>：仓库不负责“生产集群里怎么常驻、扩缩容、滚动发布”，只交付一个容器镜像。</li>
+<li><strong>没有 Terraform/Ansible/生产 deploy job</strong>：仓库的“部署”到推送镜像为止；真正 rollout 由外部平台、人工流程或其他仓库负责。</li>
+<li><strong>没有 <code>.env</code> 或提交进仓库的密钥</strong>：配置靠 CI secrets 和容器环境变量。<code>secrets</code> 是 GitHub Actions 里的密钥存储，不是文件。</li>
+</ul>
+<h3>两个必答问题</h3>
+<p><strong>配置在哪？</strong></p>
+<ul>
+<li>CI/构建配置在 <code>.github/workflows/*.yaml</code>：<code>env</code>、<code>with</code>、<code>secrets</code>、<code>vars.AWS_S3BUCKET_GITHUB_BUILDX_CACHE</code>，以及 Docker build args，如 <code>GIT_SHA</code>、<code>DOCKER_LABEL</code>、<code>PLATFORM</code>、<code>build_type</code>。<code>build.yaml</code> 里的 matrix 选择不同 <code>Dockerfile</code>、runner、设备、缓存卷。</li>
+<li>运行时配置在容器环境变量里：<code>sagemaker-entrypoint.sh</code> 读取 <code>HF_MODEL_ID</code>、<code>HF_MODEL_REVISION</code>、<code>SM_NUM_GPUS</code>、<code>HF_MODEL_QUANTIZE</code>、<code>HF_MODEL_TRUST_REMOTE_CODE</code>，转成 <code>MODEL_ID</code>、<code>REVISION</code>、<code>NUM_SHARD</code>、<code>QUANTIZE</code>、<code>TRUST_REMOTE_CODE</code>；<code>tgi-entrypoint.sh</code> 激活 venv 后执行 <code>text-generation-launcher $@</code>；<code>Dockerfile</code> 里还有 <code>HF_HOME</code>、<code>HF_HUB_ENABLE_HF_TRANSFER</code>、<code>PORT</code> 等 <code>ENV</code>。</li>
+<li>secrets 在 GitHub Actions secrets：<code>REGISTRY_USERNAME</code>、<code>REGISTRY_PASSWORD</code>、<code>DOCKERHUB_USERNAME</code>、<code>DOCKERHUB_PASSWORD</code>、<code>AWS_ROLE_GITHUB_BUILDX_CACHE</code>、<code>HF_TOKEN</code>、<code>S3_AWS_ACCESS_KEY_ID</code> 等，不在仓库文件里。</li>
+</ul>
+<p><strong>部署逻辑在哪跑？</strong></p>
+<ul>
+<li><strong>构建/发布阶段</strong>：GitHub Actions。<code>ci_build.yaml</code> 触发可复用的 <code>build.yaml</code>，用 <code>docker/build-push-action</code> 构建并推送镜像；<code>nix_build.yaml</code> 用 Nix 构建 Docker image，再用 <code>skopeo</code> 推到内部 registry。</li>
+<li><strong>运行/模型部署阶段</strong>：容器启动时。最终镜像 <code>ENTRYPOINT [&quot;/tgi-entrypoint.sh&quot;]</code>；SageMaker 变体用 <code>./entrypoint.sh</code>；脚本调用 <code>text-generation-launcher</code>，由 launcher/router/server 真正启动推理服务。这里 <strong>(B) 不是空的</strong>：entrypoint + launcher 就是平台运行时用来“部署一个模型服务实例”的逻辑；但它不是为用户 provisioning 云资源。</li>
+<li><strong>生产集群 rollout</strong>：不在本仓库。缺 k8s/Terraform/Ansible/deploy script，说明这个仓库只负责平台镜像和运行时入口，不负责生产集群编排。</li>
+</ul>
+<h2>2. Open each of the five files, in boot order</h2>
+<h2>基础设施简报</h2>
+<p><strong>1（当前运行的是什么）：没有 Compose/K8s 清单；<code>Dockerfile</code> 最终镜像里跑的是 <code>text-generation-launcher</code>，由 2 个 entrypoint 脚本启动。</strong>
+这个仓库不是一个用 Compose 编排多服务的普通 Web 应用，而是把推理服务打成一个容器镜像。<code>tgi-entrypoint.sh</code> 先激活 <code>/usr/src/.venv</code>，再 <code>exec text-generation-launcher $@</code>（L5-L6）；SageMaker 场景由 <code>sagemaker-entrypoint.sh</code> 要求 <code>HF_MODEL_ID</code> 并最终执行 <code>text-generation-launcher --port 8080</code>（L3-L25）。<code>Dockerfile</code> 的最终阶段复制 <code>tgi-entrypoint.sh</code> 并设为 <code>ENTRYPOINT</code>（L243-L249），说明产品交付物是一个可配置的 LLM 推理容器，而不是固定服务拓扑。</p>
+<p><strong>2（镜像/构建）：<code>Dockerfile</code> 用 16 个 <code>FROM</code> 阶段拼出最终镜像。</strong>
+入口确定后，下一个问题是它被装进什么镜像；<code>Dockerfile</code> 是多阶段构建（multi-stage build），先编译 Rust，再编译 CUDA/PyTorch 内核，最后只把运行所需文件放进 <code>base</code>。最终镜像包含 <code>text-generation-router</code>、<code>text-generation-launcher</code> 和 <code>text-generation-benchmark</code>（L227-L231），并基于 CUDA 12.4、PyTorch 2.7、Python 3.11 的 <code>pytorch-install</code> 环境（L47-L52、L144）。<code>.dockerignore</code> 还排除了 <code>target</code>、<code>Dockerfile*</code> 等开发文件，说明团队把构建可复现性和镜像体积当成基础设施的一部分。</p>
+<p><strong>3（构建并发布）：<code>.github/workflows/ci_build.yaml</code> 用 7 个硬件矩阵调用 <code>build.yaml</code>。</strong>
+镜像能构建之后，下一层问题是 CI（持续集成）如何自动构建并发布。矩阵固定为 <code>cuda</code>、<code>cuda-trtllm</code>、<code>rocm</code>、<code>intel-xpu</code>、<code>intel-cpu</code>、<code>neuron</code>、<code>gaudi</code> 七种目标（L42），再由 <code>build.yaml</code> 映射到不同 Dockerfile 和 runner（L55-L136）。发布时会登录内部 registry、GHCR 和 Docker Hub（L159-L178），用 buildx 推送 <code>linux/amd64</code> 镜像并按 semver/<code>latest</code>/<code>sha</code> 打标签（L205-L236）。PR 推送到 <code>docker.io/huggingface/text-generation-inference-ci</code>，非 PR 推送到 <code>ghcr.io/huggingface/text-generation-inference</code>（L241-L244），说明团队把多硬件镜像发布当作核心交付流程。</p>
+<p><strong>4（部署时运行什么）：仓库里没有部署脚本，0 个 rollout/Terraform/Ansible 文件；<code>sagemaker-entrypoint.sh</code> 是唯一部署适配层。</strong>
+镜像发布之后，真正 rollout 到运行环境这一步是否在仓库里？至少在提供的文件中，仓库停在“产出镜像”这一步，没有 <code>deploy.sh</code>、K8s manifest 或 Terraform/Ansible 执行入口。最接近部署适配的是 <code>sagemaker-entrypoint.sh</code>：它要求 <code>HF_MODEL_ID</code>，把 SageMaker 环境变量转换成 launcher 参数，然后启动 <code>text-generation-launcher --port 8080</code>（L3-L25）。这暗示实际部署、扩缩容和密钥注入由外部平台负责，仓库只承诺容器入口和 SageMaker 兼容性。</p>
+<p><strong>5（胶水层/配置与密钥）：<code>sagemaker-entrypoint.sh</code> 做 5 个环境变量映射，CI 侧靠 GitHub Actions secrets。</strong>
+最后，把构建、发布和运行串起来的是配置与密钥，而不是业务代码。运行时 <code>Dockerfile</code> 设置 <code>HF_HOME=/data</code>、<code>HF_HUB_ENABLE_HF_TRANSFER=1</code>、<code>PORT=80</code>（L147-L149）；<code>sagemaker-entrypoint.sh</code> 把 <code>HF_MODEL_ID</code>→<code>MODEL_ID</code>、<code>HF_MODEL_REVISION</code>→<code>REVISION</code>、<code>SM_NUM_GPUS</code>→<code>NUM_SHARD</code>、<code>HF_MODEL_QUANTIZE</code>→<code>QUANTIZE</code>、<code>HF_MODEL_TRUST_REMOTE_CODE</code>→<code>TRUST_REMOTE_CODE</code>（L3-L25）。CI 侧使用 <code>REGISTRY_USERNAME</code>、<code>REGISTRY_PASSWORD</code>、<code>DOCKERHUB_USERNAME</code>、<code>DOCKERHUB_PASSWORD</code>、<code>AWS_ROLE_GITHUB_BUILDX_CACHE</code> 等 secrets（<code>build.yaml</code> L159-L186、L229-L231）。仓库里没有 <code>.env</code> 文件或 secrets manager 配置，说明团队采用“环境变量 + 平台托管密钥”的方式，部署环境必须负责注入这些值。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>我选最常见路径：<code>main</code> 分支 push 后构建并发布 CUDA 版 TGI 镜像（矩阵项 <code>cuda</code>）。仓库还有 Nix 镜像、PR 文档、tag semver 发布等路径；这里选 <code>main</code> + CUDA，因为它最接近日常发布。给定文件没有 K8s/Compose 或滚动发布脚本，所以本 trace 的“上线”定义为 registry 中可部署镜像 tag 生效；旧容器是否停止在仓库外完成。</p>
+<ul>
+<li>
+<p><strong>Hop 1（push 触发 CI）</strong>：一次合并/推送落到 <code>main</code> 后，GitHub Actions 的 <code>push</code> 触发器启动 CI。<code>on.push.branches: ['main']</code> 和 <code>tags: ['v*']</code>（<code>.github/workflows/ci_build.yaml:3-8</code>），touches CI。</p>
+</li>
+<li>
+<p><strong>Hop 2（展开硬件矩阵）</strong>：CI 不继续在单个 job 里构建，而是把一次提交拆成多条硬件构建线。<code>strategy.matrix.hardware: [&quot;cuda&quot;, &quot;cuda-trtllm&quot;, &quot;rocm&quot;, &quot;intel-xpu&quot;, &quot;intel-cpu&quot;, &quot;neuron&quot;, &quot;gaudi&quot;]</code> 逐项调用 <code>uses: ./.github/workflows/build.yaml</code>（<code>.github/workflows/ci_build.yaml:41-43</code>），touches CI / what-runs。</p>
+</li>
+<li>
+<p><strong>Hop 3（选择变体构建配方）</strong>：矩阵项进入可复用 workflow 后，首先要决定这个硬件变体用哪个 Dockerfile、runner 和运行时参数。<code>case ${{ inputs.hardware }} in</code> 中 <code>cuda</code> 分支执行 <code>export dockerfile=&quot;Dockerfile&quot;</code>、<code>export runs_on=&quot;aws-g6-12xl-plus-priv-cache&quot;</code>，随后 <code>echo &quot;DOCKERFILE=${dockerfile}&quot; &gt;&gt; $GITHUB_ENV</code> 等写入环境变量（<code>.github/workflows/build.yaml:58-68,144-153</code>），touches config。</p>
+</li>
+<li>
+<p><strong>Hop 4（准备构建环境与推送凭据）</strong>：确定构建配方后，CI 先建立能安全构建和推送镜像的环境，而不是马上编译。<code>docker/setup-buildx-action@v3</code> 初始化 Buildx，<code>docker/login-action@v3</code> 登录 <code>registry.internal.huggingface.tech</code>、<code>ghcr.io</code>、<code>docker.io</code>，并用 <code>aws-actions/configure-aws-credentials</code> 获取 S3 构建缓存凭据（<code>.github/workflows/build.yaml:154-186</code>），touches deploy。</p>
+</li>
+<li>
+<p><strong>Hop 5（计算镜像 tag）</strong>：真正构建前，CI 先给产物算出下游可识别的镜像坐标。<code>docker/metadata-action@v4.3.0</code> 为 <code>registry.internal.huggingface.tech/api-inference/community/text-generation-inference</code> 和 <code>ghcr.io/huggingface/text-generation-inference</code> 生成 <code>semver</code>、<code>major.minor</code>、<code>sha-${{ env.GITHUB_SHA_SHORT }}</code>，并在默认分支上启用 <code>type=raw,value=latest...</code>（<code>.github/workflows/build.yaml:198-212</code>），touches image / config。</p>
+</li>
+<li>
+<p><strong>Hop 6（构建 Rust 二进制）</strong>：有了 tag 后，BuildKit 开始执行 Dockerfile 的 Rust 构建阶段，把 router、launcher、benchmark 等 Rust 二进制编出来。<code>cargo chef cook --profile release-opt --recipe-path recipe.json</code> 先缓存依赖，随后 <code>cargo build --profile release-opt --frozen</code> 产出二进制（<code>Dockerfile:30,43</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 7（构建 Python/CUDA kernel 并组装最终镜像）</strong>：Rust 产物准备完后，镜像构建转入 Python 环境、CUDA kernel 和最终运行镜像组装。<code>uv sync --frozen ...</code> 安装 server 依赖，<code>COPY --from=builder /usr/src/target/release-opt/text-generation-router /usr/local/bin/text-generation-router</code> 等把二进制放进最终镜像，最后 <code>ENTRYPOINT [&quot;/tgi-entrypoint.sh&quot;]</code> 定义启动入口（<code>Dockerfile:180-188,227-231,245-249</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 8（推送镜像并切换可部署 tag）</strong>：最后，构建好的镜像层被推送到 registry，<code>latest</code>/<code>sha-*</code> 指针切到新版本，这是仓库内可见的“上线”边界。<code>docker/build-push-action@v4</code> 使用 <code>file: ${{ env.DOCKERFILE }}</code>、<code>push: true</code>、<code>tags: ${{ steps.meta.outputs.tags || steps.meta-pr.outputs.tags }}</code> 推送镜像（<code>.github/workflows/build.yaml:213-236</code>），并由 metadata 的 <code>latest</code> tag 让旧 <code>latest</code> 不再指向旧 digest（<code>.github/workflows/build.yaml:208-212</code>）；随后 <code>Final</code> step 输出 <code>docker_image=ghcr.io/huggingface/text-generation-inference:sha-...</code> 供下游测试或部署使用（<code>.github/workflows/build.yaml:237-250</code>），touches deploy / image。</p>
+</li>
+</ul>
+<p>这条 trace 揭示了该仓库的部署边界主要停在“CI 构建并发布镜像”：真正的运行时替换、健康检查和旧容器停止不在这些基础设施文件里。<code>latest</code> 是可变 tag，新推送会让它指向新镜像，但旧镜像 digest 仍留在 registry 中，因此“旧版本退役”更多是下游编排系统的责任，而不是本仓库 CI 能保证的行为。</p>
+
+</body>
+</html>

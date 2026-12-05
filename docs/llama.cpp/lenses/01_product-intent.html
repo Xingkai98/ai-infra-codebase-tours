@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产品意图 — llama.cpp</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>产品意图 — llama.cpp</h1>
+<p><em>从代码反推的产品故事。</em></p>
+<h2>卖点</h2>
+<blockquote>
+<p>它就是 ChatGPT，只不过整个语言模型都通过一个下载文件在你自己的笔记本电脑或手机上运行；无需账号、服务器，下载后也无需联网。</p>
+</blockquote>
+<h2>痛点</h2>
+<blockquote>
+<p>Abbey 的航班上没有 Wi-Fi，而她的论文早上 8 点就要交——她一直指望着的那个聊天机器人标签页只显示着一个转圈加载图标，所以她真正的竞争对手不是另一个应用，而是在 35,000 英尺高空徒手重写整段文字，还写得很糟。</p>
+</blockquote>
+<h2>它处于什么位置</h2>
+<h3>它放弃了什么</h3>
+<ul>
+<li>没有托管端点：没有人会替你运行它，因此服务器、扩缩容和值班告警都由你自己负责。</li>
+<li>没有支持合同：出问题时，得到的答复只是一个 GitHub issue 和志愿者利用空闲时间的帮助。</li>
+<li>首次运行体验并不精致：默认是一个终端和满屏命令行参数，而不是带模型选择器的聊天窗口。</li>
+<li>没有收入：没有付费层级，因此没有资金聘请支持团队或全职维护者团队。</li>
+<li>有一道受控的前门：CONTRIBUTING.md 和 AGENTS.md 会主动挡下随手提交的补丁，因此其表面积增长速度比付费产品更慢。</li>
+</ul>
+<h3>它得到了什么回报</h3>
+<ul>
+<li>它成为底层基础：Ollama、LM Studio 以及数百个应用无需请求许可，就将这个引擎内置到自己的产品中。</li>
+<li>它定义的 GGUF 文件格式成为量化模型的默认分发容器，因此生态系统不断把新模型交给它。</li>
+<li>任何分叉都是合法的，这就是为什么它能在 iPhone、visionOS、WASM 以及核心团队无人拥有的硬件上运行。</li>
+<li>采购摩擦为零：工程师可以在五分钟内运行模型，无需信用卡、无需销售电话，也无需安全审查。</li>
+<li>MIT 许可证允许公司将其埋进闭源产品中，这正是如此多公司这么做的原因。</li>
+</ul>
+<h3>为什么现有厂商无法复制这一点</h3>
+<p>OpenAI 无法推出这个，因为按 token 计费就是其商业模式，而一个不按量计费的免费本地引擎会直接替代它所销售的东西。vLLM 无法缩减成笔记本上的二进制文件，因为 PagedAttention、连续批处理和张量并行都假设许多用户共享一块大型 GPU，所以 CPU 优先的单文件模式会是一个披着同样名字的第二个产品。Ollama 无法移除其守护进程和注册表，因为 ollama run 的便利性正是来自守护进程和注册表；去掉它们，你剩下的就是一个易用性更差的库。LM Studio 无法开源，因为这个应用在免费引擎之上提供的精致体验，正是人们付钱买它而不是买引擎的全部原因。</p>
+<pre class="mermaid">flowchart LR
+  A["Per-token billing"] --> B["Free local is cannibalization"]
+  B --> C["Incumbent must refuse"]
+  C --> D["llama.cpp ships it"]
+</pre>
+<h3>并排对比</h3>
+<p><strong>维度</strong></p>
+<ul>
+<li><strong>可阅读的源代码</strong>：你是否能打开引擎自身的代码、修改它，并发布修改后的版本。</li>
+<li><strong>可在 CPU 上运行</strong>：这个程序是否能在完全没有显卡的机器上运行。</li>
+<li><strong>以单文件形式运行</strong>：你得到的是一个可以随意复制的单个程序，还是一个需要安装的包加服务。</li>
+<li><strong>有人可联系</strong>：是否有公司承担责任，提供合同、支持邮箱和 uptime 承诺。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>产品</th>
+<th>可阅读的源代码</th>
+<th>可在 CPU 上运行</th>
+<th>以单文件形式运行</th>
+<th>有人可联系</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>llama.cpp</strong></td>
+<td><strong>开源</strong>。GitHub 上采用 MIT 许可证的 C++；你可以分叉它、重命名它，并出售该分叉。</td>
+<td><strong>是</strong>。CPU 是默认构建的一等后端，而不是藏在某个标志后面的补充功能。</td>
+<td><strong>是</strong>。发布版本是按操作系统和架构提供的独立可执行文件；llama cli 二进制无需 Python、无需守护进程，也无需安装程序即可运行。</td>
+<td><strong>否</strong>。由志愿者维护者和公开 issue 提供支持；没有合同、没有 SLA，也没有电话号码。</td>
+</tr>
+<tr>
+<td><strong>OpenAI API</strong></td>
+<td><strong>闭源</strong>。只有一个 HTTP 端点；没有引擎源代码，没有权重，也没有可供检查的构建产物。</td>
+<td><strong>否</strong>。本地没有任何东西可安装；推理发生在他们的机器上。</td>
+<td><strong>否</strong>。根本不存在本地文件；每次调用都是一次网络往返。</td>
+<td><strong>是</strong>。企业协议、正常运行时间 SLA，以及会回复工单的支持组织。</td>
+</tr>
+<tr>
+<td><strong>Ollama</strong></td>
+<td><strong>开源</strong>。其 Go 服务器在 MIT 下公开，不过内部引擎是 llama.cpp，而不是它自己的引擎。</td>
+<td><strong>是</strong>。宣传为可在没有 GPU 的普通笔记本电脑上运行。</td>
+<td><strong>否</strong>。ollama 命令会与一个拥有私有模型存储的后台守护进程通信，因此你安装的是一个服务，而不是复制一个文件。</td>
+<td><strong>否</strong>。来自一家小公司的开源工具；免费本地产品不附带支持合同。</td>
+</tr>
+<tr>
+<td><strong>vLLM</strong></td>
+<td><strong>开源</strong>。GitHub 上采用 Apache 2.0 的 Python 和 CUDA 内核。</td>
+<td><strong>否</strong>。围绕数据中心 GPU 构建；CPU 是一个副项目，而不是设计中心。</td>
+<td><strong>否</strong>。作为 Python 包安装，并会拉入匹配的 PyTorch 和 CUDA 技术栈。</td>
+<td><strong>部分</strong>。供应商围绕它销售支持，但项目本身不承诺正常运行时间或响应时间。</td>
+</tr>
+<tr>
+<td><strong>LM Studio</strong></td>
+<td><strong>闭源</strong>。可下载的桌面应用；应用源代码及其推理引擎均未发布。</td>
+<td><strong>是</strong>。当没有兼容的 GPU 时，它会回退到 CPU。</td>
+<td><strong>否</strong>。一个 Electron 应用，带有自己的打包、更新器和后台进程。</td>
+<td><strong>部分</strong>。一个提供付费商业许可的商业产品，但由于运行在你自己的机器上，因此没有正常运行时间承诺。</td>
+</tr>
+</tbody>
+</table>
+<h2>隐藏在代码中</h2>
+<h3>多 token 预测草稿导出</h3>
+<p><em>convert_hf_to_gguf.py: --mtp, --dspark, --target-model-dir</em></p>
+<p>推测解码正被视为实现更廉价、更低延迟推理的默认路径，目标模型和草稿模型以独立的 GGUF 形式交付。</p>
+<h3>逐层嵌入分片</h3>
+<p><em>convert_hf_to_gguf.py: --ple-only, --no-ple, --shard alias</em></p>
+<p>该代码库押注于大型模型将被拆分到不同内存层级或设备上，嵌入会独立于主权重进行卸载。</p>
+<h3>服务器路由器与 MCP hub</h3>
+<p><em>CMakeLists.txt: LLAMA_SUBPROCESS; SECURITY.md covered topics</em></p>
+<p>llama-server 正被定位为多模型与 agent 编排层，而不仅仅是单模型的 OpenAI 兼容端点。</p>
+<h3>自定义 Jinja 聊天模板引擎</h3>
+<p><em>AGENTS.md, common/jinja/README.md, models/templates/*.jinja</em></p>
+<p>模型兼容性正通过本地忠实执行任意聊天模板来赢得，而不是硬编码每个模型的提示词构建器。</p>
+<h3>远程 safetensors 转换</h3>
+<p><em>convert_hf_to_gguf.py: --remote; HuggingFace snapshot_download allow_patterns</em></p>
+<p>转换正朝着云端和流式工作流发展，降低了转换超大型模型时的磁盘和 RAM 门槛。</p>
+<h3>visionOS 和 tvOS XCFramework</h3>
+<p><em>build-xcframework.sh; LLAMA_BUILD_MTMD=ON; MTMD_VIDEO=OFF</em></p>
+<p>设备端多模态推理预计将从手机扩展到空间计算和电视硬件，并以 Apple framework 的形式打包供应用开发者使用。</p>
+<h2>有意缺失</h2>
+<h3>无内置身份验证</h3>
+<p><em>SECURITY.md 的多租户部分将租户隔离和资源分配视为部署者的责任；CMakeLists.txt 或提供的服务器配置中均未出现身份验证标志或账户/会话路由。</em></p>
+<p>使 llama-server 保持为本地或单用户推理端点，并避免账户/会话的复杂性。风险：任何将其暴露出去的人都必须添加反向代理，或接受未经身份验证的 API。</p>
+<h3>无限流或配额</h3>
+<p><em>SECURITY.md 告知运营者自行实现限流、访问控制和健康监控；CMakeLists.txt 中未出现配额或限流选项。</em></p>
+<p>保留简单的无状态服务器，并避免在推理路径中加入策略代码。风险：单个客户端可能耗尽 GPU 或 CPU 资源，而托管服务竞争对手默认会处理这一问题。</p>
+<h3>无账单或支付</h3>
+<p><em>pyproject.toml 和 CMakeLists.txt 不包含支付 SDK 或账单服务；服务器仍是一个模型推理端点。</em></p>
+<p>避免商业 SaaS 的复杂性，并保持 MIT/本地优先。风险：没有原生途径获取按量计费 API 收入；运营者必须自行封装服务器。</p>
+<h3>无分析仪表板</h3>
+<p><em>pyproject.toml 中未出现分析或遥测依赖；SECURITY.md 强调数据隐私和沙箱隔离，而不是托管使用情况跟踪。</em></p>
+<p>保留本地优先的隐私和低运维负担。风险：运营者没有内置的使用洞察、成本归因或按模型性能仪表板。</p>
+<h3>无原生移动应用</h3>
+<p><em>build-xcframework.sh 设置 LLAMA_BUILD_APP=OFF，并且仅输出 llama.xcframework；提供的文件中未出现应用目标或消费级应用源码树。</em></p>
+<p>为应用开发者提供库，而不是掌控消费者分发。风险：移动端关注度会流向基于 llama.cpp 构建的封装器和应用。</p>
+<h3>无插件市场</h3>
+<p><em>CMakeLists.txt 或 pyproject.toml 中未出现插件注册表或市场；集成方式是编译期工具，以及 SECURITY.md 中提到的实验性路由器和 MCP。</em></p>
+<p>避免生态系统审核和供应链风险。风险：第三方集成仍然分散，用户会安装树外二进制文件或服务。</p>
+
+</body>
+</html>

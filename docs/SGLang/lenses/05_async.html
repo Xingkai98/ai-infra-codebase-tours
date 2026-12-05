@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异步队列、后台任务与事件 — SGLang</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>异步队列、后台任务与事件 — SGLang</h1>
+<blockquote>
+<p>Lens：<code>ch11-queues-jobs-events</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（python/sglang/srt/managers/async_d2h_copy_worker.py, python/sglang/srt/managers/scheduler_components/kv_events_publisher.py, python/sglang/srt/managers/scheduler_components/output_streamer.py, .claude/rules/schedule-batch-out-of-place-mutation.md, .github/workflows/amd-ci-job-monitor.yml, .github/workflows/xpu-ci-job-monitor.yml, benchmark/boolq/convert_parquet_to_json.py, benchmark/boolq/parquet_to_json.sh…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the async architecture</h2>
+<p><strong>把阻塞按类型拆边界，而不是建一个中央队列。</strong> SGLang 让调度热路径只负责推进 batch，把 GPU→CPU 拷贝丢进专用后台线程，把遥测做成可丢的非阻塞 ZMQ 发送，把 token 流交给 detokenizer/Rust egress，把 Rust router 的 CPU 重活用 <code>block_in_place</code> 挪走。不寻常的是：这些边界各自采用不同的背压策略，并且 <code>ScheduleBatch</code> 被要求不可原地改、只能重绑，以免 overlap scheduler 里排队的旧快照被改坏。</p>
+<p><strong>后台作业 —— 专用 daemon 线程 + <code>queue.Queue</code>。</strong> 用户不会因为一次 GPU 到 CPU 的拷贝而看到整个 batch 卡住：调度线程把拷贝交给专用后台线程，自己继续发下一步。触发点是调度线程调用 <code>submit(copy_fn)</code>，它先在当前流上记录 <code>src_ready</code> 事件，再把待执行的拷贝函数放进 <code>queue.Queue</code>，立刻返回一张 <code>HostCopyDone</code> 票。worker 线程醒来后先等 <code>src_ready</code>，再切到私有的 <code>d2h_copy_stream</code> 执行拷贝，最后同步这个私有流；成功或失败都会 <code>set_done()</code>，消费者不会永久挂住。教科书做法是直接在调用线程上用 <code>cudaMemcpyAsync</code>，或者共享一个 CUDA stream 然后整条流同步。团队没走这条路，是因为在 NVIDIA Confidential Computing 下 D2H 的 async 拷贝会在发起时阻塞；共享流上的 blanket <code>synchronize()</code> 还会把调用方后来排的工作一起等掉，重新把两边耦合起来。C++ 侧 <code>queue.h</code> 也复用了“互斥锁 + 条件变量 + <code>close()</code>”的阻塞队列思路。文件：<code>python/sglang/srt/managers/async_d2h_copy_worker.py</code>、<code>python/sglang/kernels/jit/csrc/ngram_corpus/queue.h</code>。</p>
+<p><strong>定时任务 —— GitHub Actions cron，外部定时器。</strong> 触发方式从进程内提交换成了外部定时器：维护者每天能拿到一份 CI 任务健康快照，而不用有人守着看板。GitHub Actions 的 <code>on.schedule</code> 用 cron（定时表达式）在每天 UTC 午夜触发，PR 改到相关脚本时也会跑一次短窗口 smoke check，手动 <code>workflow_dispatch</code> 还能指定时间窗和 job 过滤。它先由 <code>fetch-actions-data</code> 调 <code>scripts/ci/utils/query_job_status.py</code> 或 <code>xpu_job_monitor.py</code> 拉取 GitHub Actions 数据，落成 <code>actions-job-snapshot.json</code> artifact，再用 <code>parse-workflows</code> 和 matrix 把报告拆成每个 job 一行。教科书做法是养一个常驻 cron daemon 或定时 Pod，自己管调度、重试和日志。团队选 GitHub Actions，是因为调度、artifact 传递、matrix fan-out 都是现成的，还能用 <code>concurrency</code> 取消同一 ref 的旧运行来限制 API 成本。文件：<code>.github/workflows/amd-ci-job-monitor.yml</code>、<code>.github/workflows/xpu-ci-job-monitor.yml</code>。</p>
+<p><strong>出站 webhook 类 —— ZMQ 推送 KV 事件和指标。</strong> 方向反过来：前一条是拉取 CI 数据，这一条是推理服务主动把 KV 缓存事件和指标推给外部订阅者，让缓存系统和监控面板能跟上状态，但接收端慢不能拖住推理。触发点是调度器每轮调用 <code>emit_kv_metrics()</code> 或 <code>publish_kv_events()</code>。指标走 <code>send_metrics_from_scheduler</code> 这个 ZeroMQ（进程间消息库）socket，用 <code>zmq.NOBLOCK</code> 发送；队列满或接收端不在时捕获 <code>zmq.Again</code>，只警告一次就丢弃这条辅助遥测。KV 事件则由 <code>EventPublisherFactory</code> 创建 publisher，把 <code>tree_cache.take_events()</code> 取出的事件包成 <code>KVEventBatch</code> 再发布，并用 <code>is_kv_publisher_rank</code> / <code>select_kv_publisher_dp_rank</code> 避免多 rank 重复发。教科书做法是同步 HTTP webhook 或阻塞式消息发送，保证每条都送到。团队没这么做，是因为辅助指标和 KV 事件不能反压调度器（接收端慢不能把发送端拖住）；宁可丢指标，也要让 token 生成继续走。文件：<code>python/sglang/srt/managers/scheduler_components/kv_events_publisher.py</code>。</p>
+<p><strong>实时连接 —— token 流交给 detokenizer 或 Rust egress。</strong> 还是向外写，但内容从可丢的遥测换成了用户正在等待的 token：生成过程中每有新输出，前端就能边收边显示，而不是等整段结束。触发点是 scheduler 每个 step 对活跃请求调用 <code>stream_output()</code>，再由 <code>_stream_output_generation()</code> 把本步结果送出去。<code>SchedulerOutputStreamer</code> 在初始化时选一个 <code>OutputSink</code>：默认走 Python detokenizer（把 token 解成文本），<code>--skip-tokenizer-init</code> 时走 tokenizer 路由，嵌了 Rust server 时走 Rust egress ring。Python 路径通过 <code>send_to_detokenizer</code> 这个 ZMQ socket 发 <code>BatchTokenIDOutput</code> 之类的帧，header 只发一次，之后发增量；Rust 路径则调 <code>rust_server.push_generation</code>，不再经过 Python detokenizer。教科书做法是先在 scheduler 里攒完整响应，最后一次性返回，或者让 scheduler 直接持有每个 HTTP/WebSocket 连接。团队把流式输出单独做成 sink，是为了让 detokenizer/Rust 前端负责解码和连接管理，scheduler 只负责产生 token；<code>defer_outputs</code> 还能把要晚点发的请求先扣住。文件：<code>python/sglang/srt/managers/scheduler_components/output_streamer.py</code>。</p>
+<p><strong>填充格：CPU 卸载，不是事件级联。</strong> 最后一条不再是队列或 socket，而是把 CPU 重活从 async runtime（异步运行时）上挪开；这个仓库没有通用进程内事件总线，所以我按题目要求用最重的非归类子系统填这一格，并标注它是“CPU 卸载”，不是事件级联。触发点是 router 收到请求后要做聊天模板渲染、tokenize、或者大 body 的 JSON 解析/重建，这些活会在一个 poll 里占住 tokio worker。<code>off_worker::run</code> 在多线程 tokio runtime 上用 <code>tokio::task::block_in_place</code>，先把当前 worker 的 async 职责交给别的线程，再执行阻塞工作；current-thread runtime、runtime 外、或已经在 blocking pool 上时就直接内联跑。<code>run_for_body</code> 还设了 <code>MIN_OFFLOAD_BODY_BYTES = 256 * 1024</code>，小于这个 body 的 JSON 解析直接内联，因为一次线程交接要几十微秒，比解析小 JSON 还贵。教科书做法是对所有 CPU 活都 <code>spawn_blocking</code>，或者干脆在 async worker 里做完。团队选 <code>block_in_place</code> 是因为它能在借用数据上工作，调用方签名不用改成 <code>'static</code>；阈值则避免小请求为交接付固定成本。文件：<code>sgl-router/src/off_worker.rs</code>。</p>
+<p>定时任务天然在进程外，所以画在框外；这份源码没有数据库节点，外部边界主要是 ZMQ 订阅者、前端和 GitHub API。</p>
+<pre class="mermaid">flowchart LR
+  subgraph P["SGLang 进程"]
+    R["请求进入<br/>Router / Scheduler"]
+    BG["后台作业<br/>D2H copy worker"]
+    OUT["出站事件<br/>KV metrics/events"]
+    RT["实时连接<br/>Output streamer"]
+    SIDE["填充格：CPU 卸载<br/>Rust off_worker"]
+    R --> BG
+    BG -. "HostCopyDone" .-> R
+    R --> OUT
+    R --> RT
+    R --> SIDE
+  end
+
+  SCH["定时任务<br/>GitHub Actions cron"]:::ext
+  API["GitHub Actions API"]:::ext
+  SUB["KV/指标订阅者<br/>ZMQ"]:::ext
+  FE["Detokenizer / Rust 前端"]:::ext
+
+  SCH --> API
+  OUT --> SUB
+  RT --> FE
+
+  classDef ext fill:#f7f7f7,stroke:#666,stroke-dasharray: 4 2;
+</pre>
+<h2>2. Read each background job as a state machine</h2>
+<h2>背景任务：从最简单到最复杂</h2>
+<p><strong>Job 1 — 把重 CPU 活从 async runtime 上挪开。</strong> 对用户来说，它保证聊天模板渲染、tokenize、JSON 重建这类慢活不会把整个 router 卡住：一个请求在算，其他请求仍然能被 accept、回 h2 PING、继续推流。代码在 <code>sgl-router/src/off_worker.rs</code>，由 HTTP 请求处理路径 inline 调用；只有当前是 multi-thread tokio runtime 时才 offload。<br />
+<strong>States:</strong> 判断 runtime 类型 → <code>block_in_place(work)</code> 或直接 <code>work()</code> → 返回。状态数 2。<br />
+<strong>Failure mode:</strong> <code>work</code> 的 panic/Err 原样抛给调用者，没有重试、没有后台线程；它只负责“别堵 runtime”，不负责业务恢复。</p>
+<pre><code class="language-rust">pub(crate) fn run&lt;R&gt;(work: impl FnOnce() -&gt; R) -&gt; R {
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread =&gt; {
+            tokio::task::block_in_place(work)
+        }
+        _ =&gt; work(),
+    }
+}
+
+pub(crate) const MIN_OFFLOAD_BODY_BYTES: usize = 256 * 1024;
+
+pub(crate) fn run_for_body&lt;R&gt;(len: usize, work: impl FnOnce() -&gt; R) -&gt; R {
+    if len &gt;= MIN_OFFLOAD_BODY_BYTES {
+        run(work)
+    } else {
+        work()
+    }
+}
+</code></pre>
+<p>这个片段就是整个 job 的状态转移：multi-thread runtime 交给 blocking handoff，否则原地执行。</p>
+<hr />
+<p>从 Job 1 的“无状态二选一”往前走一步，这里开始有 enabled/disabled 和可丢弃的辅助数据。</p>
+<p><strong>Job 2 — 把 KV cache 的指标和事件发出去。</strong> 对运维来说，它让调度器把“现在有多少请求、缓存用了多少、前缀命中率多少、哪些 KV block 变了”送给监控或事件消费者，同时明确不让辅助遥测拖慢推理。代码在 <code>python/sglang/srt/managers/scheduler_components/kv_events_publisher.py</code>，由 scheduler 初始化时根据 <code>kv_events_config</code> 决定是否启用，之后在调度循环里 inline 调用 <code>emit_kv_metrics()</code> / <code>publish_kv_events()</code>。<br />
+<strong>States:</strong> <code>disabled</code> → <code>enabled</code>（创建 publisher）→ 每个 tick 的 <code>metrics-sent</code> 或 <code>metrics-dropped</code>，有事件时再 <code>event-batch-published</code>。状态数 3 左右。<br />
+<strong>Failure mode:</strong> metrics 用 <code>zmq.NOBLOCK</code>，对端不可用或队列满就丢这一拍，并且只警告一次；事件发布在片段里没有兜底，异常会冒泡给 scheduler。<br />
+<strong>Recovery:</strong> 指标下一拍自然重试，丢的是辅助数据，不影响主流程。</p>
+<pre><code class="language-python">def emit_kv_metrics(self):
+    if not self.enable_kv_cache_events:
+        return
+
+    kv_metrics = KvMetrics()
+    kv_metrics.request_active_slots = self.get_stats().num_running_reqs.total
+    kv_metrics.request_total_slots = self.max_running_requests
+    # ... fill other fields ...
+
+    if not self.send_metrics_from_scheduler.closed:
+        try:
+            sock_send(
+                self.send_metrics_from_scheduler, kv_metrics, flags=zmq.NOBLOCK
+            )
+        except zmq.Again:
+            if not self.metrics_drop_warned:
+                logger.warning(
+                    &quot;KV metrics receiver unavailable or queue full; dropping auxiliary metrics&quot;
+                )
+                self.metrics_drop_warned = True
+
+def publish_kv_events(self):
+    if not self.enable_kv_cache_events:
+        return
+
+    events = self.tree_cache.take_events()
+    if events:
+        batch = KVEventBatch(ts=time.time(), events=events)
+        self.kv_event_publisher.publish(batch)
+</code></pre>
+<p>这个片段展示了“辅助指标可丢、KV 事件单独走 publisher”的分工，也展示了 <code>zmq.Again</code> 的恢复路径：不重试，等下一拍。</p>
+<hr />
+<p>比 KV 发布更进一步，这个 job 有真正的后台线程和队列，失败必须回传给调用方，而不是悄悄丢掉。</p>
+<p><strong>Job 3 — 在后台线程做 device-to-host 拷贝。</strong> 对产品来说，它让 overlap scheduler 在 NVIDIA Confidential Computing 这类 <code>cudaMemcpyAsync</code> 实际会阻塞的机器上，仍然能继续 launch 下一步，而不是卡在拷贝上。代码在 <code>python/sglang/srt/managers/async_d2h_copy_worker.py</code>，构造时 boot 出 daemon 线程，<code>submit()</code> 由调度器 inline 调用，真正的拷贝在 <code>sglang-d2h-copy-worker</code> 线程里跑。<br />
+<strong>States:</strong> <code>idle</code> 等队列 → 收到 <code>(src_ready, copy_fn, done)</code> → <code>src_ready.synchronize()</code> → 在私有 stream 上 <code>copy_fn()</code> → <code>d2h_copy_stream.synchronize()</code> → <code>done.set_done(error)</code> → 回到 <code>idle</code>；<code>shutdown()</code> 塞 <code>None</code> 后线程退出。状态数 5。<br />
+<strong>Failure mode:</strong> 拷贝异常被捕获、记录，并通过 <code>HostCopyDone.error</code> 传给 <code>synchronize()</code>，后者抛 <code>RuntimeError</code>，消费方不会读到无效 host tensor；worker 本身不自杀，继续处理下一项。<br />
+<strong>Recovery:</strong> 每个 <code>done</code> 无论成功失败都会 set，避免调用方永久挂起；shutdown 只做 bounded join。</p>
+<pre><code class="language-python">def submit(self, copy_fn: Callable[[], None]) -&gt; HostCopyDone:
+    src_ready = self.device_module.Event()
+    src_ready.record()
+    done = HostCopyDone()
+    self._queue.put((src_ready, copy_fn, done))
+    return done
+
+def _loop(self):
+    self.device_module.set_device(self._device_index)
+    while True:
+        item = self._queue.get()
+        if item is None:
+            return
+        src_ready, copy_fn, done = item
+        error = None
+        try:
+            src_ready.synchronize()
+            with self.device_module.stream(self.d2h_copy_stream):
+                copy_fn()
+            self.d2h_copy_stream.synchronize()
+        except Exception as e:
+            logger.exception(&quot;AsyncD2HCopyWorker copy failed&quot;)
+            error = e
+        finally:
+            done.set_done(error=error)
+</code></pre>
+<p>这个片段是 producer 入队和 worker 循环的完整配对：<code>submit()</code> 只记 readiness 和入队，<code>_loop()</code> 负责等待、拷贝、同步、回传错误。</p>
+<hr />
+<p>最后这个 gate 把失败恢复推到网络轮询层：它要处理 API 抖动、限流、分页和超时，而不仅是单次函数调用。</p>
+<p><strong>Job 4 — 在 CI 里等一组 job 跑完。</strong> 对开发者来说，它把“下一阶段能不能开始”变成一个可轮询的 gate：等 base-a 的矩阵分片、等 reusable workflow 的 shard，全部完成才放行；带 <code>parallel-stages</code> 标签时直接放行以并行调度。代码在 <code>.github/actions/wait-for-jobs/action.yml</code>，由 workflow step 触发，内部通过 HTTP 轮询 GitHub Actions jobs API。<br />
+<strong>States:</strong> <code>start</code> → <code>label-check</code>（可短路 success）→ <code>polling</code> → <code>fetch-jobs</code>（ETag 304 缓存 / 分页）→ <code>evaluate</code>（全完成 success、有失败 fail-fast、等更多 shard）→ <code>sleep</code> 回 <code>polling</code>，或者 <code>timeout</code> / <code>api-error-failure</code>。状态数 6+。<br />
+<strong>Failure mode:</strong> 单次 API 失败只 warning，连续 3 次才失败；遇到 primary rate limit 会等到 <code>x-ratelimit-reset</code>；job 级 <code>if:</code> 导致矩阵只产出一个 skipped entry 时，会按 <code>expected_count</code> 补齐；超时可由 <code>fail-on-timeout</code> 决定失败还是 warning。<br />
+<strong>Recovery:</strong> 下一轮 poll 重试，ETag 让无变化时免费；但 timeout 和真实 job failure 是终止状态。</p>
+<pre><code class="language-javascript">const { resolveCiLabels } = require(
+  `${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-labels.cjs`
+);
+const { parallelStages } = await resolveCiLabels(github, context);
+if (parallelStages) {
+  core.setOutput('result', 'success');
+  return;
+}
+
+let lastEtag = '';
+let lastJobs = null;
+
+async function fetchJobs() {
+  const params = { owner, repo, run_id, per_page: 100, headers: {} };
+  if (lastEtag) params.headers['if-none-match'] = lastEtag;
+
+  try {
+    const response = await github.request(url, params);
+    lastEtag = response.headers.etag || '';
+    lastJobs = response.data.jobs;
+    return { jobs: lastJobs, cached: false };
+  } catch (err) {
+    if (err.status === 304 &amp;&amp; lastJobs) {
+      return { jobs: lastJobs, cached: true };
+    }
+    throw err;
+  }
+}
+</code></pre>
+<p>这个片段展示两个关键状态：标签短路和带 ETag 的轮询取数；真正的重试、失败和超时状态在后续 poll loop 里。</p>
+<hr />
+<p>没有展开的：<code>benchmark/**</code>、<code>scripts/lint/check_workflow_job_names.py</code>、<code>queue.h</code>、<code>stream_metrics.py</code> 是基准、工具或原语；<code>scheduler_components/output_streamer.py</code> 是每个 scheduler step 的 inline 输出组装，不是独立队列 job；AMD/XPU monitor workflow 是报告 fan-out 管道，不是单个状态机，所以这里只取其中可复用的 <code>wait-for-jobs</code> gate。</p>
+<h2>3. Trace one user action across the async lanes it fires</h2>
+<h1>追踪：在聊天框里按下「发送」</h1>
+<p>这个代码库的中心是推理服务，所以最中心的一次用户动作不是下单，而是<strong>一次聊天补全请求</strong>：用户在 UI 里点发送，router 收下请求并很快返回一个流式的 HTTP 响应，而真正干活的几条异步 lane 在响应已经开始的几秒甚至几分钟里继续跑。下面这条链走的是 <code>sgl-router</code> → SGLang scheduler → 若干旁路线程/socket。</p>
+<hr />
+<h2>1. 一次请求的异步级联</h2>
+<ul>
+<li>
+<p><strong>t = +0 ms · 入口与解析</strong>（<code>sgl-router/src/off_worker.rs</code> L37–43）。
+router 先把请求体拿到手，看一眼大小：小于 <code>MIN_OFFLOAD_BODY_BYTES</code>（256 KiB）的 body 直接在当前 tokio worker（异步运行时里负责轮询所有连接的那个线程）上解析 JSON。理由是「线程交接」本身要花几十微秒，比解析一个小 body 还贵——这是整条链上第一个「值不值得异步」的判断。</p>
+</li>
+<li>
+<p><strong>t = +1 ms · off-worker（CPU 密集）</strong>（<code>sgl-router/src/off_worker.rs</code> L17–28）。
+chat template 渲染和 tokenize <strong>一律</strong>走 <code>run()</code>，不看 body 大小：多线程 runtime 上用 <code>tokio::task::block_in_place</code> 先把当前 worker 的异步职责交给别的线程，再在原地跑同步代码。这样即使模板写成了死循环，受害的也只是这一次渲染，别的连接的 accept、h2 PING、流式字节都还在动。</p>
+</li>
+<li>
+<p><strong>t = +2 ms · 调度器输出流</strong>（<code>python/sglang/srt/managers/scheduler_components/output_streamer.py</code> L233–251）。
+scheduler 把请求并进 batch，跑完 prefill 后调用 <code>stream_output</code>，把第一批 token 帧通过 <code>send_to_detokenizer</code>（一个 zmq socket，进程间消息队列）推给 detokenizer。<code>defer_outputs</code> 为真的请求会在这里被过滤掉，留到工作完成后再统一释放。</p>
+</li>
+<li>
+<p><strong>t = +50 ms · D2H 提交</strong>（<code>python/sglang/srt/managers/async_d2h_copy_worker.py</code> L68–77）。
+当 scheduler 需要把某一步的结果从显存搬回主机内存时，<code>submit()</code> 只做两件轻活：在<strong>当前</strong> stream 上 <code>record()</code> 一个 <code>src_ready</code> 事件（GPU 上的一个「到此为止」标记），把 <code>(event, copy_fn, done)</code> 塞进 <code>queue.Queue</code>，然后立刻返回一个 <code>HostCopyDone</code>。调用方拿到的不是数据，是一张取货凭证。</p>
+</li>
+<li>
+<p><strong>t = +200 ms · D2H 拷贝线程（daemon）</strong>（<code>async_d2h_copy_worker.py</code> L79–99，凭证的 <code>synchronize()</code> 在 L30–36）。
+<code>sglang-d2h-copy-worker</code> 这个后台线程等到 <code>src_ready</code>，在<strong>私有</strong>的 <code>d2h_copy_stream</code> 上执行 <code>copy_fn</code>，并且只同步这条私有流。私有是关键：共享流上的 <code>synchronize()</code> 会把调用方之后排的活一起等掉，等于把刚解耦的两头又焊回去。无论成败都会 <code>done.set_done(error=...)</code>，失败时消费者在 <code>synchronize()</code> 处收到 <code>RuntimeError</code>，而不是读到一份无效的主机张量。</p>
+</li>
+<li>
+<p><strong>t = +210 ms · KV 事件 lane</strong>（<code>python/sglang/srt/managers/scheduler_components/kv_events_publisher.py</code> L110–117）。
+每一步结束后 <code>publish_kv_events</code> 把 <code>tree_cache.take_events()</code> 抽干，打成一个带 <code>time.time()</code> 时间戳的 <code>KVEventBatch</code> 交给 publisher。它走独立 socket，所以哪怕下游消费者卡住，也传不回 scheduler 的主循环。</p>
+</li>
+<li>
+<p><strong>t = +210 ms · 辅助指标 lane（故意允许丢）</strong>（<code>kv_events_publisher.py</code> L72–102）。
+同一拍里 <code>emit_kv_metrics</code> 组装一个 <code>KvMetrics</code>，用 <code>zmq.NOBLOCK</code> 发出去；收到 <code>zmq.Again</code> 就丢掉这一拍，只记一条 warning 并把 <code>metrics_drop_warned</code> 置真。注意这里的取舍和上一条正好相反——遥测可以缺样本，缓存事件不行，所以它们在代码里被拆成两条 lane，而不是一个「事件总线」。</p>
+</li>
+<li>
+<p><strong>t = +2 s · 收尾与 egress</strong>（<code>output_streamer.py</code> L261 起，<code>release_detokenize_state</code> 在 L202–204）。
+detokenizer 持续把帧解码成文本流回客户端，直到终止帧落地；随后 <code>DetokenizeReleaseReq</code> 让 detokenizer 把该请求的状态清掉，一次请求在服务端的生命周期才真正结束。</p>
+</li>
+<li>
+<p><strong>t = +几分钟 · 事件的远端消费</strong>（<code>kv_events_publisher.py</code> L104–108 描述的 <code>describe_local_source</code>）。
+第 6 步发出的 KV 事件流是给外部 cache-aware 路由和观测端消费的，用来更新「哪个前缀现在住在哪个 worker 上」的视图。等用户屏幕上的回答早就结束了，这些事件还在改变别人的路由决策。</p>
+</li>
+</ul>
+<hr />
+<h2>2. 这条链暴露了什么</h2>
+<p>这条链上几乎没有「等」这个动作，取而代之的是<strong>每个边界都明确规定了谁可以让步、谁不可以</strong>。D2H 那条 lane 用一条私有流加一次线程交接，把在 Confidential Computing 下会同步阻塞的 <code>cudaMemcpyAsync</code> 从调度器的时间线上摘了出去；KV 事件和指标被拆成两条 socket，是因为它们的正确性要求根本不同——一个不能丢，一个可以丢。</p>
+<p>更值得注意的是：每一处解耦都附了一个<strong>私有化约束</strong>（私有 stream、<code>NOBLOCK</code>、CUDA event 而不是 stream wait），少任何一个，解耦都会从后门被重新焊回去。这也解释了为什么这些模块的 docstring 写得比实现还长——真正要维护的不是代码，是这些不变量。</p>
+<hr />
+<h2>3. 同一套机制的其他触发方式</h2>
+<p><strong>用户上传一段超长对话历史或一张大图，body 一次跨过 256 KiB。</strong>
+对产品的意义是「大请求不该拖慢小请求」，而这由 <code>run_for_body</code> 的一个 if 决定：小 body 内联解析，大 body 走 <code>block_in_place</code>（<code>off_worker.rs</code> L30–43）。有意思的是渲染和 tokenize 的线程归属完全没变——它们本来就不看大小，永远 offload；变的只是解析/重建这一段。</p>
+<p>换一个触发源：不再是人点发送，而是一个 PR 被打上 <code>run-ci</code> 标签，让 CI 监控工作流从 webhook 里醒来。
+此时 <code>fetch-actions-data</code> 只扫 0.34 小时窗口做一次冒烟，把 <code>actions-job-snapshot.json</code> 作为 artifact（GitHub Actions 里跨 job 传文件的机制）上传；<code>parse-workflows</code> 用 <code>yq</code> 解析出 job 名；随后 <code>pr-ci-reports</code> 以 matrix 展开成 N 个并行 job，每个都重新下载同一份 artifact 再渲染报告（<code>.github/workflows/amd-ci-job-monitor.yml</code>）。和主链的差别在交接媒介：这里是 artifact，不是 socket。</p>
+<p>再换一个触发源：没有人操作，UTC 零点 cron 自己醒。
+同一个 workflow 走 <code>on.schedule</code> 分支，窗口从 20 分钟变成完整 24 小时，跑完 PR / nightly / disagg 三组 matrix 之后，<code>nightly-xpu-status-dashboard</code> 需要 <code>[fetch-actions-data, nightly-reports]</code> 全部到齐，读 JSON 快照算成功率、按 90/70 阈值分档、用 shields.io badge 写进 <code>$GITHUB_STEP_SUMMARY</code>（<code>.github/workflows/xpu-ci-job-monitor.yml</code>）。和上一条正好相反——那一次是 fan-out，这一次是 fan-in，前面所有分支在这里汇合。</p>
+<p>最后一个触发源是关停：没有新请求，只有一个停止信号。
+<code>AsyncD2HCopyWorker.shutdown()</code> 往队列里放一个 <code>None</code> 哨兵，<code>_loop</code> 读到就 <code>return</code>；<code>join(timeout=2.0)</code> 是<strong>有界</strong>等待，因为它是 daemon 线程，即使队列没排空也不会拖住进程退出（<code>async_d2h_copy_worker.py</code> L101–106）。这提醒我们前面所有「不阻塞调用方」的设计都有一个出口条件，而出口本身也不能阻塞。</p>
+
+</body>
+</html>

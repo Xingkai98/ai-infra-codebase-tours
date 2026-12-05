@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkerBase</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: WorkerBase</h1>
+<p>假设你已经敲下 <code>vllm serve</code>，配置文件已经收拢成一张总单（第 1 章 <a href="01_vllmconfig.html">VllmConfig</a>），权重文件已经从 HuggingFace 下载好（第 2 章 <a href="02_basemodelloader.html">BaseModelLoader</a>），连注意力 kernel 都选好了发动机（第 3 章 <a href="03_attentionbackend.html">AttentionBackend</a>）。</p>
+<p>现在，第一个请求进来了。<strong>是谁把真正的 token 喂给那张显卡的？</strong></p>
+<p>答案不是 <code>LLMEngine</code>，不是 <code>Scheduler</code>，也不是那个体积庞大的 <code>Attention</code> 模块。是每张卡上蹲着的一个小角色：<code>WorkerBase</code> 的一个子类实例。</p>
+<hr />
+<h2>一、后厨的灶台</h2>
+<p>想象一家后厨里有 8 个灶台。老板（引擎）只管发号施令：“3 号桌的宫保鸡丁，开始做。” 但真正抄起锅铲的，是每个灶台前的那位厨师。每位厨师有自己的灶、自己的锅、自己的那份食材；他们之间不能互相借锅，只能通过传菜口（进程间通信）交换半成品。</p>
+<p><code>WorkerBase</code> 就是这位厨师。它是<strong>单设备执行单元的抽象</strong>：一个进程、一张卡、一份模型权重、一个模型 runner。它的职责只有四件事：</p>
+<ol>
+<li>把这张卡初始化好（<code>init_device</code>）；</li>
+<li>把权重搬到这张卡上（<code>load_model</code>）；</li>
+<li>跑一次前向（<code>execute_model</code>）；</li>
+<li>从 logits 里采样出 token（<code>sample_tokens</code>）。</li>
+</ol>
+<p>在本章之前出现过的所有东西，都是“发号施令”或“准备材料”的环节。<strong>从本章开始，我们终于站到了灶台前。</strong></p>
+<hr />
+<h2>二、WorkerBase 记录了什么</h2>
+<p>先看构造函数（<code>vllm/v1/worker/worker_base.py:57</code>）：</p>
+<pre><code class="language-python">def __init__(
+    self,
+    vllm_config: VllmConfig,
+    local_rank: int,
+    rank: int,
+    distributed_init_method: str,
+    is_driver_worker: bool = False,
+) -&gt; None:
+</code></pre>
+<p>五个参数，每个都对应厨师入职工牌上的一栏：</p>
+<ul>
+<li><code>vllm_config</code>：总单。后面会拆成 <code>model_config</code>、<code>cache_config</code>、<code>parallel_config</code> 等十几个引用（<code>worker_base.py:76</code> 起），随用随取；</li>
+<li><code>local_rank</code>：<strong>本机第几张卡</strong>——“你在 3 号灶台”；</li>
+<li><code>rank</code>：<strong>全局第几号</strong>——“你是全公司第 7 号员工”。在 8 卡 tp=4、pp=2 的部署里，这两个数字不一样；</li>
+<li><code>distributed_init_method</code>：分布式进程组怎么握手；</li>
+<li><code>is_driver_worker</code>：是不是<strong>主厨</strong>。主厨负责接收指令、把 <code>scheduler_output</code> 广播给其他灶台，其他人只管炒菜。</li>
+</ul>
+<p>构造函数里还做了件容易被忽略的事（<code>worker_base.py:93</code>）：</p>
+<pre><code class="language-python">self.parallel_config.rank = rank
+</code></pre>
+<p>这行把 rank 写回了共享的 <code>vllm_config</code>。听起来危险——配置被改了？其实安全：每个 worker 进程拿到的 <code>VllmConfig</code> 是跨进程 pickle 过来的一份<strong>副本</strong>，各改各的，互不影响。</p>
+<p>最后，<code>device</code> 和 <code>model_runner</code> 被留成 <code>None</code>（<code>worker_base.py:100</code>）：</p>
+<pre><code class="language-python">self.device: torch.device | None = None
+self.model_runner: nn.Module | None = None
+</code></pre>
+<p><strong>构造函数不碰硬件。</strong> 这时厨师刚领完工牌，还没进厨房。真正的开火在后面。</p>
+<hr />
+<h2>三、一个 worker 的一天</h2>
+<p><code>WorkerBase</code> 的方法按时间顺序排下来，就是一份值班表：</p>
+<table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>方法</th>
+<th>干什么</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>到岗</td>
+<td><code>init_device</code>（:183）</td>
+<td>选定 CUDA 设备、设置随机种子、初始化通信组</td>
+</tr>
+<tr>
+<td>备料</td>
+<td><code>load_model</code>（:223）</td>
+<td>调用第 2 章的 loader，把权重搬上卡</td>
+</tr>
+<tr>
+<td>试锅</td>
+<td><code>compile_or_warm_up_model</code>（:132）</td>
+<td>跑几轮假 batch，捕获 CUDA graph，测显存</td>
+</tr>
+<tr>
+<td>炒菜</td>
+<td><code>execute_model</code>（:227）</td>
+<td>按 <code>scheduler_output</code> 跑一次前向</td>
+</tr>
+<tr>
+<td>装盘</td>
+<td><code>sample_tokens</code>（:238）</td>
+<td>从 logits 采样</td>
+</tr>
+<tr>
+<td>收工</td>
+<td><code>shutdown</code>（:260）</td>
+<td>释放资源</td>
+</tr>
+</tbody>
+</table>
+<p>先看最不起眼的 <code>init_device</code>：</p>
+<pre><code class="language-python">def init_device(self) -&gt; None:
+    &quot;&quot;&quot;Initialize device state, such as loading the model or other on-device
+    memory allocations.
+    &quot;&quot;&quot;
+    raise NotImplementedError
+</code></pre>
+<p>基类里只有一句 <code>raise NotImplementedError</code>。这并非“偷懒”，这正是本章反复出现的模式：<strong><code>WorkerBase</code> 定的是契约，并非菜谱。</strong></p>
+<p>再看前向那一对方法：</p>
+<pre><code class="language-python">def execute_model(
+    self, scheduler_output: SchedulerOutput
+) -&gt; ModelRunnerOutput | AsyncModelRunnerOutput | None:
+    &quot;&quot;&quot;若返回 None，必须紧接着调用 sample_tokens。&quot;&quot;&quot;
+    raise NotImplementedError
+</code></pre>
+<p>注意返回类型里的 <code>None</code>。这不是失败，是**“前半程跑完了，采样还没做”**的信号。为什么要把一次前向拆成两段？因为结构化输出需要先用 grammar 算出一个 bitmask，再拿它去约束采样。执行器执行 <code>execute_model</code>、调度器那边算出 bitmask、执行器再调用 <code>sample_tokens</code>。具体流程到第 7 章 <a href="07_schedulerinterface.html">SchedulerInterface</a> 再展开。</p>
+<hr />
+<h2>四、为什么整个类里几乎没有实现</h2>
+<p>翻一遍 <code>WorkerBase</code>，你会发现 20 多个方法清一色 <code>raise NotImplementedError</code>。真正的实现在子类里：<code>GPUWorker</code>、<code>CPUWorker</code>、<code>XPUWorker</code>、<code>TPUWorker</code>……它们各自实现同一套方法名。</p>
+<p>为什么不用鸭子类型（有 <code>execute_model</code> 就行），非要立一个基类？</p>
+<p>因为<strong>调用方需要知道该调用谁</strong>。<code>Executor</code> 拿到 <code>vllm_config</code> 之后，靠一个字符串类名去找 worker 类（<code>vllm/v1/executor/abstract.py</code> 的 <code>Executor.get_class</code>，行号待核）。名字从 <code>parallel_config.worker_cls</code> 里读出来，可能是 <code>&quot;vllm.v1.worker.gpu_worker.Worker&quot;</code>，也可能是用户自己写的插件类。如果只有鸭子类型，<code>Executor</code> 就无从知道“这个字符串对应的类应该长什么样”。基类就是这份<strong>约定</strong>。</p>
+<p>而真正把字符串变成对象的，是 <code>WorkerWrapperBase</code>（<code>worker_base.py</code> 后半部分，行号待核）。每个 worker 进程里先造一个 wrapper，再由它反射加载真正的类：</p>
+<pre><code class="language-python">worker_class = resolve_obj_by_qualname(parallel_config.worker_cls)
+if worker_extension_cls:
+    worker_class.__bases__ = worker_class.__bases__ + (worker_extension_cls,)
+</code></pre>
+<p>第二行是 vLLM 里挺有意思的一手：<strong>运行时动态改继承链</strong>。用户传入一个 <code>worker_extension_cls</code>，它会被塞进基类元组里，于是子类凭空多出几个可供 <code>collective_rpc</code> 调用的方法，而原 worker 类一行都不用改。就像给厨师配了一把通用扩展刀，不用改他的工牌。</p>
+<hr />
+<h2>五、谁在叫这些方法</h2>
+<p>Worker 自己不跑循环。它蹲在那儿等人点单。点单的人是 <code>Executor</code>。</p>
+<p>一次“做这道菜”的完整往返大约是这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as Executor
+    participant P as WorkerProc
+    participant W as WorkerBase
+    participant R as ModelRunner
+
+    E->>P: Spawn one process per rank
+    P->>W: Build worker and inject extensions
+    E->>W: Init device
+    E->>W: Load model weights
+    E->>W: Compile or warm up model
+    E->>W: Execute model with one scheduler step
+    W->>R: Run the forward pass for the batch
+    R-->>W: Return logits and sampled tokens
+    W-->>E: Return model runner output
+</pre>
+<p>关键在 <code>Executor</code> 那一侧。它发出去的不是某一个 worker 的调用，而是<strong>同一条 RPC 广播给所有 worker</strong>（<code>vllm/v1/executor/abstract.py</code> 的 <code>collective_rpc</code>，行号待核）：</p>
+<pre><code class="language-python">output = self.collective_rpc(&quot;execute_model&quot;, args=(scheduler_output,))
+return output[0]
+</code></pre>
+<p><code>collective_rpc</code> 返回一个列表，每个 worker 一个结果；<code>execute_model</code> 取 <code>output[0]</code>——也就是 driver（rank 0）那份。其他 worker 的结果被丢弃，它们本就只是同步算完、不返回数据。</p>
+<p>这也解释了 <code>worker_base.py:100</code> 那句 <code>self.model_runner: nn.Module | None = None</code> 的含义：<strong>模型 runner 不是 worker 的一部分，而是 worker 手里的工具</strong>。worker 管生命周期和通信，runner 管真正的 kernel 调用。职责分离得很干净。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么 worker 必须是独立进程，而不是线程？</strong></p>
+<p>Python 有 GIL，但这不是核心理由——真正的原因是<strong>故障隔离</strong>和<strong>显存隔离</strong>。一个 worker 进程崩溃，不会把整个引擎带崩；<code>MultiprocExecutor</code> 会启动一个 worker 监控线程，配合每个 worker 的“死亡管道”检测异常，再通过 <code>register_failure_callback</code> 通知上层。如果换成线程，一处 CUDA illegal memory access 就能把整台服务带走。代价是：所有控制面消息都要跨进程序列化。所以 vLLM 明确建议 <code>collective_rpc</code> <strong>只传控制消息</strong>（方法名 + 小参数），数据面另外走共享内存队列（<code>rpc_broadcast_mq</code>）。这是典型的“控制面消息轻量传递、数据面高性能传输”的分工。</p>
+<p><strong>为什么 <code>execute_model</code> 和 <code>sample_tokens</code> 拆成两段？</strong></p>
+<p>因为结构化输出需要在“模型吐完 logits”和“采样出下一个 token”之间插入一步：用 grammar 算 bitmask。如果合成一个方法，就得把 grammar 逻辑塞进 worker 内部，worker 会和 <code>StructuredOutputManager</code> 耦合。拆开的代价是：<strong>调用方必须记住“返回 None 就要补采样”</strong>。这是个隐式契约，漏了就会拿到空结果——所以 docstring 里专门写了那句“Should be called immediately after”。</p>
+<p><strong>为什么 <code>WorkerBase</code> 不是 <code>ABC</code>？</strong></p>
+<p><code>Executor</code> 和 <code>AttentionBackend</code> 都继承了 <code>ABC</code>，唯独 <code>WorkerBase</code> 没有。这不是疏忽。第一，<code>worker_extension_cls</code> 的动态继承需要能改 <code>__bases__</code>，<code>ABC</code> 的元类会带来额外摩擦；第二，测试和插件场景下希望能直接实例化一个“空壳”来探路。代价是：忘了实现某个方法不会在实例化时被拦下，只会在调用时抛 <code>NotImplementedError</code>——错误暴露得更晚，但报错信息更贴近现场。</p>
+<p><strong>高负载下会怎样？</strong></p>
+<p>Worker 是整个系统的<strong>串行瓶颈</strong>：一次调度步只能对应一次 <code>execute_model</code>。如果单卡的 batch 已经打满，再多的请求只能堆在 scheduler 的等待队列里（第 7 章会讲）。另外，<code>probe_forward</code>（<code>worker_base.py:159</code>）特意<strong>返回错误而不是抛出异常</strong>，因为执行器要读完每个 worker 的回复，否则 reply 队列会错位——这是 <code>collective_rpc</code> 这类广播 RPC 的经典坑。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>WorkerBase</code> 和 <code>Executor</code> 的职责边界在哪？</strong></p>
+<p><code>WorkerBase</code> 是<strong>单设备</strong>抽象，负责一张卡上的生命周期：初始化设备、加载权重、执行前向、采样。<code>Executor</code> 是<strong>多设备编排</strong>层，负责把同一个方法名广播给所有 worker，收集并聚合结果。判断标准很简单：代码里出现“这张卡”就是 worker 的事，出现“所有卡”就是 executor 的事。<code>Executor</code> 本身不持有模型，只持有 <code>WorkerBase</code> 的句柄列表。边界划在“设备内”和“设备间”之间。</p>
+<p><strong>常见误区</strong>：以为 <code>Executor</code> 会直接调 <code>model.forward()</code>。不会，它只会调 <code>collective_rpc(&quot;execute_model&quot;)</code>。</p>
+<p><strong>Q2：为什么 worker 要用独立进程而不是线程？</strong></p>
+<p>三个理由：故障隔离（一个 rank 的 CUDA 错误不会杀掉整个引擎）、显存隔离（每个进程独立管理自己的 allocator）、以及可以跨机器（Ray 后端下 worker 可以在别的节点上）。代价是所有调用都要序列化，所以 vLLM 把控制面和数据面拆开：RPC 只传方法和元数据，真正的 <code>SchedulerOutput</code> 走共享内存队列。这也解释了为什么 <code>collective_rpc</code> 的文档里明确写了“建议只传控制消息”。</p>
+<p><strong>常见误区</strong>：只答“GIL”。GIL 在纯 CUDA 计算场景下不是主要矛盾，故障隔离才是。</p>
+<p><strong>Q3：<code>execute_model</code> 返回 <code>None</code> 是什么意思？</strong></p>
+<p>不是失败，是“前向跑完了但还没采样”。这时调用方必须立刻调用 <code>sample_tokens</code>。这样设计是为了给结构化输出留出插入点：在 logits 和采样之间要先算出 grammar bitmask。代价是调用方多了一个隐式契约，漏掉就会拿到空输出。</p>
+<p><strong>常见误区</strong>：以为 <code>None</code> 表示 batch 为空或者 worker 出错。空 batch 会返回一个空 <code>ModelRunnerOutput</code>，而不是 <code>None</code>。</p>
+<p><strong>Q4：<code>WorkerBase</code> 里全是 <code>NotImplementedError</code>，为什么不直接定义成 <code>ABC</code>？</strong></p>
+<p>因为它需要支持运行时的多继承注入。<code>WorkerWrapperBase.init_worker</code> 会把 <code>worker_extension_cls</code> 动态拼到 <code>worker_class.__bases__</code> 上，<code>ABC</code> 的元类会给这种操作带来额外摩擦。另外测试时希望能直接实例化一个空壳来探路。代价是错误暴露得更晚——不是实例化时，而是调用时。</p>
+<p><strong>常见误区</strong>：以为这是设计遗漏。其实 <code>Executor</code> 和 <code>AttentionBackend</code> 都用了 <code>ABC</code>，唯独 <code>WorkerBase</code> 没有，说明这是有意为之。</p>
+<p><strong>Q5：一个 worker 挂了会怎样？</strong></p>
+<p><code>MultiprocExecutor</code> 在启动时给每个 worker 建了一条“死亡管道”，并启动监控线程持续盯着。某个 worker 进程退出，监控线程会检测到，把 executor 置为 failed 状态，然后触发 <code>register_failure_callback</code> 注册的回调，上层据此把整个引擎标记为不健康。也就是说，<strong>默认策略是“一损俱损”</strong>，而不是让剩下的 rank 继续跑——因为 TP/PP 组里的任何一环缺失都会让集合通信直接挂死。</p>
+<p><strong>常见误区</strong>：以为 vLLM 能自动从单个 rank 故障中恢复。容错是独立的可选特性（<code>enable_fault_tolerance</code>），不在默认路径上。</p>
+<hr />
+<h2>下一章</h2>
+<p>现在你知道每张卡上蹲着一位厨师，知道他的值班表、他的工牌、以及他手里那口叫 <code>model_runner</code> 的锅。</p>
+<p>但你还没看到<strong>大堂经理</strong>。是谁在启动时挨个把厨师招进来、分配灶台号、把同一句“开炒”同时喊给八个人听？是谁在某个厨师倒下时第一个发现？</p>
+<p>下一章 <a href="05_executor.html">Executor</a>，我们走上大堂。</p>
+<nav class="bottom"><span><a href="03_attentionbackend.html">← AttentionBackend</a></span><span><a href="05_executor.html">Executor →</a></span></nav>
+</body>
+</html>

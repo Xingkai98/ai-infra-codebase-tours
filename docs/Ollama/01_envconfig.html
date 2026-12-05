@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>envconfig</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 1: envconfig</h1>
+<p>假设你在一台笔记本上敲下两条命令：</p>
+<pre><code>ollama serve
+ollama run llama3
+</code></pre>
+<p>前者是服务器，要监听端口、准备 GPU、加载模型；后者是 CLI，只负责把消息丢过去再打印 token。两个进程工作目录不同、shell 环境不同，可它们必须对同样几个问题给出<strong>一致的答案</strong>：</p>
+<ul>
+<li>服务应该监听哪个地址？客户端应该连哪个地址？</li>
+<li>模型文件放在哪个目录？</li>
+<li>一个模型在内存里最多待多久，然后被卸载？</li>
+</ul>
+<p>如果每个子系统都自己去读 <code>OLLAMA_HOST</code>，字符串格式稍微一歪就会出现「客户端连 <code>http://0.0.0.0:11434</code> 连不上，服务器却觉得自己在这个地址上监听」的经典事故。所以 Ollama 做了一件很朴素的事：<strong>把所有环境变量集中到一个包里，并在这里定下格式、默认值和优先级</strong>。</p>
+<p>这个包就是 <code>envconfig</code>。它像家里的总控面板——你不需要在不同的房间各拉一根电线，只要去面板上看一眼、或者动手改一个开关。</p>
+<hr />
+<h2>1.1 一切从 <code>Var</code> 开始</h2>
+<p>整个包最底层是 <code>envconfig/config.go</code> 里的 <code>Var</code>：</p>
+<pre><code class="language-go">func Var(key string) string {
+	return strings.Trim(strings.TrimSpace(os.Getenv(key)), &quot;\&quot;'&quot;)
+}
+</code></pre>
+<p>它只做两件事：</p>
+<ol>
+<li>用 <code>TrimSpace</code> 去掉首尾空白；</li>
+<li>用 <code>Trim(..., &quot;\&quot;'&quot;)</code> 去掉首尾的引号和单引号。</li>
+</ol>
+<p>这两步看起来可有可无，但解决了一个常见的用户踩坑场景：<code>OLLAMA_HOST=&quot;127.0.0.1:11434&quot;</code>（在 shell 里引号被保留到环境变量里），如果不剥掉引号，下一层解析 URL 时就会得到一个 host 名里带引号的怪 URL。<code>Var</code> 把这些「外壳」统统剥掉，让后续所有函数只需要面对裸值。</p>
+<p>顺带一个 quirk：<code>strings.Trim</code> 会<strong>从两端反复</strong>剥，所以 <code>OLLAMA_HOST='&quot;'&quot;'foo'&quot;'&quot;'</code> 也会变成 <code>foo</code>。这不是设计目标，只是 <code>Trim</code> 天然行为，正常用户不会这么写，但值得记住。</p>
+<hr />
+<h2>1.2 <code>Host()</code>：四步把一段字符串变成 <code>*url.URL</code></h2>
+<p>环境变量只是字符串，而 HTTP 客户端、Gin 服务器、CORS 中间件真正需要的是 <code>scheme://host:port</code> 的结构。把字符串「拼装」成 URL 是 <code>Host()</code> 的工作。它大致分四步。</p>
+<p><strong>第一步，切 scheme。</strong> <code>envconfig/config.go:26</code>：</p>
+<pre><code class="language-go">scheme, hostport, ok := strings.Cut(s, &quot;://&quot;)
+</code></pre>
+<p>如果用户写了 <code>http://</code> 或 <code>https://</code>，<code>ok</code> 为真；否则 <code>ok</code> 为假，落到默认值。</p>
+<p><strong>第二步，没有 scheme 的情况。</strong> <code>envconfig/config.go:28-32</code>：</p>
+<pre><code class="language-go">case !ok:
+	scheme, hostport = &quot;http&quot;, s
+	if s == &quot;ollama.com&quot; {
+		scheme, hostport = &quot;https&quot;, &quot;ollama.com:443&quot;
+	}
+</code></pre>
+<p>这里有一个非常值得注意的<strong>特例</strong>：如果 <code>OLLAMA_HOST</code> 直接是 <code>ollama.com</code>，就自动补全为 <code>https://ollama.com:443</code>。原因是 Ollama 的云端模型流量要走 TLS，用户不该为了连云端手写 <code>https://</code>。这个小小的 if 是「本地默认 HTTP，云端默认 HTTPS」的开关。</p>
+<p><strong>第三步，确定默认端口。</strong> <code>envconfig/config.go:33-36</code>：</p>
+<pre><code class="language-go">case scheme == &quot;http&quot;:
+	defaultPort = &quot;80&quot;
+case scheme == &quot;https&quot;:
+	defaultPort = &quot;443&quot;
+</code></pre>
+<p>用户在 URL 里显式写了 scheme，就意味着他想用那个 scheme 的标准端口（除非他后面再写端口）。</p>
+<p><strong>第四步，切 host 和 port，并兜底。</strong> <code>envconfig/config.go:39-52</code>：</p>
+<pre><code class="language-go">hostport, path, _ := strings.Cut(hostport, &quot;/&quot;)
+host, port, err := net.SplitHostPort(hostport)
+if err != nil {
+	host, port = &quot;127.0.0.1&quot;, defaultPort
+	...
+}
+if n, err := strconv.ParseInt(port, 10, 32); err != nil || n &gt; 65535 || n &lt; 0 {
+	slog.Warn(&quot;invalid port, using default&quot;, ...)
+	port = defaultPort
+}
+</code></pre>
+<p>我特别喜欢这一段的两处「静默容错」：</p>
+<ul>
+<li><code>net.SplitHostPort</code> 失败时先设默认值，但随后若 <code>hostport</code> 是合法 IP 或非空字符串，则保留该 host；仅空 <code>hostport</code> 使用 <code>127.0.0.1</code>；</li>
+<li>端口如果不是合法的 0–65535 整数，也回退到默认端口，只是打一行 <code>slog.Warn</code>。</li>
+</ul>
+<p>换句话说，<strong>环境变量写错了，服务还是能启动</strong>，只是用默认值。这是一个刻意的选择，稍后的「设计取舍」会讨论它的代价。</p>
+<p>最后返回 <code>&amp;url.URL{Scheme, Host: net.JoinHostPort(host, port), Path: path}</code>，见 <code>envconfig/config.go:55-59</code>。</p>
+<p>顺便说一句，<code>Host()</code> 还有个兄弟 <code>ConnectableHost()</code>：它把 <code>0.0.0.0</code>、<code>::</code> 这类<strong>绑定地址</strong>替换成 <code>127.0.0.1</code> / <code>::1</code>，因为 Windows 上用 <code>0.0.0.0</code> 发起连接会直接失败。这种「服务端能绑、客户端连不了」的细节，正是集中配置层存在的意义——把差异藏在一个函数里，调用者不需要知道。</p>
+<hr />
+<h2>1.3 两个最常用的门面函数</h2>
+<p><code>Host()</code> 解决「连哪里」。接下来两个函数解决「模型放哪里」和「多久卸载」。</p>
+<h3><code>Models()</code></h3>
+<p><code>envconfig/config.go:113</code> 起的几行：</p>
+<pre><code class="language-go">func Models() string {
+	if s := Var(&quot;OLLAMA_MODELS&quot;); s != &quot;&quot; {
+		return s
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		panic(err)
+	}
+	return filepath.Join(home, &quot;.ollama&quot;, &quot;models&quot;)
+}
+</code></pre>
+<p>逻辑简单到不需要解释：优先读环境变量；读不到就拼 <code>$HOME/.ollama/models</code>。<code>os.UserHomeDir</code> 失败时直接 <code>panic</code>——因为「没有 home 目录」对一个桌面服务来说已经是不可恢复的环境错误，早失败比启动到一半才发现更友好。</p>
+<h3><code>KeepAlive()</code></h3>
+<p><code>envconfig/config.go:129</code> 起的函数更有意思：</p>
+<pre><code class="language-go">keepAlive = 5 * time.Minute
+if s := Var(&quot;OLLAMA_KEEP_ALIVE&quot;); s != &quot;&quot; {
+	if d, err := time.ParseDuration(s); err == nil {
+		keepAlive = d
+	} else if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		keepAlive = time.Duration(n) * time.Second
+	}
+}
+if keepAlive &lt; 0 {
+	return time.Duration(math.MaxInt64)
+}
+</code></pre>
+<p>三个行为点：</p>
+<ol>
+<li><strong>默认 5 分钟</strong>；</li>
+<li><strong>两种输入格式</strong>：<code>5m</code>、<code>300s</code> 走 <code>time.ParseDuration</code>，<code>300</code> 走「按秒解析」的兜底；</li>
+<li><strong>负数 = 无限</strong>：<code>time.Duration(math.MaxInt64)</code> 大约 292 年，等价于「永不卸载」。</li>
+</ol>
+<p>第 3 点是所有超时类设置里都会出现的「哨兵值」套路。下游调度器只关心「有没有过期定时器」，不需要为负数开一个分支——负数在 <code>KeepAlive()</code> 出口就已经被翻译成「极长」。</p>
+<hr />
+<h2>1.4 <code>~/.ollama/server.json</code>：文件也能当配置源</h2>
+<p>到目前为止，<code>envconfig</code> 只看环境变量。但有一个设置例外：<strong>是否禁用云端功能</strong>。它既可以从环境变量 <code>OLLAMA_NO_CLOUD</code> 设置，也可以从一个 JSON 文件 <code>~/.ollama/server.json</code> 里读取。</p>
+<p>对应代码在 <code>envconfig/config.go</code> 里：</p>
+<pre><code class="language-go">type serverConfigData struct {
+	DisableOllamaCloud bool `json:&quot;disable_ollama_cloud,omitempty&quot;`
+}
+</code></pre>
+<p>读取逻辑是懒加载 + 缓存：</p>
+<pre><code class="language-go">func loadServerConfig() {
+	serverCfgMu.RLock()
+	if serverCfgLoaded {
+		serverCfgMu.RUnlock()
+		return
+	}
+	serverCfgMu.RUnlock()
+
+	// ... 读文件、解析 ...
+	serverCfgMu.Lock()
+	defer serverCfgMu.Unlock()
+	if serverCfgLoaded {
+		return
+	}
+	serverCfg = cfg
+	serverCfgLoaded = true
+}
+</code></pre>
+<p>这是教科书式的<strong>双检锁</strong>：先用读锁快速判断「是否加载过」，没有才真正读文件；读文件这件事可能耗时且会 IO，所以放在锁外；最后再用写锁复核一次，避免两个 goroutine 同时进来时重复提交。<code>cachedServerConfig()</code> 再包一个读锁，让「已加载」的常规路径只是一个原子读。</p>
+<p>对外暴露的 <code>NoCloud()</code> 决定「云功能是否禁用」，<strong>环境变量优先于文件</strong>：</p>
+<pre><code class="language-go">func NoCloud() bool {
+	if NoCloudEnv() {
+		return true
+	}
+	loadServerConfig()
+	return cachedServerConfig().DisableOllamaCloud
+}
+</code></pre>
+<p>再旁边还有一个 <code>NoCloudSource()</code>，返回 <code>&quot;none&quot;</code>、<code>&quot;env&quot;</code>、<code>&quot;config&quot;</code>、<code>&quot;both&quot;</code> 之一。它存在的目的是让日志里能说清楚「这次禁用是环境变量触发的，还是配置文件触发的」——这在排障时非常值钱。</p>
+<blockquote>
+<p>具体行号我无法百分百确定（文件较长，此处为<strong>待核</strong>），但函数名 <code>loadServerConfig</code>、<code>cachedServerConfig</code>、<code>ReloadServerConfig</code>、<code>NoCloud</code>、<code>NoCloudSource</code> 与行为描述是准确对应的。可以全局搜索这些名字快速定位。</p>
+</blockquote>
+<hr />
+<h2>1.5 类型化封装：为什么是函数，而不是常量</h2>
+<p>读到这里你可能会问：为什么 <code>NumParallel</code>、<code>MaxRunners</code>、<code>FlashAttention</code> 这些设置不定义为 <code>const</code> 或 <code>var</code>，而是定义为<strong>返回函数</strong>？</p>
+<pre><code class="language-go">func Bool(k string) func() bool { ... }
+func Uint(key string, defaultValue uint) func() uint { ... }
+
+var (
+	NumParallel = Uint(&quot;OLLAMA_NUM_PARALLEL&quot;, 0)
+	MaxRunners  = Uint(&quot;OLLAMA_MAX_LOADED_MODELS&quot;, 0)
+	FlashAttention = BoolWithDefault(&quot;OLLAMA_FLASH_ATTENTION&quot;)
+)
+</code></pre>
+<p>调用方写出来是这样的（<code>server/sched.go:InitScheduler</code>）：</p>
+<pre><code class="language-go">maxQueue := envconfig.MaxQueue()
+</code></pre>
+<p>注意 <code>MaxQueue()</code> 多了对括号——这是一个函数调用，意味着<strong>每次用都重新读环境变量并重新解析</strong>。</p>
+<p>这个设计有三层收益：</p>
+<ol>
+<li><strong>顺序无关</strong>：包初始化时拿到的值可能和用户最终的设置不一致，函数形式把这个决定推迟到「真正需要的那一刻」。</li>
+<li><strong>可测试性</strong>：测试里 <code>t.Setenv(&quot;OLLAMA_NUM_PARALLEL&quot;, &quot;4&quot;)</code> 之后直接调用 <code>NumParallel()</code> 就能拿到 4，不需要「重置整个包」。</li>
+<li><strong>性能无所谓</strong>：<code>os.Getenv</code> 本质是 map 查找，<code>strconv.ParseUint</code> 也极快；相对于一次模型加载（几百 MB 到几 GB），这里多点解析根本不可测量。</li>
+</ol>
+<p>代价也很清楚：<strong>你没法一眼看到「当前值」</strong>。想知道 <code>MaxRunners()</code> 现在是多少，必须真的调用一次。所以代码里没有「<code>envconfig.NumParallel</code> 字段」，只有 <code>envconfig.NumParallel()</code>，读者必须建立这个新习惯。</p>
+<p>同一个模式在 <code>BoolWithDefault</code> 里还有一个隐藏行为值得点出：</p>
+<pre><code class="language-go">if s := Var(k); s != &quot;&quot; {
+	b, err := strconv.ParseBool(s)
+	if err != nil {
+		return true
+	}
+	return b
+}
+</code></pre>
+<p>如果环境变量<strong>有值但无法解析</strong>，它返回 <code>true</code>，不是 <code>defaultValue</code>。也就是说 <code>OLLAMA_FLASH_ATTENTION=garbage</code> 会被当成「开启闪存注意力」。这是一个「宁可开、不要静默关」的保守选择，但如果你习惯「非法值 = 默认值」的框架，可能会踩坑。</p>
+<hr />
+<h2>1.6 谁在消费 envconfig</h2>
+<p><code>envconfig</code> 之所以被称为「总控面板」，是因为<strong>几乎每个子系统都问它问题</strong>。几个可以直接从代码里看到的消费者：</p>
+<ul>
+<li><code>api/client.go:ClientFromEnvironment()</code> 里只有一句 <code>base: envconfig.Host()</code>。CLI 之所以能把请求发到正确的 URL，就是这一步。</li>
+<li><code>cmd/cmd.go:isLocalhost()</code> 调用 <code>envconfig.Host()</code>，判断当前配置是否指向本机——<code>ollama create</code> 的 safetensors 导入是否走远端就靠它分流。</li>
+<li><code>server/sched.go:InitScheduler()</code> 用 <code>envconfig.MaxQueue()</code> 决定请求队列容量。</li>
+<li><code>server/sched.go:load()</code> 用 <code>envconfig.NumParallel()</code> 和 <code>envconfig.KeepAlive()</code> 决定并行数和卸载窗口。</li>
+<li><code>llm/server.go:NewLlamaServer()</code> 用 <code>envconfig.KvCacheType()</code> 选择 KV cache 的量化类型。</li>
+<li><code>discover/runner.go</code> 用 <code>envconfig.LLMLibrary()</code>、<code>envconfig.CudaVisibleDevices()</code> 等决定跑哪个后端、看到哪些 GPU。</li>
+</ul>
+<p>这些调用方里的每一个都可以独立读环境变量，但一旦这样做，就会出现「客户端看到的 host」和「服务器绑定的 host」不是同一个来源的问题。集中到 <code>envconfig</code> 之后，所有子系统面对的都是<strong>同一个函数名</strong>，行为差异被压到了这一层。</p>
+<p>顺带一个额外能力：<code>AsMap()</code> 与 <code>Values()</code> 会把当前所有配置整理成一张表，<code>ollama serve</code> 启动时打印的「配置一览」就来自这里。它也是给 <code>OLLAMA_DEBUG</code> 之外的一种「自检」手段——出问题时先跑一次，看看 envconfig 自己认为的值是什么，排障成本立刻减半。</p>
+<hr />
+<h2>1.7 一次典型启动的时序</h2>
+<p>下面这张图把「谁在什么时候问谁」串起来。看图之前先给结论：<strong>一次请求路径上，环境变量会被读两次——一次是 CLI 决定连哪里，一次是 Server 决定模型留多久</strong>。</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant CLI as CLI
+    participant EC as envconfig
+    participant API as API Client
+    participant S as Server
+
+    U->>CLI: run ollama with model
+    CLI->>EC: ask for configured host
+    EC-->>CLI: return scheme and address
+    CLI->>API: create client for that host
+    API->>S: send chat request
+    S->>EC: ask keep alive duration
+    EC-->>S: return unload timeout
+    S-->>API: stream response
+    API-->>CLI: forward chunks
+    CLI-->>U: print tokens
+</pre>
+<p>请注意 <code>envconfig</code> 是<strong>双端共用</strong>的：它既服务客户端（<code>api</code> 包），也服务服务端（<code>server</code> 包）。这样的设计没有「配置中心」，但有「配置入口」，所有子系统都从这个入口拿到值。</p>
+<hr />
+<h2>1.8 设计取舍</h2>
+<p><strong>取舍一：函数读取 vs 一次性快照。</strong>
+另一种实现是包初始化时把所有环境变量读成结构体字段（<code>Config{ NumParallel int; KeepAlive time.Duration; ... }</code>）。这样每处访问都只是读字段，性能更好、代码更直观。Ollama 选择了函数形式，因为它带来<strong>可测试性</strong>和<strong>顺序无关性</strong>——你可以随时 <code>t.Setenv</code> 后调用一次，看新值；不用担心初始化顺序。代价是「当前值」不是一等公民，调试时得真的调用。对于 <code>OLLAMA_DEBUG=1</code> 这类「进程生命周期内不该变」的设置，这种代价几乎不可见。</p>
+<p><strong>取舍二：只支持环境变量 + 一个 JSON 文件，不做 schema 演进。</strong>
+大多数现代服务会做 <code>config.toml</code> 或 <code>config.yaml</code> + 环境变量 + CLI 参数的优先级链。Ollama 只用环境变量和 <code>~/.ollama/server.json</code>，而且后者只有一个字段 <code>disable_ollama_cloud</code>。好处是<strong>没有版本化的 config schema、没有「旧版本遇到新字段就崩」的问题</strong>；坏处是没有集中文档和类型校验，字段格式在代码里「隐式定义」。这是典型的「先简单后补」路线，短期内会看到，但当字段数量再翻一倍时，建议引入 schema 校验（或至少一个 <code>--check-config</code> 子命令）。目前语义上唯一有「优先级」的地方就是 <code>NoCloud()</code> 的 <code>env &gt; file</code>。</p>
+<p><strong>取舍三：非法端口/非法布尔值不抛错，只 <code>slog.Warn</code>。</strong>
+<code>Host()</code> 在端口越界时回退到默认端口；<code>BoolWithDefault</code> 在解析失败时返回 <code>true</code>。好处是<strong>任何用户误配置都不会让服务起不来</strong>；坏处是「用户以为设了，其实没生效」的隐形坑。这类问题在本地开发中很少被注意，但在生产环境（尤其是 systemd unit 里传错一个变量）排查成本很高。判断标准是：这个设置是否<strong>关键路径不可中断</strong>。<code>OLLAMA_HOST</code> 是关键路径，所以沉默兜底；如果将来加一个「删除前必须确认」的变量，可能就需要严格解析了。</p>
+<p><strong>取舍四：负数 <code>KeepAlive</code> 编码成 <code>MaxInt64</code> 而不是 <code>-1</code> 语义。</strong>
+下游代码只要判断「有没有定时器 / 有没有过期」即可，不需要区分「用户设 -1」「用户设一个巨大数」两种意图。这个「归一化」让调度器更简单，但丢失了「用户到底设了什么」的信号。如果将来日志需要精确报告用户设置，就得在 <code>KeepAlive()</code> 出口附带一个来源信息——那反而会破坏函数的简洁返回签名。这是一个「抽象泄漏」的经典边界：<strong>最简洁的接口往往也是最不透明的接口</strong>。</p>
+<p><strong>取舍五：<code>server.json</code> 懒加载 + 缓存，只有在 <code>ReloadServerConfig()</code> 时才刷新。</strong>
+好处是无文件监听、无热重载复杂度；坏处是<strong>用户改了文件不重启就不生效</strong>。因为 <code>disable_ollama_cloud</code> 很少改动，这个设计合理。但它是一个容易被忽略的坑：如果有人在 issue 里说「我改了 <code>server.json</code> 但没生效」，答案几乎肯定是「重启 server」。</p>
+<p><strong>负载下的风险点：</strong> <code>Host()</code>、<code>Models()</code>、<code>KeepAlive()</code> 都是纯读操作，本身不会成为瓶颈。真正的风险在 <code>ReloadServerConfig()</code> 上——它是唯一会写全局状态的地方。如果 <code>NoCloud()</code> 被高频调用（比如每个请求路径上都有），而某个后台任务恰好触发 <code>ReloadServerConfig()</code>，理论上会有一瞬间的缓存抖动。<code>RWMutex</code> 保证了正确性但会引入争用；考虑到云禁用标志本身的调用频率极低，这一点可以接受，但不要为了「一致性」而把 <code>Reload</code> 变成每个请求都调一次。</p>
+<hr />
+<h2>1.9 面试视角</h2>
+<p><strong>Q1：<code>envconfig</code> 为什么不把环境变量读成常量，而用 <code>Bool(&quot;X&quot;)</code> 返回 <code>func() bool</code>？</strong></p>
+<p>机制：函数形式把「读取+解析」推迟到调用点，避免包初始化顺序问题，也让测试可以 <code>t.Setenv</code> 之后立刻拿到新值。数字取舍：<code>os.Getenv</code> 是 map 查找，微秒级；相对一次模型加载可以忽略。边界：如果某个设置被高频调用（比如每个 token 都查一次 <code>envconfig.Foo()</code>），就应改成「进程启动时快照一次」而不是逐次读；目前 <code>envconfig</code> 里的调用点都发生在启动或调度层面，不在热路径。</p>
+<p>常见错误答案：「闭包是为了性能优化」——恰恰相反，闭包每次都读。真正的理由是正确性和可测试性。</p>
+<p><strong>Q2：<code>NoCloud()</code> 为什么需要双检锁？去掉第二次检查会怎样？</strong></p>
+<p>机制：第一次用读锁快速判断「是否加载过」；没加载才去读文件（慢 IO）；最后再用写锁复核一次，只有真正提交者会把 <code>serverCfgLoaded</code> 置为 <code>true</code>。去掉第二次检查的后果：两个 goroutine 同时读到 <code>false</code>，各自读文件、各自提交，文件在两次读取之间变化时出现<strong>最后写者赢</strong>的覆盖——虽然 <code>NoCloud</code> 这种场景不会真的出现差异，但复用到其他会变的配置就会出错。代价：写锁持有时间很短，因为 IO 在锁外做了，所以争用很小。</p>
+<p>常见错误答案：「双检锁是 Java 特有的，Go 里不需要」——Go 里同样需要（除非你能证明读侧永远在初始化之后）。重点不是语言，而是「懒加载 + 可见性保证」。</p>
+<p><strong>Q3：<code>KeepAlive()</code> 为什么把负数映射到 <code>MaxInt64</code> 而不是返回错误或 <code>-1</code>？</strong></p>
+<p>机制：调度器需要的是「一个可以用来起 <code>time.AfterFunc</code> 的时长」，不是「用户意图编码」。<code>MaxInt64</code> 纳秒约等于 292 年，实际上「永不过期」，于是下游只有一种代码路径：设置定时器 / 不设置定时器。代价：如果将来想让日志区分「用户设了 <code>-1</code>」和「用户设了 <code>1000000000000000000</code>」，这个出口会丢掉信息，需要在返回结构里加 source 字段。边界：任何「哨兵值」设计都意味着下次加新语义时可能需要返回结构体而不是基础类型。</p>
+<p>常见错误答案：「<code>-1</code> 不行是因为 <code>time.AfterFunc</code> 不接受负数」——错，<code>time.AfterFunc(-1, fn)</code> 会立即触发。真正的问题不是能不能传，而是负数在比较时对下游不友好。</p>
+<p><strong>Q4：<code>OLLAMA_HOST=0.0.0.0:11434</code> 时，CLI 为什么可能连不上？</strong></p>
+<p>机制：<code>0.0.0.0</code> 是<strong>绑定</strong>地址（监听所有网卡），但它不是一个<strong>可连接</strong>的目的地址；<code>ConnectableHost()</code> 把 <code>0.0.0.0</code> 映射为 <code>127.0.0.1</code>、<code>::</code> 映射为 <code>::1</code>，因为 Windows 上直接用 <code>0.0.0.0</code> 发起 <code>connect()</code> 会失败。数字上：这只是把两个字面量做替换，不涉及 DNS 解析。边界：这种映射只在「本机连接」场景下成立；如果用户故意想通过 <code>0.0.0.0</code> 访问远程机器上的服务，这个替换会让 CLI 走到错误的地址——所以 <code>isLocalhost()</code> 那类判断在 <code>cmd</code> 层也做了兜底。</p>
+<p>常见错误答案：「<code>0.0.0.0</code> 等价于 <code>localhost</code>」——只在监听语义上成立，不是所有操作系统都这么认为，Go 在 Windows 上的行为尤其不同。</p>
+<p><strong>Q5：新增一个既能用环境变量、又能用 <code>server.json</code> 文件设置的字段，你会怎么改？</strong></p>
+<p>机制：在 <code>serverConfigData</code> 加字段并打 <code>json</code> tag；新增一个读取函数（或复用 <code>NoCloud</code> 的模式）依次检查环境变量、文件、默认值；如果要展示来源，就仿照 <code>NoCloudSource</code> 返回来源字符串。数字取舍：这会引入「两个来源」判断，需要考虑「env 存在但值为空字符串」的边界——<code>Var</code> 返回空字符串时，应该视为「未设置」还是「显式清空」？Ollama 的现有写法一律当作未设置（比如 <code>if s := Var(...); s != &quot;&quot;</code>）。边界：文件和 env 同时存在时，需要明确定义优先级并写进文档；否则用户永远搞不清为什么「我改了配置文件没效果」。</p>
+<p>常见错误答案：「直接加到 <code>AsMap()</code> 里就完事」——<code>AsMap()</code> 只是展示，真正的读取逻辑必须显式写一遍，否则字段永远拿不到值。</p>
+<hr />
+<h2>1.10 下一章</h2>
+<p>看到这里，你已经理解了 <code>envconfig</code> 的定位：<strong>它是所有子系统共同提问的那张面板，而不是一个被反复读入的结构体</strong>。我们用 <code>Host()</code> 解释了「连哪里」，用 <code>Models()</code> 解释了「放哪里」，用 <code>KeepAlive()</code> 解释了「留多久」，又用 <code>~/.ollama/server.json</code> 展示了「环境变量之外的一个出口」。</p>
+<p>那么问题来了：<strong>谁最先用这张面板？</strong> 在上面的时序图里，是 CLI 先问 <code>envconfig</code> 拿到 URL，然后把这个 URL 交给一个 HTTP 客户端，由它负责跟服务器握手。这个客户端就是下一章的主角——它把一次 <code>ollama run</code> 变成了一条 <code>POST /api/chat</code> 请求。如果你想知道它怎么构造请求、怎么处理流式响应、怎么在 401 时引导你去登录，请继续阅读 <a href="02_client.html">Client</a>。</p>
+<nav class="bottom"><span></span><span><a href="02_client.html">Client →</a></span></nav>
+</body>
+</html>

@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目录结构与分层 — TGI</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>目录结构与分层 — TGI</h1>
+<blockquote>
+<p>Lens：<code>ch17-folder-structure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：15 个（.pre-commit-config.yaml, Cargo.toml, Makefile, README.md, benchmark/Cargo.toml, benchmark/README.md, integration-tests/pyproject.toml, launcher/Cargo.toml…）</p>
+</blockquote>
+<h2>1. Read the root: Deduce the layout pattern</h2>
+<pre><code class="language-json">{
+  &quot;folders&quot;: [
+    {
+      &quot;name&quot;: &quot;.github&quot;,
+      &quot;role&quot;: &quot;CFG&quot;,
+      &quot;desc&quot;: &quot;GitHub Actions 工作流和 issue 模板，负责持续集成、发布以及社区协作的自动化。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;assets&quot;,
+      &quot;role&quot;: &quot;OTHER&quot;,
+      &quot;desc&quot;: &quot;图片、图标等静态资源，主要供文档和展示使用。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;backends&quot;,
+      &quot;role&quot;: &quot;OTHER&quot;,
+      &quot;desc&quot;: &quot;面向不同硬件和运行时的推理后端实现，例如 Gaudi、Neuron、TensorRT-LLM、llama.cpp 以及 v2/v3 后端。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;benchmark&quot;,
+      &quot;role&quot;: &quot;TEST&quot;,
+      &quot;desc&quot;: &quot;性能基准测试脚本和测量代码，用来比较不同配置的吞吐与延迟。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;clients&quot;,
+      &quot;role&quot;: &quot;OTHER&quot;,
+      &quot;desc&quot;: &quot;调用推理服务的客户端库和 SDK，包括 Python 客户端及其测试。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;docs&quot;,
+      &quot;role&quot;: &quot;DOCS&quot;,
+      &quot;desc&quot;: &quot;用户和开发者文档的源文件，包含教程、概念说明和参考页。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;integration-tests&quot;,
+      &quot;role&quot;: &quot;TEST&quot;,
+      &quot;desc&quot;: &quot;端到端集成测试，覆盖服务、后端、模型以及测试用的固定数据和快照。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;launcher&quot;,
+      &quot;role&quot;: &quot;CTRL&quot;,
+      &quot;desc&quot;: &quot;启动器程序，负责把服务进程及其依赖组装起来并启动。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;load_tests&quot;,
+      &quot;role&quot;: &quot;TEST&quot;,
+      &quot;desc&quot;: &quot;负载和压力测试，用来评估并发请求下的服务表现。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;nix&quot;,
+      &quot;role&quot;: &quot;BUILD&quot;,
+      &quot;desc&quot;: &quot;Nix 构建环境和依赖锁定文件，用于可复现的构建与开发环境。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;proto&quot;,
+      &quot;role&quot;: &quot;OTHER&quot;,
+      &quot;desc&quot;: &quot;gRPC/Protobuf 接口定义，供 router、server 和 clients 共享通信契约。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;router&quot;,
+      &quot;role&quot;: &quot;CTRL&quot;,
+      &quot;desc&quot;: &quot;请求路由器，接收客户端调用并把请求分发到合适的后端或模型服务。&quot;
+    },
+    {
+      &quot;name&quot;: &quot;server&quot;,
+      &quot;role&quot;: &quot;MODEL&quot;,
+      &quot;desc&quot;: &quot;核心推理服务器实现，包括模型加载、层实现、适配器和工具函数。&quot;
+    }
+  ],
+  &quot;pattern&quot;: &quot;MONOREPO&quot;,
+  &quot;reasoning&quot;: &quot;顶层同时放着 router、launcher、server、clients、backends 等多个可独立构建或部署的组件，根目录的 Cargo.toml 像总目录一样串起 Rust 工作区，Python 包也各自成块。&quot;,
+  &quot;first_file&quot;: &quot;Cargo.toml&quot;
+}
+</code></pre>
+<h2>2. Open each folder: Contract or junk drawer?</h2>
+<p><strong>server/ — 模型真正干活的地方，整套服务的心脏。</strong></p>
+<ul>
+<li>Purpose: 接住提示词，让模型生成 token 并流式返回，是“文字生成”这个产品能力的核心。</li>
+<li>Contract: 半工具合同——Python 打包工具会读 <code>server/pyproject.toml</code>，<code>[project.scripts]</code> 定义了 <code>text-generation-server</code> 命令；但 <code>server/</code> 这个目录名只是团队标签，不是框架按目录自动注册。</li>
+<li>Open first: <code>server/pyproject.toml</code>，能一眼看到它是 Python gRPC 服务（gRPC 是一种进程间远程调用协议），以及 accelerate、bnb、quantize 这些 GPU/量化可选依赖，外面只看目录名猜不到。</li>
+</ul>
+<p>从真正跑模型的进程往外走，下一步变成请求怎么排队、怎么不互相堵车——这是 Rust 写的网关层。</p>
+<p><strong>router/ — 请求调度和 API 门面。</strong></p>
+<ul>
+<li>Purpose: 接住用户 HTTP 请求，把多个请求动态拼成批次（continuous batching，连续批处理），再通过 gRPC 发给后面的模型分片，让吞吐和延迟平衡。</li>
+<li>Contract: Cargo 合同——Rust 工具会读 <code>router/Cargo.toml</code>；但 Axum 路由不是按文件夹自动注册，<code>router/</code> 名字只是标签，真正路由写在代码里。</li>
+<li>Open first: <code>router/README.md</code>，它解释了 continuous batching 和 token streaming（逐 token 推送）为什么是这个目录的核心；只看名字 <code>router</code> 会以为只是普通 URL 路由表。</li>
+</ul>
+<p>再往外一层，从长期运行的请求处理转到一次性的启动编排：怎么把上面这些进程和参数拉起来。</p>
+<p><strong>launcher/ — 一条命令拉起整套服务。</strong></p>
+<ul>
+<li>Purpose: 给用户一个 <code>text-generation-launcher</code> 命令，解析模型名、端口、并行度等参数，负责启动和协调 Python 服务、router 等进程。</li>
+<li>Contract: Cargo 合同——<code>cargo install --path launcher/</code> 会读这里的 <code>Cargo.toml</code> 并产出命令；目录名是标签，不是框架约定。</li>
+<li>Open first: <code>launcher/Cargo.toml</code>，能看到包名、<code>clap</code> 命令行解析和 <code>pyo3</code>（Rust 调 Python 的桥）；从目录名只能猜到“启动”，猜不到它还要跨语言编排。</li>
+</ul>
+<p>服务能跑之后，下一步不是改功能，而是量一量它跑得多快——进入测量工具。</p>
+<p><strong>benchmark/ — 给服务测速的独立小工具。</strong></p>
+<ul>
+<li>Purpose: 向运行中的 TGI 发压测请求，统计吞吐、延迟等指标，帮用户判断部署是否够快。</li>
+<li>Contract: Cargo 合同——<code>[[bin]]</code> 明确声明了 <code>text-generation-benchmark</code> 可执行文件；<code>benchmark/</code> 是标签，不是框架自动发现。</li>
+<li>Open first: <code>benchmark/Cargo.toml</code>，<code>ratatui</code> 依赖说明它不是简单脚本，而是带终端界面的压测 CLI；外面只看名字猜不到界面和客户端依赖。</li>
+</ul>
+<p>有了测量工具，还需要喂给它像真实用户一样的请求数据——这里从代码转到测试数据准备。</p>
+<p><strong>load_tests/ — 准备压测“语料”的地方。</strong></p>
+<ul>
+<li>Purpose: 下载并过滤 ShareGPT、Orca 这类对话数据集，做成压测用的真实请求样本，让 benchmark 更像真实用户流量。</li>
+<li>Contract: Poetry 合同——Poetry 会读 <code>load_tests/pyproject.toml</code> 管依赖；<code>Makefile</code> 里的 <code>prepare_share</code>、<code>prepare_orca</code> 是团队约定，不是工具自动发现。</li>
+<li>Open first: <code>load_tests/Makefile</code>，它直接暴露了数据集从哪下载、怎么过滤；从目录名只能猜到“压测”，猜不到数据准备流程。</li>
+</ul>
+<p>数据准备好后，最后用真实客户端把整套服务跑一遍——从数据准备转到端到端验收。</p>
+<p><strong>integration-tests/ — 发布前的整套服务验收。</strong></p>
+<ul>
+<li>Purpose: 用 pytest 驱动真实容器和 OpenAI 兼容 API，检查完整服务从启动到返回结果是否正常。</li>
+<li>Contract: Python/pytest 合同——<code>pyproject.toml</code> 管依赖，pytest 按 <code>test_*.py</code> 这类文件名找测试；<code>integration-tests/</code> 本身只是标签，不会因为目录叫这个名字就自动注册测试。</li>
+<li>Open first: <code>integration-tests/pyproject.toml</code>，依赖里的 <code>pytest</code>、<code>docker</code>、<code>openai</code>、<code>syrupy</code> 说明它是端到端测试并带快照；从名字只能猜到“集成测试”，猜不到它真的会起 Docker 和调用兼容 API。</li>
+</ul>
+<h2>3. Trace one ticket across every layer it touches</h2>
+<h2>Ticket</h2>
+<p>选这张 ticket：<strong>给 <code>/generate</code> 和 <code>/generate_stream</code> 增加 <code>min_p</code> 采样参数</strong>。</p>
+<p><code>min_p</code> 是一个采样旋钮：模型每一步会给候选 token 分配概率。<code>min_p=0.1</code> 的意思是只保留“概率至少达到最高概率 token 的 10%”的 token，把长尾低概率 token 先裁掉，再采样。这样调用方可以用一个简单参数控制输出更集中还是更多样。</p>
+<p>本 ticket 只做服务端 API 支持，不扩展 Python client 的类型定义；客户端仍然可以直接传 JSON。</p>
+<hr />
+<h2>文件流：入口 → 校验 → 队列 → 协议 → 服务端逻辑 → 输出 → 测试</h2>
+<ol>
+<li>
+<p><code>router/src/server.rs</code> — HTTP 入口：处理 <code>/generate</code> 与 <code>/generate_stream</code>，把 <code>GenerateRequest</code> 交给 infer 层。</p>
+</li>
+<li>
+<p><code>router/src/infer/types.rs</code> — 请求类型：在 <code>GenerateParameters</code> 中增加 <code>min_p: Option&lt;f32&gt;</code>，并让现有 <code>Deserialize</code> / <code>Serialize</code> / <code>ToSchema</code> 自动暴露到 OpenAPI。</p>
+</li>
+<li>
+<p><code>router/src/infer/validation.rs</code> — 参数校验：校验 <code>min_p</code> 在 <code>[0, 1]</code>，补上边界错误信息和单测；例如 <code>0</code> 表示不裁剪，<code>1</code> 只保留最高概率 token。</p>
+</li>
+<li>
+<p><code>router/src/infer/queue.rs</code> — 队列与 batching：构造发往 backend 的 gRPC 请求时，把 <code>min_p</code> 写入 <code>NextTokenChooserParameters</code>。</p>
+</li>
+<li>
+<p><code>proto/v3/generate.proto</code> — wire schema：在 <code>NextTokenChooserParameters</code> 中增加 <code>float min_p = ...;</code>，这是 router 与 Python server 之间的数据契约。</p>
+</li>
+<li>
+<p><code>server/text_generation_server/pb/generate_pb2.py</code> — 由 proto 重新生成：运行 <code>make gen-server</code> 更新 Python protobuf 绑定，不手改。</p>
+</li>
+<li>
+<p><code>server/text_generation_server/pb/generate_pb2.pyi</code> — 如果仓库提交了 mypy 类型桩，也由 <code>make gen-server</code> 同步重新生成。</p>
+</li>
+<li>
+<p><code>server/text_generation_server/models/flash_causal_lm.py</code> — 服务端主模型路径：从 <code>request.next_token_chooser_parameters.min_p</code> 读出参数，传给 <code>NextTokenChooser</code>。</p>
+</li>
+<li>
+<p><code>server/text_generation_server/models/causal_lm.py</code> — 非 Flash 的 causal 路径：如果该路径仍在维护，同步读取并传递 <code>min_p</code>，避免不同模型行为不一致。</p>
+</li>
+<li>
+<p><code>server/text_generation_server/utils/sampling.py</code> — 核心采样逻辑：在 softmax 后实现 <code>min_p</code> 过滤，保留 <code>prob &gt;= min_p * max_prob</code> 的 token，再走现有 <code>top_k</code> / <code>top_p</code> 采样流程。</p>
+</li>
+<li>
+<p><code>server/tests/test_sampling.py</code> — 单元测试：验证 <code>min_p=0</code>、<code>min_p=1</code>、普通阈值、与 <code>top_k</code> / <code>top_p</code> 组合时的裁剪和归一化行为。</p>
+</li>
+<li>
+<p><code>integration-tests/tests/test_generate.py</code> — 端到端测试：向 <code>/generate</code> 发带 <code>parameters.min_p</code> 的请求，断言接口接受参数、返回正常生成结果，并覆盖 <code>/generate_stream</code> 的流式路径。</p>
+</li>
+</ol>
+<blockquote>
+<p>输出层不需要额外改文件：<code>/generate_stream</code> 继续复用现有 SSE/JSON 流式返回结构，<code>min_p</code> 只影响采样阶段，不改变响应格式。<br />
+如果当前分支把 gRPC 请求组装拆到了 <code>backends/v3</code>，则第 4 步换成该 crate 中对应的 request builder；proto、Python 采样逻辑和测试顺序不变。</p>
+</blockquote>
+
+</body>
+</html>

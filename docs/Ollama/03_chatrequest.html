@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChatRequest</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: ChatRequest</h1>
+<p>凌晨两点，你写了一个二十行的脚本：读一个问题，<code>POST</code> 一次，打印答案。跑通了。你心满意足地去睡觉。</p>
+<p>第二天产品经理来了，说：</p>
+<ul>
+<li>要能连续对话，别每次都从零开始；</li>
+<li>要能查天气，让模型自己决定什么时候调工具；</li>
+<li>要能一边生成一边显示，不要等十秒钟才看到第一个字；</li>
+<li>还要能让 Qwen 这种模型先&quot;想一想&quot;再回答。</li>
+</ul>
+<p>你手里还是只有一个 <code>POST /api/chat</code>。这四个需求怎么塞进同一个请求体？</p>
+<p>答案是：请求体是一张<strong>点菜单</strong>。这一章就把这张单子逐行读一遍——哪一行是&quot;点哪道菜&quot;，哪一行是&quot;上一轮吃过什么&quot;，哪一行是&quot;允许后厨用哪些厨具&quot;，哪一行是&quot;一道道上，还是端齐了再上&quot;。</p>
+<blockquote>
+<p>本章引用的行号基于写作时的代码快照；如果你的本地仓库略有偏移，用符号名搜索即可，行为不会变。</p>
+</blockquote>
+<hr />
+<h2>3.1 先把菜单摊开</h2>
+<p>完整定义在 <code>api/types.go:139</code>。为了能在一屏里看清形状，先看节选：</p>
+<pre><code class="language-go">type ChatRequest struct {
+	Model    string    `json:&quot;model&quot;`
+	Messages []Message `json:&quot;messages&quot;`
+	Stream   *bool     `json:&quot;stream,omitempty&quot;`
+	Tools    `json:&quot;tools,omitempty&quot;`
+	Options  map[string]any `json:&quot;options&quot;`
+	Think    *ThinkValue    `json:&quot;think,omitempty&quot;`
+}
+</code></pre>
+<p>真实结构体比这长得多——还有 <code>Runner</code>、<code>Format</code>、<code>KeepAlive</code>、<code>Truncate</code>、<code>Shift</code>、<code>Logprobs</code>、<code>TopLogprobs</code>、<code>DebugRenderOnly</code>。但骨架就是上面六行，剩下的都是&quot;加料&quot;。</p>
+<p>注意一个细节：<code>Messages</code> 那个字段没有 <code>omitempty</code>。也就是说，即使你传一个 <code>nil</code>，JSON 里也会出现 <code>&quot;messages&quot;: null</code>。服务端拿到它，多半只能报错。<strong>点菜单可以不勾选配菜，但不能不写主菜。</strong></p>
+<hr />
+<h2>3.2 Model：点哪道菜</h2>
+<pre><code class="language-go">Model string `json:&quot;model&quot;`
+</code></pre>
+<p>一个字符串，比如 <code>&quot;llama3.2&quot;</code>、<code>&quot;qwen3:8b&quot;</code>、<code>&quot;ollama.com/library/gemma3&quot;</code>。它会被服务端解析成一个 model name（第 5 章的 <a href="05_manifest.html">manifest</a> 会讲这个名字怎么变成磁盘上的一组 blob），然后把对应的 GGUF 文件加载进显存（第 4 章 <a href="04_gguf_model.html">gguf.Model</a>）。</p>
+<p>对写请求的人来说，这一行最没有歧义。真正有歧义的是下一行。</p>
+<hr />
+<h2>3.3 Messages：这张桌子之前点过什么</h2>
+<p>如果 <code>Model</code> 是&quot;点哪道菜&quot;，<code>Messages</code> 就是&quot;我们这桌已经吃到哪儿了&quot;。它不是一个字符串，而是一个数组：</p>
+<pre><code class="language-go">type Message struct {
+	Role    string `json:&quot;role&quot;`
+	Content string `json:&quot;content&quot;`
+	Thinking string `json:&quot;thinking,omitempty&quot;`
+	Images  []ImageData `json:&quot;images,omitempty&quot;`
+	ToolCalls []ToolCall `json:&quot;tool_calls,omitempty&quot;`
+	// ... ToolName, ToolCallID
+}
+</code></pre>
+<p>（<code>api/types.go:205</code>）</p>
+<p>四个角色，像餐厅里的四种便签：</p>
+<table>
+<thead>
+<tr>
+<th>Role</th>
+<th>谁写的</th>
+<th>作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>system</code></td>
+<td>开发者</td>
+<td>开场前贴在墙上的店规：&quot;你是客服，不要骂人。&quot;</td>
+</tr>
+<tr>
+<td><code>user</code></td>
+<td>用户</td>
+<td>顾客说的话。</td>
+</tr>
+<tr>
+<td><code>assistant</code></td>
+<td>模型</td>
+<td>上一轮模型说的话，原样带回来。</td>
+</tr>
+<tr>
+<td><code>tool</code></td>
+<td>工具</td>
+<td>工具执行结果，附上 <code>tool_name</code> / <code>tool_call_id</code> 说明它是哪次调用的回执。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>为什么必须原样带回来？</strong> 因为服务端不记对话。每次请求都是一个全新的、自包含的世界。这一点和很多&quot;聊天机器人&quot;框架不同，值得停一下：</p>
+<blockquote>
+<p>服务端唯一记住的，是&quot;哪个模型还在显存里&quot;。谁跟谁聊了什么，它一概不知。</p>
+</blockquote>
+<p>这带来一个很实在的好处——你想改历史，随时可以改。CLI 里能回退一条消息、编辑后再发，靠的就是&quot;历史在客户端&quot;。代价我们留到「设计取舍」再算账。</p>
+<p>还有个容错细节：<code>Message.UnmarshalJSON</code> 会把 <code>Role</code> 转成小写（<code>api/types.go:217</code> 附近），所以客户端发 <code>&quot;User&quot;</code> 也能被认出来。协议上的宽容，能省掉很多&quot;为什么我在 Python 里发大写就不行&quot;的工单。</p>
+<p>至于 <code>Thinking</code> 字段——它是模型上一轮&quot;心里想的那段话&quot;。为什么要把它带回来而不是丢掉？因为渲染成 prompt 时，思维链也是前缀的一部分；丢掉它，前缀就变了，服务端的 KV 缓存就白算了。</p>
+<hr />
+<h2>3.4 Stream：一道道上，还是端齐了再上</h2>
+<pre><code class="language-go">// Stream enables streaming of returned responses; true by default.
+Stream *bool `json:&quot;stream,omitempty&quot;`
+</code></pre>
+<p>注意注释里那句 <code>true by default</code>。默认是流式的：服务端算出一个 token 就写一行 JSON 出来，客户端边收边打印。</p>
+<p>这里用的是 <code>*bool</code> 而不是 <code>bool</code>，原因很朴素——<strong>要区分三种状态</strong>：</p>
+<ul>
+<li><code>nil</code>：客户端没意见，用服务端的默认值（流式）；</li>
+<li><code>&amp;true</code>：明确要流式；</li>
+<li><code>&amp;false</code>：明确不要流式，等全部算完一次性给我。</li>
+</ul>
+<p>如果用 <code>bool</code>，JSON 里缺省会被解成 <code>false</code>，&quot;没意见&quot;和&quot;明确拒绝&quot;就分不开了。同样的三态设计还出现在 <code>Think</code>、<code>Truncate</code>、<code>Shift</code> 上。</p>
+<p>顺带澄清一个常见误解：<strong>客户端并不需要为流式/非流式写两套代码。</strong> 第 2 章的 <a href="02_client.html">Client</a> 里，<code>Client.Chat</code> 永远走同一个 <code>c.stream(...)</code>，永远是&quot;按行读&quot;。非流式时，服务端只是写完唯一一行就关掉连接而已。流不流式是服务端的输出节奏，不是两种协议。</p>
+<hr />
+<h2>3.5 Tools：允许后厨动用哪些厨具</h2>
+<pre><code class="language-go">Tools `json:&quot;tools,omitempty&quot;`
+</code></pre>
+<p>（<code>api/types.go:160</code>，注意它是<strong>嵌入字段</strong>，所以序列化出来就叫 <code>tools</code>。）</p>
+<p><code>Tools</code> 是一个 <code>[]Tool</code>，每个 <code>Tool</code> 里塞一段 JSON Schema：</p>
+<pre><code class="language-go">type ToolFunction struct {
+	Name        string                 `json:&quot;name&quot;`
+	Description string                 `json:&quot;description,omitempty&quot;`
+	Parameters  ToolFunctionParameters `json:&quot;parameters&quot;`
+}
+</code></pre>
+<p>看起来像 OpenAPI，因为它就是。你要写清楚：函数叫什么、干什么、要哪些参数、参数是什么类型。</p>
+<p><strong>关键认知：模型不会执行任何工具。</strong> 它只是生成一段符合约定的文本——比如 <code>&lt;tool_call&gt;{&quot;name&quot;: &quot;get_weather&quot;, ...}&lt;/tool_call&gt;</code>——然后由 Parser 把这段文本切成结构化的 <code>ToolCall</code>（第 8 章 <a href="08_parser.html">Parser</a>）。真正去调天气 API 的，是你的程序。调完了，你把结果包成一条 <code>role: &quot;tool&quot;</code> 的 <code>Message</code> 追加进数组，再发一次请求。这一来一回，就是一次&quot;工具调用&quot;。</p>
+<p>所以 <code>Tools</code> 字段的本质是<strong>说明书</strong>，不是<strong>执行器</strong>。</p>
+<p>这里还埋着一个容易被忽略的工程量：<code>ToolCallFunctionArguments</code> 用的是 <code>orderedmap.Map</code> 而不是 <code>map[string]any</code>。普通 map 在 <code>encoding/json</code> 序列化时会按键排序，可能改变 prompt 中的字节表示；<code>orderedmap</code> 保留调用参数/工具属性的原始插入顺序。为什么较真到字节级？因为这段 JSON 最终会进到 prompt 里，而 prompt 是 KV 缓存的前缀；顺序一变，前缀就变，缓存就废。工具越多，这个收益越大。</p>
+<hr />
+<h2>3.6 Think：要不要先想一下再上菜</h2>
+<pre><code class="language-go">Think *ThinkValue `json:&quot;think,omitempty&quot;`
+</code></pre>
+<p><code>*ThinkValue</code> 又是一个三态 + 多档位的设计。它可以是：</p>
+<ul>
+<li><code>nil</code>：用模型自己的默认行为；</li>
+<li><code>false</code>：别想了，直接答；</li>
+<li><code>true</code>：想；</li>
+<li><code>&quot;low&quot;</code> / <code>&quot;medium&quot;</code> / <code>&quot;xhigh&quot;</code>：按档位想（能不能认这些档位，取决于模型的 Renderer，第 7 章 <a href="07_renderer.html">Renderer</a> 会讲）。</li>
+</ul>
+<p>为什么要多态？因为不同推理模型对&quot;思考&quot;的表达能力不一样。有的只支持开关，有的支持三档，有的（比如某些 Qwen 变体）还能直接给出&quot;低/中/超高&quot;的强度指令。用一个字段表达全部，比加四个布尔字段干净。</p>
+<p><strong>当模型不支持 thinking 时会怎样？</strong> 服务端在渲染 prompt 之前就会检查能力集（<code>Model.CheckCapabilities</code>，<code>server/images.go</code>），直接返回 <code>does not support thinking</code>。这正是 <code>cmd/cmd.go</code> 里那句注释的意思：<code>pass Think here so we fail before getting to the chat prompt</code>——宁可在门口被拦下，也不要让顾客坐下、点完菜、等二十分钟才被告知&quot;本店没有这道菜&quot;。</p>
+<hr />
+<h2>3.7 剩下的加料</h2>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>一行解释</th>
+<th>谁消费它</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Runner</code></td>
+<td>从 manifest list 里挑一个 runner 变体</td>
+<td>调度器</td>
+</tr>
+<tr>
+<td><code>Format</code></td>
+<td>要求输出 JSON，或给一个 JSON Schema</td>
+<td>采样端</td>
+</tr>
+<tr>
+<td><code>KeepAlive</code></td>
+<td>这轮结束后，模型在显存里最多再待多久</td>
+<td>调度器（默认 5 分钟，见第 1 章 <a href="01_envconfig.html">envconfig</a>）</td>
+</tr>
+<tr>
+<td><code>Options</code></td>
+<td><code>temperature</code>、<code>top_p</code>、<code>num_ctx</code> 等采样/运行参数</td>
+<td>采样端</td>
+</tr>
+<tr>
+<td><code>Truncate</code></td>
+<td>超上下文时截断历史，而不是报错</td>
+<td>渲染/截断逻辑</td>
+</tr>
+<tr>
+<td><code>Shift</code></td>
+<td>超上下文时滑动窗口</td>
+<td>同上</td>
+</tr>
+<tr>
+<td><code>Logprobs</code> / <code>TopLogprobs</code></td>
+<td>要不要每个 token 的概率，要几个候选</td>
+<td>采样端</td>
+</tr>
+<tr>
+<td><code>DebugRenderOnly</code></td>
+<td>只返回渲染后的 prompt，不真的跑模型</td>
+<td>调试用</td>
+</tr>
+</tbody>
+</table>
+<p><code>Options</code> 是个 <code>map[string]any</code>，没有 <code>omitempty</code>，所以最省事的写法是<strong>不写</strong>，让服务端用模型自己的默认值。</p>
+<hr />
+<h2>3.8 一次请求的旅程</h2>
+<p>现在把这张菜单送进后厨，看看它经过哪些人：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant C as Client
+    participant S as Server
+    participant R as Renderer
+    participant M as Model
+
+    U->>C: Fill in model messages tools and flags
+    C->>S: POST the chat request
+    S->>R: Turn messages and tools into one prompt
+    R->>M: Feed the prompt tokens
+    M-->>S: Stream generated tokens
+    S-->>C: Write one JSON object per line
+    C-->>U: Invoke the response callback
+</pre>
+<p>中间那个&quot;Turn messages and tools into one prompt&quot;是最容易被低估的一步。<code>ChatRequest</code> 里是结构化的 <code>[]Message</code> 和 <code>[]Tool</code>，但模型只认识一串 token。谁来翻译？Renderer（第 7 章）。模型吐回来的是 token，谁再翻译成 <code>Message</code> 和 <code>ToolCall</code>？Parser（第 8 章）。<strong>ChatRequest 是这条流水线的输入契约，两侧各有一个翻译官。</strong></p>
+<p>还有一个能印证分层的细节：<code>llm/server.go</code> 里也定义了一个同名的 <code>ChatRequest</code>，但字段少得多：</p>
+<pre><code class="language-go">type ChatRequest struct {
+	Messages []api.Message
+	Tools    api.Tools
+	Format   json.RawMessage
+	Options  *api.Options
+	Think    *api.ThinkValue
+	Shift    bool
+	// Logprobs, TopLogprobs
+}
+</code></pre>
+<p>没有 <code>Model</code>、没有 <code>Stream</code>、没有 <code>KeepAlive</code>。不是漏了——是这几个字段在到达 runner 之前就已经被消费掉了：<code>Model</code> 用来选模型、<code>Stream</code> 决定 HTTP 层怎么写、<code>KeepAlive</code> 交给调度器计时。<strong>每一层只带走自己需要的东西，剩下的剥掉。</strong> 这是 API 层和运行时层解耦的标准姿势。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>1. 为什么 <code>GenerateRequest</code> 和 <code>ChatRequest</code> 几乎一样却不合并？</strong></p>
+<p>备选方案很诱人：抽一个 <code>CommonRequest</code> 内嵌进去。但二者的差异不是&quot;公共 + 独有&quot;，而是语义不同——<code>GenerateRequest</code> 的 <code>Prompt</code> 是一整段原始字符串，<code>ChatRequest</code> 的 <code>Messages</code> 是结构化历史。合并之后，JSON 文档、字段注释、示例全都要分叉说明，读者反而更糊涂。</p>
+<p>代价是实打实的：新字段要加两遍。<code>Logprobs</code> 和 <code>TopLogprobs</code> 就在两个结构里各出现了一次。哪天有人只加一边，就会出现&quot;为什么 generate 能拿概率、chat 不行&quot;的诡异 bug。</p>
+<p><strong>2. 为什么 <code>Tools</code> 要自定义类型，而不是直接 <code>[]map[string]any</code>？</strong></p>
+<p>因为顺序。Go 的 map 遍历顺序是随机的，同一个请求序列化两次，工具定义的字节可能不一样。而这段 JSON 会进 prompt，prompt 是缓存前缀，前缀一变缓存全废。所以 <code>ToolPropertiesMap</code>、<code>ToolCallFunctionArguments</code> 全部换成了 <code>orderedmap</code>。</p>
+<p>代价是代码量：为了在保序的同时不丢掉未建模的 JSON Schema 关键字（<code>Extra map[string]any</code>），得手写 <code>MarshalJSON</code> / <code>UnmarshalJSON</code>（<code>api/types.go</code> 里有一整段 <code>unmodeledSchemaKeys</code> / <code>marshalWithExtra</code>）。这是拿&quot;几百行胶水代码&quot;换&quot;每次请求的 prompt 字节级稳定&quot;。</p>
+<p><strong>3. 为什么 <code>Stream</code> / <code>Think</code> / <code>Truncate</code> / <code>Shift</code> 全是指针？</strong></p>
+<p>三态。代价是每个调用方都要防 nil，写起来啰嗦。但换来的是<strong>默认值可以演进</strong>——今天默认流式，明天如果要按模型能力或 <code>Accept</code> 头动态决定，服务端只需要改默认值，老客户端（不传这个字段）自动跟上，不用发版。</p>
+<p><strong>4. 无状态服务端 + 全量历史，代价是什么？</strong></p>
+<p>好处：服务端可以随便扩缩容，多端各自维护上下文，用户能编辑历史。代价：<strong>每轮都要重传全部历史</strong>，token 成本随轮数平方增长；长对话的请求体越滚越大，带图片时更夸张（<code>ImageData</code> 就是 <code>[]byte</code>，进 JSON 会变 base64）。</p>
+<p>兜底手段是 <code>Truncate</code> / <code>Shift</code>（上下文超限时不报错），以及服务端的 prompt 前缀缓存。但有个硬边界绕不过去：客户端读响应时用的是 <code>bufio.Scanner</code>，单行上限 8MB（<code>api/client.go</code> 的 <code>maxBufferSize</code>）。想让服务端一行吐回一个超大 JSON，是会被这个限制掐死的。真正的边界不在&quot;能不能发&quot;，而在&quot;能不能收&quot;。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>stream</code> 为什么用 <code>*bool</code> 而不是 <code>bool</code>？</strong></p>
+<p>答：为了区分&quot;未设置&quot;和&quot;显式 false&quot;。用 <code>bool</code> 时 JSON 缺省会解成 <code>false</code>，服务端就无法分辨&quot;客户端没意见，用你的默认值&quot;和&quot;客户端明确不要流式&quot;。指针留出了默认值演进的空间——将来服务端想改默认行为，不传字段的老客户端会自动跟上。三 → 边界：代价是调用方必须处处判空，<code>*req.Stream</code> 裸解引用会 panic。</p>
+<p>常见坑：答&quot;指针省内存&quot;或&quot;nil 等价于 false&quot;。前者错得离谱（指针反而更大），后者正好丢掉了这个设计存在的全部意义。</p>
+<p><strong>Q2：流式响应在 HTTP 层长什么样？为什么不用 SSE？</strong></p>
+<p>答：Ollama 用的是 ndjson——每行一个完整的 JSON 对象，<code>Content-Type: application/x-ndjson</code>，客户端按行读、按行解。相比 SSE，省掉了 <code>data:</code> 前缀和事件类型解析，任何语言的 HTTP 客户端都能消费；相比 WebSocket，它只需要单向流，不需要握手和心跳。机制 → 代价：没有 SSE 的 <code>Last-Event-ID</code> 重连语义，断线只能整轮重发；而且每行有 8MB 的缓冲上限。</p>
+<p>常见坑：张口就说&quot;用 WebSocket&quot;。WebSocket 是双向的，这里只需要服务端单向推，用它纯属加复杂度。</p>
+<p><strong>Q3：多轮对话的上下文存在哪里？</strong></p>
+<p>答：客户端。服务端只保留&quot;哪个模型在显存里&quot;这类运行时状态，<code>Messages</code> 每次全量上传。好处是服务端无状态、可水平扩展、多端可各自维护历史、用户能编辑历史再重发。代价是每轮重传全部历史，token 成本 O(n²)，所以需要 <code>Truncate</code> / <code>Shift</code> 兜住上下文溢出。边界：一旦要做真正的多用户共享会话（比如服务端托管 session），这个模型就得推翻重来。</p>
+<p>常见坑：答&quot;服务端存 session&quot;。真去看代码就会发现请求里带着完整历史，服务端根本没地方存。</p>
+<p><strong>Q4：工具调用里的工具，到底是谁执行的？</strong></p>
+<p>答：没人替你做。模型只是生成一段符合约定的文本，Parser 把它切分成结构化的 <code>ToolCall</code>；执行是你的程序的责任。执行完，你把结果包成 <code>role: &quot;tool&quot;</code> 的 <code>Message</code>（带上 <code>tool_name</code> / <code>tool_call_id</code> 对上是哪次调用），追加进 <code>Messages</code>，再发一次请求。所以 <code>ChatRequest.Tools</code> 是&quot;工具说明书&quot;，不是&quot;工具本身&quot;。这个往返还解释了为什么参数要保序：工具定义会进 prompt，顺序抖动会打掉前缀缓存。</p>
+<p>常见坑：以为服务端会替你去请求天气 API。</p>
+<p><strong>Q5：客户端传 <code>think: true</code>，但模型不支持思考，会怎样？</strong></p>
+<p>答：服务端在渲染 prompt 之前就检查模型的能力集（<code>Model.CheckCapabilities</code>），直接返回 <code>does not support thinking</code>。这是刻意的&quot;早失败&quot;——比让用户看着光标闪三十秒才报错好得多。这也是为什么 <code>Think</code> 字段在加载模型时就会被传进去（<code>cmd/cmd.go</code> 里那句 <code>pass Think here so we fail before getting to the chat prompt</code>）。</p>
+<p>常见坑：以为这个参数会被静默忽略。</p>
+<hr />
+<p>菜单写到这里就完整了：主菜（<code>Model</code>）、历史订单（<code>Messages</code>）、厨具清单（<code>Tools</code>）、上菜方式（<code>Stream</code>）、要不要先想（<code>Think</code>）。</p>
+<p>但后厨还有一件事没解决——它得先知道这道菜的原料长什么样。模型文件里到底存了什么？架构是什么、有多少层、上下文多长、用的是哪个 chat template？这些信息全都藏在 GGUF 文件的头部。下一章，我们拆开 <a href="04_gguf_model.html">gguf.Model</a>，看看一块二进制是怎么变成&quot;可被调度、可被渲染&quot;的模型的。</p>
+<nav class="bottom"><span><a href="02_client.html">← Client</a></span><span><a href="04_gguf_model.html">gguf.Model →</a></span></nav>
+</body>
+</html>

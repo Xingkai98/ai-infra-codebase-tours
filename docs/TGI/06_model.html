@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 6: Model</h1>
+<p>想象周五晚上，后厨收到一张点菜单：Batch 里塞了 30 个请求，有的要补全 100 个 token，有的只写了一个字。Rust 侧的 <a href="04_queue.html">Queue</a> 已经按 token 预算把它们打包成 proto Batch，<a href="05_batch.html">Batch</a> 这一章也讲过这辆班车长什么样。现在班车停在后厨门口，谁上车炒菜？</p>
+<p>Python 端必须有一个对象，接过这 30 个请求，调用自己的神经网络、KV cache、tokenizer，算出下一个 token，再把“这一批新 token + 下一批还能继续的请求”交回去。这个对象就是 <code>Model</code>。</p>
+<p>如果把 TGI 想成一家餐厅，<code>Model</code> 是<strong>主厨</strong>：他不负责接待客人（<a href="03_infer.html">Infer</a> 经理负责），也不负责排班（<a href="04_queue.html">Queue</a> 安检线负责），更不写点菜单（<a href="01_textgenerationservice.html">TextGenerationService</a> 定义菜单）。他只看懂 Batch，然后决定这批菜怎么一起下锅。</p>
+<h2>主厨的岗位说明书：Model 是抽象基类</h2>
+<p><code>Model</code> 定义在 <code>server/text_generation_server/models/model.py:29（待核）</code>，是一个 <code>ABC</code>。它不直接实现某个 Llama 或 Mistral，而是规定所有模型必须长什么样：</p>
+<pre><code class="language-python">class Model(ABC):
+    def __init__(self, model_id, model, tokenizer, requires_padding, dtype, device, ...):
+        self.model = model.eval()
+        self.tokenizer = tokenizer
+        self.requires_padding = requires_padding
+        self.dtype = dtype
+        self.device = device
+</code></pre>
+<p>注意 <code>self.model</code> 才是 <code>torch.nn.Module</code>。<code>Model</code> 本身不是网络，它是<strong>每个 GPU 分片上的服务对象</strong>：包着网络、tokenizer、设备信息、<code>rank</code> / <code>world_size</code>。<code>world_size</code> 和 <code>rank</code> 后面会被张量并行的线性层用到，第 8 章 <a href="08_tensorparallelcolumnlinear.html">TensorParallelColumnLinear</a> 会展开。</p>
+<p>构造完还会调 <code>check_initialized()</code>（<code>model.py:176（待核）</code>），检查有没有参数还停在 <code>meta</code> 设备上。如果有，说明权重没加载完整，直接报错。权重怎么加载是下一章 <a href="07_weightsloader.html">WeightsLoader</a> 的事，这里主厨只确认食材都真的搬进了厨房。</p>
+<h2>四道招牌菜：batch_type、generate_token、warmup、decode_token</h2>
+<p><code>Model</code> 把能力拆成几个抽象方法。子类（<code>CausalLM</code>、<code>FlashCausalLM</code>、<code>VlmCausalLM</code>、<code>Seq2SeqLM</code>……）负责实现它们，<code>server.py</code> 负责调用。</p>
+<h3>1. <code>batch_type</code>：今天来的是哪种班车</h3>
+<pre><code class="language-python">@property
+@abstractmethod
+def batch_type(self) -&gt; Type[B]:
+    raise NotImplementedError
+</code></pre>
+<p><code>batch_type</code> 返回一个<strong>类</strong>，不是实例。每个模型自己决定用哪种 Batch：普通因果语言模型用 <code>CausalLMBatch</code>，多模态模型用 <code>VlmCausalLMBatch</code>，seq2seq 用 <code>Seq2SeqLMBatch</code>。</p>
+<p>为什么需要这个？因为 <code>server.py</code> 收到 proto <code>Batch</code> 后，得把它变成 Python 对象：</p>
+<pre><code class="language-python">batch = self.model.batch_type.from_pb(
+    request.batch, self.model.tokenizer, self.model.dtype, self.model.device
+)
+</code></pre>
+<p><code>from_pb</code> 是 <code>Batch</code> 抽象类的方法（<code>server/text_generation_server/models/types.py:13（待核）</code>）。不同 Batch 对 input_ids、images、position_ids 的解析方式不同，所以必须由模型告诉 server：“我吃这种格式。” 第 5 章 <a href="05_batch.html">Batch</a> 讲了 proto 里的 <code>Batch</code> 长什么样，这一章是它在 Python 侧的落地。</p>
+<h3>2. <code>generate_token</code>：真正下锅</h3>
+<pre><code class="language-python">@abstractmethod
+def generate_token(self, batch: B) -&gt; Tuple[List[Generation], Optional[B], Tuple[int, int]]:
+    raise NotImplementedError
+</code></pre>
+<p>这是主厨的核心动作。它接收一个 Batch，跑 forward、采样、判断停止条件，然后返回三样东西：</p>
+<ul>
+<li><code>List[Generation]</code>：每个请求这一轮新生成的 token、logprob、文本、停止原因；</li>
+<li><code>Optional[B]</code>：下一轮还要继续的 batch 状态。如果所有请求都停了，返回 <code>None</code>；</li>
+<li><code>Tuple[int, int]</code>：forward 和 decode 的耗时，用来填 proto 里的 <code>forward_ns</code> / <code>decode_ns</code>。</li>
+</ul>
+<p><code>server.py</code> 的 <code>Prefill</code> 和 <code>Decode</code> 都会调它（<code>server/text_generation_server/server.py:150（待核）</code>）。调用完把 <code>next_batch</code> 塞进 <code>Cache</code>，等下一次 Decode 再取出来。</p>
+<p>注意：<code>generate_token</code> 不是“生成一整个回答”，而是“生成一轮 token”。一个 100 token 的回答会被拆成 100 次调用，每次带上上一轮的 KV cache 状态。这就是为什么它要返回 <code>next_batch</code>——主厨不自己保管剩菜，交给餐厅的 Cache 保管。</p>
+<h3>3. <code>warmup</code>：开业前先空烧一锅</h3>
+<pre><code class="language-python">def warmup(self, batch, max_input_tokens, max_total_tokens):
+    self.generate_token(batch)
+    total = sum(len(i) for i in batch.input_ids)
+    if max_total_tokens is None:
+        max_total_tokens = total
+    if max_input_tokens is None:
+        max_input_tokens = max_total_tokens - 1
+    return None, max_input_tokens, max_total_tokens
+</code></pre>
+<p><code>warmup</code> 收一个 dummy Batch，先真的跑一次 <code>generate_token</code>。这一步会触发 CUDA 内存分配、kernel 编译、CUDA graph 捕获，某些量化后端还会在这里创建全局 buffer。</p>
+<p>然后它根据 batch 里的 input 长度算 <code>max_input_tokens</code> 和 <code>max_total_tokens</code>，返回给 Rust router。<code>server.py</code> 的 <code>Warmup</code> 会把这三个值包成 <code>WarmupResponse</code>（<code>server.py:100（待核）</code>）。第一个返回值 <code>max_supported_total_tokens</code> 默认是 <code>None</code>，表示“没有额外上限”；子类可以覆盖。</p>
+<p>如果不 warmup，第一个真实请求会突然遇到显存分配和 kernel 编译，延迟飙高，甚至 OOM。主厨开业前先空烧一锅，就是为了让第一桌客人不等。</p>
+<h3>4. <code>decode_token</code>：把 token ID 翻译成人话</h3>
+<pre><code class="language-python">def decode_token(self, all_input_ids, prefix_offset=0, read_offset=0, skip_special_tokens=False):
+    prefix_text = self.tokenizer.decode(all_input_ids[prefix_offset:read_offset], ...)
+    new_text = self.tokenizer.decode(all_input_ids[prefix_offset:], ...)
+    if len(new_text) &gt; len(prefix_text) and not new_text.endswith(&quot;�&quot;):
+        return new_text[len(prefix_text):], read_offset, len(all_input_ids)
+    return &quot;&quot;, prefix_offset, read_offset
+</code></pre>
+<p>流式输出时，每生成一个 token 就要立刻推给用户。但 tokenizer 的 decode 不是简单拼接：它可能根据上下文决定加不加空格，也可能把一个多字节 UTF-8 字符拆成多个 token。如果每次把整个序列重新 decode，复杂度是 O(n²)，还会重复输出。</p>
+<p><code>decode_token</code> 用两个 offset 做增量解码：先 decode 前缀，再 decode 从 <code>prefix_offset</code> 到当前的全部，两者相减就是新文本。如果新文本以 <code>�</code> 结尾，说明这个 token 只是某个字符的一半，先返回空字符串，等下一个 token 再试。代码注释自己叫它 “Hack to hopefully support generate_stream for the maximum number of tokenizers”（<code>model.py:148（待核）</code>）——它不是理论最优，但兼容性最好。</p>
+<h3>5. <code>info</code>：告诉前台后厨有什么设备</h3>
+<pre><code class="language-python">return InfoResponse(
+    requires_padding=self.requires_padding,
+    dtype=str(self.dtype),
+    device_type=self.device.type,
+    window_size=self.sliding_window,
+    speculate=self.speculate,
+    support_chunking=self.support_chunking,
+    use_prefix_caching=PREFIX_CACHING,
+    attention_impl=ATTENTION,
+    block_size=BLOCK_SIZE,
+)
+</code></pre>
+<p><code>info</code> 返回 <code>InfoResponse</code>（<code>model.py:104（待核）</code>），Rust router 用它来配置 Queue 的 block allocator、是否支持 prefill chunking、是否需要 padding。比如 <code>requires_padding=True</code> 时，Queue 不会用 paged attention block 分配器；<code>support_chunking=True</code> 时，Queue 才会把超长 prefill 切成 chunk。第 4 章 <a href="04_queue.html">Queue</a> 的 <code>BlockAllocator</code> 就是靠这些字段决定行为的。</p>
+<h2>从 gRPC 到 forward：一次 Prefill 的旅程</h2>
+<p>把上面这些串起来，一次 Prefill 的调用链像这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant R as Router
+    participant S as Service
+    participant M as Model
+    participant B as Batch
+    participant C as Cache
+
+    R->>S: Prefill request with batch data
+    S->>M: Ask for the batch class
+    M-->>S: Return concrete batch class
+    S->>B: Build batch object from request
+    B-->>S: Batch object
+    S->>M: Ask model to generate token
+    M->>B: Run forward and sample next token
+    B-->>M: Generations and next batch state
+    M-->>S: Return generations and next batch
+    S->>C: Store next batch state
+    S-->>R: Prefill response with first token
+    R->>S: Decode request with cached batch id
+    S->>C: Pop cached batch state
+    C-->>S: Batch object
+    S->>M: Ask model to generate token
+    M-->>S: New token and next batch state
+    S->>C: Store next batch state
+    S-->>R: Decode response with new token
+</pre>
+<p>关键点是：<code>Model</code> 不处理 gRPC 和 Cache，但会通过 info 暴露 proto InfoResponse。它只认 <code>Batch</code>。<code>server.py</code> 的 <code>TextGenerationService</code> 负责把 proto 翻译成 <code>Batch</code>、调 <code>generate_token</code>、把 <code>next_batch</code> 存进 <code>Cache</code>、再把 <code>Generation</code> 翻译回 proto。这种分工让模型实现可以保持“纯 PyTorch”，不用关心传输层。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用抽象基类，而不是让每个模型自己实现 gRPC？</strong><br />
+如果每个模型直接实现 <code>Prefill</code> / <code>Decode</code>，batching、Cache、proto 序列化、健康检查这些逻辑会被复制几十遍。抽象基类把“协议适配”和“模型计算”切开，<code>server.py</code> 只写一次。代价是引入泛型 <code>B</code> 和动态派发，静态类型检查更弱；但相比 GPU forward 的时间，Python 方法调用开销可以忽略。</p>
+<p><strong>为什么 <code>generate_token</code> 返回 <code>next_batch</code>，而不是把 KV cache 藏在 Model 里？</strong><br />
+因为 batch 状态需要被 Rust 侧的 <code>ClearCache</code>、<code>FilterBatch</code> 操作，还要支持 <code>concatenate</code> 做 chunking。状态放在 <code>Cache</code> 里，server 可以按 batch id 精确删除或过滤。代价是每个 Batch 类型都要实现 <code>to_pb</code>、<code>from_pb</code>、<code>filter</code>、<code>concatenate</code>；过滤时还可能复制张量。如果状态藏在 Model 里，这些操作会变成“让模型自己删请求”，接口会脏得多。</p>
+<p><strong>为什么 warmup 要真的跑一次 forward？</strong><br />
+只加载权重不够。CUDA graph、量化 kernel、FlashAttention workspace 都是第一次 forward 才分配。warmup 用 dummy batch 把这些一次性开销提前付掉，顺便算出 <code>max_input_tokens</code> / <code>max_total_tokens</code>。代价是启动变慢；如果 dummy batch 的形状和真实流量差太远，显存估算会偏乐观。</p>
+<p><strong>为什么 <code>decode_token</code> 用 prefix/read offset，而不是每次全量 decode？</strong><br />
+全量 decode 是 O(n²)，长回答越到后面越慢，而且 tokenizer 的 cleanup 逻辑可能重复加空格。增量 decode 是 O(1) per token，代价是要处理 UTF-8 半个字符的情况，注释里也承认这是个 hack。边界是：某些 tokenizer 的 cleanup 算法依赖完整上下文，增量 decode 可能和全量 decode 结果不完全一致。</p>
+<p><strong>为什么 <code>info</code> 要把 <code>requires_padding</code>、<code>block_size</code> 这些细节暴露给 Rust？</strong><br />
+因为 batching 和显存分配发生在 Rust 侧，它必须知道 Python 模型的约束。代价是两边要同步：如果 <code>block_size</code> 或 <code>support_chunking</code> 报错，Queue 的 block allocator 会算错，表现为请求卡住或显存浪费。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：Model 在 TGI 里负责什么？不负责什么？</strong><br />
+A：它负责每个 GPU 分片上的模型计算：包住 <code>torch.nn.Module</code> 和 tokenizer，定义 <code>batch_type</code>、<code>generate_token</code>、<code>warmup</code>、<code>decode_token</code>。它不负责 HTTP、gRPC、排队、批处理策略、Cache 管理。机制是 server 层把 proto Batch 翻译成 Python Batch，再调 <code>generate_token</code>；边界是它只做一轮 token 生成，不保存跨轮状态。常见错误：把 <code>Model</code> 当成 <code>torch.nn.Module</code>，或者以为它自己处理 gRPC。</p>
+<p><strong>Q2：为什么要有 <code>batch_type</code>？没有会怎样？</strong><br />
+A：不同模型需要不同的 batch 布局：纯文本模型只需要 input_ids 和 position_ids，多模态模型还要 images，seq2seq 还要 encoder 输出。<code>batch_type</code> 让 <code>server.py</code> 用 <code>self.model.batch_type.from_pb(...)</code> 多态地构造正确的 Batch。没有它，server 就得写一堆 <code>if model_type == ...</code>，每加一个模型改一次。常见错误：以为所有模型共用同一个 Batch 类。</p>
+<p><strong>Q3：<code>generate_token</code> 的返回值里 <code>next_batch</code> 有什么用？为什么不让 Model 自己保存 KV cache？</strong><br />
+A：<code>next_batch</code> 是下一轮 decode 需要的状态：KV cache 的 block 表、slot、每个请求的 offset、还没停的请求列表。server 把它存进 <code>Cache</code>，下一轮 <code>Decode</code> 按 batch id 取出来。让 Model 自己保存的话，Rust 侧的 <code>ClearCache</code>、<code>FilterBatch</code>、<code>concatenate</code> 就没法精确操作。代价是 Batch 要实现序列化和过滤逻辑。常见错误：以为 <code>next_batch</code> 是“最终回答”，其实它只是下一轮的输入状态。</p>
+<p><strong>Q4：warmup 为什么不能只加载权重？它到底做了什么？</strong><br />
+A：它跑一次 dummy <code>generate_token</code>，触发 CUDA 内存分配、kernel 编译、CUDA graph 捕获，某些量化后端还会创建全局 buffer；然后根据 dummy batch 的 input 长度算 <code>max_input_tokens</code> 和 <code>max_total_tokens</code>，返回给 router。不做的话，第一个真实请求会承担这些一次性开销，延迟尖峰甚至 OOM。常见错误：以为 warmup 只是“把模型放到 GPU 上”，其实权重加载在更早的 <a href="07_weightsloader.html">WeightsLoader</a> 阶段。</p>
+<p><strong>Q5：<code>decode_token</code> 的 <code>prefix_offset</code> / <code>read_offset</code> 解决什么问题？什么情况下返回空字符串？</strong><br />
+A：它做增量 detokenization：decode 前缀和当前全量，两者相减得到新文本，避免每 token 全量 decode 的 O(n²)。如果新文本以 <code>�</code> 结尾，说明当前 token 只是多字节 UTF-8 字符的一半，返回空字符串，等下一个 token 再拼。边界是某些 tokenizer 的 cleanup 逻辑依赖完整上下文，增量 decode 可能和全量 decode 有细微差异。常见错误：每生成一个 token 就 <code>tokenizer.decode(整个序列)</code>，长回答会越来越慢。</p>
+<p>主厨的岗位说明书到这里就清楚了：他接收 Batch，调用自己的网络和缓存，产出一轮 token，再把下一轮的状态交回去。但主厨的菜谱再漂亮，也得有食材。下一章 <a href="07_weightsloader.html">WeightsLoader</a> 就是仓库管理员：它从 safetensors 里按名字取出张量，做张量并行切分、量化、搬到 GPU。没有它，<code>Model</code> 的 forward 只能对着 <code>meta</code> tensor 发呆。</p>
+<nav class="bottom"><span><a href="05_batch.html">← Batch</a></span><span><a href="07_weightsloader.html">WeightsLoader →</a></span></nav>
+</body>
+</html>

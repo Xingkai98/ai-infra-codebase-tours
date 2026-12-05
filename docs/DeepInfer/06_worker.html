@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worker</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 6: Worker</h1>
+<p>凌晨两点半，你的脚本已经跑完 32 条 prompt。屏幕上是 32 段文字，整整齐齐。可如果你在 <code>LLM.generate</code> 里打断点，会看到一个很奇怪的瞬间：<code>LLMEngine.step()</code> 返回了一串 <code>RequestOutput</code>，但模型前向、采样、后处理这些事，在 <code>LLMEngine</code> 的代码里几乎看不到。</p>
+<p>它们去哪儿了？</p>
+<p>答案是：<code>LLMEngine</code> 把这一 step 的“订单”交给了一个 GPU 上的执行者——<code>Worker</code>。如果 <a href="02_llmengine.html">LLMEngine</a> 是餐厅经理，<a href="04_scheduler.html">Scheduler</a> 决定这一轮让哪些客人上菜，<a href="05_blockmanager.html">BlockManager</a> 管货架，那么 <code>Worker</code> 就是厨房里真正掌勺的厨师：开火、翻炒、装盘。经理不会翻锅，货架管理员不会翻锅，只有厨师会。</p>
+<p>这一章我们就进后厨，看 <code>Worker</code> 如何把一个调度结果变成一行行 token。</p>
+<hr />
+<h2>一、Worker 坐在哪里</h2>
+<p>先回到 <a href="02_llmengine.html">LLMEngine</a> 的装配线。引擎初始化时会创建 worker：</p>
+<pre><code class="language-python"># deepinfer/engine/llm_engine.py:186（行号待核，按 _create_scheduler 附近搜索）
+self.scheduler = self._create_scheduler()
+</code></pre>
+<p>而 worker 的创建更早，在 <code>_init_workers</code> 里。非 driver 的 CP rank 会被 <code>SpawnProcessWithCrashHeader</code> 拉成子进程；rank 0 的 driver worker 则直接留在主进程里，因为采样、结构化输出、请求输出组装都需要在 driver 上完成。这个设计很像厨房：配菜间可以有很多个，但最后按铃出餐的只有一个窗口。</p>
+<p><code>Worker</code> 自己不决定“这一轮做几道菜”。它拿到的是 <a href="04_scheduler.html">Scheduler</a> 已经排好的 <code>SchedulerOutputs</code>，以及这一步要执行的 <code>SequenceMetadata</code> 列表。它也不决定 KV cache 放在哪，那是 <a href="05_blockmanager.html">BlockManager</a> 的账本。<code>Worker</code> 的职责窄得多，也硬得多：</p>
+<ol>
+<li>在当前 GPU 上跑模型前向；</li>
+<li>对采样结果做后处理；</li>
+<li>把 token 变成引擎能读的 <code>RequestOutput</code>；</li>
+<li>如果开了 ZOS，还要把“上一步的后处理”藏到“当前步的前向”后面。</li>
+</ol>
+<p>这就是本章的主线。</p>
+<hr />
+<h2>二、一个统一入口：execute_model_step</h2>
+<p>打开 <code>deepinfer/worker/worker.py</code>，你会看到 <code>Worker.execute_model_step</code>。它是所有 step 的统一入口：prompt 步、decode 步、ZOS 开或关、甚至 placeholder 空跑，都走它。</p>
+<pre><code class="language-python">def execute_model_step(
+    self,
+    is_prompt: bool,
+    is_placeholder: bool,
+    seq_metadata_list: list[SequenceMetadata] | None = None,
+    scheduler_outputs: SchedulerOutputs | None = None,
+) -&gt; np.ndarray[np.uint64]:
+</code></pre>
+<p>这个签名里的每个参数都值得解释：</p>
+<ul>
+<li><code>is_prompt</code>：这一步是 prefill 还是 decode。prefill 要处理整段 prompt，decode 通常每个请求只进一个 token。</li>
+<li><code>is_placeholder</code>：这一步是不是 CUDA graph 的 padding 空跑。graph 的 batch size 是固定的，真实 batch 不够时要用 dummy 请求补齐。</li>
+<li><code>seq_metadata_list</code>：这一步真正要执行的请求元数据。它来自 <a href="03_sequence.html">Sequence</a>，但已经裁剪成“本 step 需要看见的视图”。</li>
+<li><code>scheduler_outputs</code>：调度器的完整输出，包含 finished、ignored、clone 等副作用信息。</li>
+</ul>
+<p>返回值是 <code>np.ndarray[np.uint64]</code>——不是 Python 的 <code>RequestOutput</code> 对象，而是一组指针。为什么？因为请求输出由 C++ 对象池管理，<code>Worker</code> 只负责把指针交回引擎，具体克隆和释放由引擎侧控制。这个细节我们后面讲 <code>post_process</code> 时再展开。</p>
+<p><code>execute_model_step</code> 的函数体顺序非常关键。它不是“前向 → 采样 → 后处理”这么直白，而是：</p>
+<ol>
+<li>先跑<strong>当前步</strong>的 forward；</li>
+<li>再 post-process <strong>上一步</strong>；</li>
+<li>再 sample <strong>当前步</strong>；</li>
+<li>最后根据配置，决定当前步的 post-process 是当场做，还是留到下一步。</li>
+</ol>
+<p>这个“错位”就是 ZOS（zero overhead scheduling）的核心。我们一步一步看。</p>
+<hr />
+<h2>三、第一步：把当前步送进 GPU</h2>
+<p><code>execute_model_step</code> 一开始会先算 <code>total_q</code>，然后调用 <code>_correct_seqlens_qk</code>。如果是 driver worker 且不是 placeholder，它还要在 ZOS 下按上一步的采样结果修正 <code>seqlens_q/k</code>。</p>
+<p>然后才是真正的模型执行：</p>
+<pre><code class="language-python">main_model_output = self.model_runner.execute_main_model(
+    seq_metadata_list,
+    self.gpu_cache,
+    metadata_zos=metadata_zos,
+    total_q=total_q,
+)
+</code></pre>
+<p><code>ModelRunner.execute_main_model</code> 在 <code>deepinfer/worker/model_runner.py:267（行号待核，按 execute_main_model 搜索）</code> 附近。它做两件事：准备 <code>InputMetadata</code>，然后 launch forward。如果这一步命中 CUDA graph，它会 replay 已捕获的 graph；否则走 eager 路径。</p>
+<p>这里有一个很重要的工程约束：<code>execute_main_model</code> 内部<strong>不允许出现 CUDA synchronize</strong>。注释里写得很清楚，<code>IMPORTANT: This function must NOT contain any cuda synchronize.</code>。为什么？因为整个 Worker 的流水线是靠“异步 launch + 事件同步”来隐藏 CPU 开销的。如果 forward 里同步一次，后面的 overlap 全部失效，吞吐会立刻掉下来。</p>
+<p><code>ModelRunner</code> 会把输入 metadata、模型输出、graph size 打包成 <code>MainModelOutput</code> 返回。<code>Worker</code> 拿到之后，把 <code>model_output</code> 包进 <code>Movable</code>，然后立刻进入第二步：post-process 上一步。</p>
+<hr />
+<h2>四、第二步：为什么要先处理上一步</h2>
+<p>这是 ZOS 最反直觉的地方。当前步的 forward 已经 launch 出去了，GPU 正在算；此时 CPU 不干等，而是去处理上一步的采样结果。</p>
+<pre><code class="language-python">request_outputs = self._post_process_step(self.prev_step_state)
+</code></pre>
+<p><code>_post_process_step</code> 在 <code>deepinfer/worker/worker.py:151（行号待核，按 _post_process_step 搜索）</code> 附近。它先对 <code>sample_end_evt</code> 做同步。这个 event 是上一步采样结束时记录的。由于 CUDA stream 的顺序性，上一步采样一定在当前步 forward 之前完成；所以 CPU 等这个 event 时，当前步 forward 的 kernel 已经在 GPU 上排队甚至开始执行了。CPU 处理上一步的 token 拼接、logprobs、结构化输出状态时，GPU 正在跑当前步的矩阵乘法。</p>
+<p>这就是“厨师一边等锅热，一边把上一盘菜装盘”的并行。</p>
+<p>但这里有一个代价：<strong>CPU 侧的元数据会滞后一步</strong>。在普通 MTP 或变长 decode 中，上一步采样接受几个 token，会改变当前步实际要喂给模型的 <code>seqlen_q</code>。而 <a href="04_scheduler.html">Scheduler</a> 在排这一步时只能乐观估计。于是 <code>Worker._correct_seqlens_qk</code> 要用上一步的 <code>sampler_output</code> 在 GPU 上修正 <code>seqlens_q/k</code>，必要时再把修正后的 <code>seqlens_q</code> D2H 回 CPU，供 sampler 的 CPU 侧输入使用。</p>
+<p>这段逻辑在 <code>deepinfer/worker/worker.py:220（行号待核，按 _correct_seqlens_qk 搜索）</code> 附近。它不改变模型结构，但它是 ZOS 能成立的关键补丁：调度器可以先开枪，Worker 再按真实弹着点修正。</p>
+<hr />
+<h2>五、第三步：采样当前步</h2>
+<p>当前步 forward 的 <code>model_output</code> 拿到后，<code>Worker</code> 调用：</p>
+<pre><code class="language-python">sampler_output = self.model_runner.execute_sample(
+    seq_metadata_list,
+    input_metadata,
+    model_output,
+    self.gpu_cache,
+)
+</code></pre>
+<p><code>execute_sample</code> 在 <code>deepinfer/worker/model_runner.py:301（行号待核，按 execute_sample 搜索）</code> 附近。它先 <code>prepare_sampler_inputs</code>，再调用 <code>model.sample</code>。如果是 driver worker，采样会真正选出 token；如果是 CP follower，它只参与必要的集合通信，不产生最终采样结果。这也是为什么 <code>Worker</code> 要区分 <code>is_driver_worker</code>：采样是 driver 的特权，否则随机数、结构化输出 mask、logprobs 会在多个 rank 上产生不一致。</p>
+<p>采样之前，<code>Worker</code> 还会调用 <code>engine_callbacks.pre_sampler_sync_fn(scheduler_outputs)</code>。这个回调来自 <a href="02_llmengine.html">LLMEngine</a> 的 <code>DeferredRelease</code>，用来释放上一步延迟回收的 <code>SequenceMetadata</code>、<code>RequestOutput</code> 和 block pin。它被放在采样前，是为了让释放动作和 GPU 采样 overlap，而不是在关键路径上干等。</p>
+<p>采样结束后，<code>Worker</code> 记录 <code>sample_end_evt</code>，把当前步状态打包成 <code>WorkerStepState</code>。这个状态里包含：</p>
+<ul>
+<li><code>seq_metadata_list</code>：这一步的请求元数据；</li>
+<li><code>scheduler_outputs</code>：调度输出；</li>
+<li><code>sampler_output</code>：采样结果；</li>
+<li><code>is_prompt</code> / <code>is_placeholder</code>：步型；</li>
+<li><code>sample_end_evt</code>：采样完成事件；</li>
+<li><code>forward_events</code> / <code>sample_events</code>：计时探针；</li>
+<li><code>graph_size</code>：CUDA graph 的 batch size。</li>
+</ul>
+<p>然后进入第四步：当前步的 post-process 是当场做，还是留到下一步？</p>
+<hr />
+<h2>六、第四步：当场装盘，还是留到下一步</h2>
+<p>代码是这样的：</p>
+<pre><code class="language-python">if is_prompt or not envs.DEEPINFER_ZERO_OVERHEAD_SCHEDULING:
+    request_outputs = np.concatenate(
+        [request_outputs, self._post_process_step(curr_step_state)]
+    )
+    self.prev_step_state = None
+else:
+    self.prev_step_state = curr_step_state
+</code></pre>
+<p>如果这一步是 prompt，或者没开 ZOS，那么当前步的 post-process 当场完成。因为 prompt 步通常不是吞吐瓶颈，而且 prompt 的 logprobs、结构化输出状态需要尽快落回请求对象。</p>
+<p>如果这一步是 decode 且开了 ZOS，就把 <code>curr_step_state</code> 存进 <code>prev_step_state</code>。下一步的 <code>execute_model_step</code> 会在 launch 完 forward 之后，再来处理它。这样 post-process 的 CPU 开销就被藏到了下一次 forward 的 GPU 时间里。</p>
+<p>注意：这不是“延迟一轮再返回给用户”。<code>LLM._run_engine</code> 会在 <code>has_unfinished_requests()</code> 为 false 时调用 <code>flush_inflight_reqs()</code>，把最后一个 <code>prev_step_state</code> 冲掉。<code>flush_inflight_reqs</code> 在 <code>deepinfer/worker/worker.py:218（行号待核，按 flush_inflight_reqs 搜索）</code> 附近。它本质上就是再调一次 <code>_post_process_step</code>，然后清空 <code>prev_step_state</code>。所以用户不会丢最后一段输出，只是最后一步会多一次同步。</p>
+<p><code>_post_process_step</code> 内部做三件事：</p>
+<ol>
+<li><code>sample_end_evt.synchronize()</code>，等采样完成；</li>
+<li><code>cuda_graph_timer.flush_out()</code>，把 graph 内的计时探针刷出来；</li>
+<li><code>model_runner.post_process(...)</code>，执行 sampler 注册的 <code>post_funcs</code>，更新 prompt logprobs，必要时调用 <code>engine_callbacks.post_process_fn</code> 生成 <code>RequestOutput</code> 指针。</li>
+</ol>
+<p><code>post_process_fn</code> 是 driver 上的引擎回调。它把 <code>WorkerStepState</code> 变成 <code>np.ndarray[np.uint64]</code>，也就是一组指向 C++ 请求输出池的指针。<code>LLM._run_engine</code> 收到这些指针后，会调用 <code>RequestOutput.clone(raw_output)</code> 克隆一份，因为下一 step 这些池对象就可能被回收。这个“指针 + 池 + 克隆”的设计，是为了避免每步都分配大量 Python 对象，同时保证调用方读到的数据在下一次释放前有效。</p>
+<hr />
+<h2>七、一张图看清一个 step</h2>
+<p>下面这张时序图把上面的四步串起来。注意箭头方向：<code>Engine</code> 只负责发车，<code>Worker</code> 负责执行，<code>Model Runner</code> 负责准备输入和 launch kernel，<code>GPU</code> 负责真正算，<code>Sampler</code> 负责选 token。</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as Engine
+    participant W as Worker
+    participant R as Model Runner
+    participant G as GPU
+    participant S as Sampler
+
+    E->>W: dispatch scheduler outputs
+    W->>R: forward current step
+    R->>G: launch model kernels
+    W->>W: post process previous step
+    W->>S: sample current step
+    S->>G: launch sampling kernels
+    W->>W: post process current step
+    W->>E: return request outputs
+</pre>
+<p>图中没有画出来的是“上一步”的状态。<code>Worker</code> 用 <code>prev_step_state</code> 把上一步的采样结果暂存起来，等到下一步 forward 已经 launch 之后再处理它。这个小小的延迟，就是 ZOS 的全部秘密。</p>
+<hr />
+<h2>八、placeholder 与 CUDA graph：为什么会有空跑</h2>
+<p><code>execute_model_step</code> 里有一个 <code>is_placeholder</code> 分支。它不是给真实请求用的，而是给 CUDA graph 的 padding 用的。</p>
+<p>CUDA graph 要求固定的 batch size。假设当前真实 batch 有 13 个请求，但 graph 选择的是 16，那么 <code>ModelRunner</code> 会补 3 个 placeholder <code>SequenceMetadata</code>。这些 placeholder 的 <code>request_id</code> 是 <code>PLACEHOLDER_REQUEST_ID</code>，<code>block_table</code> 指向 dummy block，<code>mtp_info_write_slot</code> 是 0，采样侧会跳过它们。</p>
+<p><code>Worker</code> 在 placeholder 分支里会构造一个假的 <code>seq_metadata_list</code>，然后照样跑 forward。这看起来是浪费算力，但换来了两个好处：</p>
+<ol>
+<li>不需要为每个 batch size 重新 capture graph；</li>
+<li>不需要在 decode 关键路径上做动态 shape 的 kernel launch。</li>
+</ol>
+<p>代价是 graph 的 batch size 越大，padding 浪费越多。所以 <code>CudaGraphRunner</code> 会选择“不小于当前 batch 的最小 graph size”，而不是永远选最大 graph。这个选择逻辑在 <code>deepinfer/worker/model_runner.py:190（行号待核，按 cuda_graph_runner.select 搜索）</code> 附近。<code>Worker</code> 只负责把 <code>graph_size</code> 和 <code>total_q</code> 传给 runner，具体选哪个 graph 由 runner 决定。</p>
+<p>这也体现了 Worker 的边界：它不优化 graph 选择，不决定 padding 策略，只执行。</p>
+<hr />
+<h2>九、driver 与 follower：为什么采样只在 driver 上</h2>
+<p>在多卡 CP（context parallel）场景里，<code>LLMEngine._init_workers</code> 会创建多个 worker。rank 0 是 driver，其他 rank 是 follower。它们都跑模型 forward，因为 CP 要把序列切到不同卡上做 attention；但采样只在 driver 上做。</p>
+<p>为什么？因为采样涉及随机数、top-p、结构化输出 mask、logprobs 组装。如果每个 rank 都独立采样，随机数状态和 mask 状态很难保证逐 token 一致；一旦不一致，后续 decode 的输入就分叉了。所以设计上把采样收敛到 driver，follower 只参与必要的集合通信。</p>
+<p>在 <code>ModelRunner._prepare_input</code> 里，driver 会准备 <code>InputMetadata</code>，然后通过 <code>broadcast_tensor_dict</code> 把 metadata 广播给 follower。follower 走 <code>_prepare_input_follower</code>，从广播里恢复 <code>InputMetadata</code>，再 launch forward。这段代码在 <code>deepinfer/worker/model_runner.py:235（行号待核，按 _prepare_input_follower 搜索）</code> 附近。</p>
+<p><code>Worker</code> 在这里的角色是“保证 driver 和 follower 的步调一致”。它不负责通信本身，通信由 <code>ModelRunner</code> 和 <code>PG</code> 完成；但 <code>Worker</code> 决定什么时候调用 forward、什么时候 sample、什么时候 post-process。如果 driver 和 follower 的步型不一致，整个 CP 组会卡在 collective 上。</p>
+<hr />
+<h2>十、设计取舍</h2>
+<h3>1. 为什么要把 post-process 延迟一步</h3>
+<p>最直观的实现是“forward → sample → post-process”同步做完。这样代码简单，状态清晰，调试也容易。但 decode 阶段每步都要做 token 拼接、logprobs 拷贝、结构化输出状态更新，这些 CPU 工作会直接暴露在关键路径上。</p>
+<p>ZOS 的选择是：把 post-process 延迟到下一步 forward 之后。此时 GPU 正在跑当前步的 kernel，CPU 可以安全地处理上一步的样本。代价是：</p>
+<ul>
+<li>需要维护 <code>prev_step_state</code>，多一份状态；</li>
+<li>CPU 侧 <code>seqlens_q/k</code> 会滞后，需要 <code>_correct_seqlens_qk</code> 在 GPU 上修正；</li>
+<li>最后一步需要 <code>flush_inflight_reqs</code> 兜底；</li>
+<li>调试时看到的“当前 step 输出”其实对应上一步的采样结果，心智负担更高。</li>
+</ul>
+<p>如果负载很轻，ZOS 的收益不明显，复杂度却是实打实的。所以代码里用 <code>envs.DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code> 控制开关，prompt 步也直接走同步路径。</p>
+<h3>2. 为什么 Worker 不检查 KV cache 是否够用</h3>
+<p><code>Worker</code> 拿到 <code>seq_metadata_list</code> 后，默认 <a href="04_scheduler.html">Scheduler</a> 和 <a href="05_blockmanager.html">BlockManager</a> 已经保证了 KV block 可分配。它不会在 forward 前再检查一遍“会不会 OOM”。</p>
+<p>这是职责分离的取舍。如果 Worker 也做资源检查，那么调度器和执行器就要共享同一套 block 账本，锁和状态同步会变得非常复杂；而且调度器已经持有 <code>BlockManagerMutex</code>，Worker 再查一遍等于重复劳动。代价是：一旦调度器估算错误，OOM 会直接在 Worker 的 kernel launch 上爆出来，错误信息不如调度器层清晰。所以生产环境里，<code>gpu_memory_utilization</code>、<code>max_num_batched_tokens</code>、<code>max_num_seqs</code> 这些参数要留足余量，不能把调度器逼到边界。</p>
+<h3>3. 为什么采样只在 driver 上做</h3>
+<p>把采样放到每个 rank 上，看似能并行，但实际上会引入随机数一致性和结构化输出状态同步问题。DeepInfer 的选择是“计算可以并行，决策必须单点”。driver 采样后，通过后续的输入广播让 follower 对齐。代价是 driver 的采样 kernel 成为单点，但在 decode 阶段，采样本身的算力开销远小于模型 forward，所以这个单点通常不是瓶颈。</p>
+<h3>4. placeholder 的浪费值不值</h3>
+<p>placeholder 会浪费一部分 GPU 算力，但换来的是稳定的 CUDA graph 执行路径。如果没有 placeholder，每个 batch size 都要走 eager 或重新 capture graph，kernel launch 开销和 graph 管理复杂度会更高。这个取舍在 decode 阶段尤其明显：decode 的每步计算量小，kernel launch 占比高，graph 的稳定性比几个 padding token 的算力更重要。</p>
+<hr />
+<h2>十一、面试视角</h2>
+<h3>Q1：Worker 和 ModelRunner 的职责边界是什么？</h3>
+<p><strong>回答骨架</strong>：<code>Worker</code> 是 step 级编排器，决定 forward、post-process、sample 的顺序，维护 <code>prev_step_state</code> 和引擎回调；<code>ModelRunner</code> 是模型执行器，负责准备 <code>InputMetadata</code>、选择 CUDA graph、launch forward 和 sample kernel。<code>Worker</code> 不碰模型层，<code>ModelRunner</code> 不决定 step 的宏观顺序。边界的关键是“谁拥有跨 step 的状态”。</p>
+<p><strong>常见误区</strong>：把 <code>Worker</code> 说成“包含模型层的类”。实际上模型在 <code>ModelRunner.model</code> 里，<code>Worker</code> 只是调用它。</p>
+<h3>Q2：为什么 ZOS 下要先 forward 当前步，再 post-process 上一步？</h3>
+<p><strong>回答骨架</strong>：因为 CUDA 是异步的。当前步 forward launch 后，GPU 开始排队执行；此时 CPU 去等上一步的 <code>sample_end_evt</code>，等到了就处理上一步的采样结果。这样 CPU 后处理和 GPU 当前步 forward 重叠。代价是 CPU 元数据滞后，需要 <code>_correct_seqlens_qk</code> 修正。prompt 步和非 ZOS 步不走这个延迟路径。</p>
+<p><strong>常见误区</strong>：认为 post-process 永远延迟一步。实际上只有 ZOS decode 步才延迟，prompt 步当场做。</p>
+<h3>Q3：ZOS 下 CPU 侧的 seqlens 为什么会不准？</h3>
+<p><strong>回答骨架</strong>：调度器排步时只能乐观估计 MTP 接受几个 token；真实接受数要等上一步采样结束才知道。Worker 用上一步的 <code>sampler_output</code> 在 GPU 上修正 <code>seqlens_q/k</code>，必要时 D2H 回 CPU 供 sampler 使用。这就是 <code>_correct_seqlens_qk</code> 和 <code>prepare_zos_inputs</code> 存在的原因。</p>
+<p><strong>常见误区</strong>：认为调度器知道精确的 <code>seqlen_q</code>。在变长 decode 和 MTP 下，调度器只知道上界。</p>
+<h3>Q4：placeholder step 是什么，为什么需要它？</h3>
+<p><strong>回答骨架</strong>：placeholder 是 CUDA graph 的 padding 请求，用来把真实 batch 补到 graph 固定的 batch size。它用 dummy <code>SequenceMetadata</code>，block table 指向保留的 dummy block，采样侧会跳过。没有它，就要为每个 batch size 重新 capture graph，或者退回 eager，decode 的 kernel launch 开销会上升。</p>
+<p><strong>常见误区</strong>：把 placeholder 当成“用户请求的 padding token”。它不是用户请求，是执行层的空跑。</p>
+<h3>Q5：<code>post_process_fn</code> 返回的 <code>uint64</code> 指针是什么？</h3>
+<p><strong>回答骨架</strong>：它是 C++ <code>RequestOutputPool</code> 里对象的地址。<code>Worker</code> 只把指针交回引擎，引擎侧再 <code>RequestOutput.clone</code> 克隆一份，因为池对象在下一步可能被释放。这样做是为了避免每步分配大量 Python 对象，同时保证调用方读到稳定数据。<code>LLM._run_engine</code> 里的 <code>clone</code> 就是为此存在的。</p>
+<p><strong>常见误区</strong>：直接把指针当 Python 对象持有，或者在 clone 前跨 step 保存引用。池对象生命周期不由 Python GC 管理，很容易读到已回收内存。</p>
+<hr />
+<h2>十二、把厨房串起来</h2>
+<p>现在再回看 <a href="02_llmengine.html">LLMEngine</a> 的 <code>step()</code>，你会看到一条完整的链路：</p>
+<ul>
+<li><a href="04_scheduler.html">Scheduler</a> 决定这一轮做 prefill 还是 decode，选哪些请求；</li>
+<li><a href="05_blockmanager.html">BlockManager</a> 保证这些请求的 KV block 可分配；</li>
+<li><code>Worker</code> 拿着 <code>SchedulerOutputs</code> 和 <code>SequenceMetadata</code>，在 GPU 上跑 forward、sample、post-process；</li>
+<li><code>post_process_fn</code> 把采样结果变成 <code>RequestOutput</code> 指针，交回 <a href="01_llm.html">LLM</a> 拼成字符串。</li>
+</ul>
+<p><code>Worker</code> 不聪明，但它很稳。它不决定菜单，不决定货架，只负责把这一道菜做熟、装盘、按铃。</p>
+<p>不过，<code>Worker</code> 自己也不直接碰模型层。它把“怎么准备输入张量、怎么选 CUDA graph、怎么把 <code>SequenceMetadata</code> 映射成 attention kernel 需要的 <code>block_tables</code> 和 <code>slot_mapping</code>”这些脏活，全部交给了下一个角色：<code>ModelRunner</code>。下一章，我们就打开这个“后厨配菜台”，看看 <a href="07_modelrunner.html">ModelRunner</a> 如何把一张订单变成 GPU 能读的 <code>InputMetadata</code>。</p>
+<nav class="bottom"><span><a href="05_blockmanager.html">← BlockManager</a></span><span><a href="07_modelrunner.html">ModelRunner →</a></span></nav>
+</body>
+</html>

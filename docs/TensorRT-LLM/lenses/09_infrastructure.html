@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — TensorRT-LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — TensorRT-LLM</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（.github/workflows/blossom-ci.yml, .github/workflows/request-nvskills-ci.yml, docker/common/install_ci.sh, docker/common/install_cmake.sh, docker/common/sh_env_wrapper.sh, agent-flow/agent_flow/workflows/trtllm_modeling_v2/infra/compute/scripts/incremental_build.sh, .devcontainer/docker-compose.override-example.yml, .devcontainer/docker-compose.yml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<p>先给结论：这个 repo 不是“自带生产部署”的 Web 服务，而是 TensorRT-LLM 的构建、CI、镜像发布基础设施。<br />
+<strong>A 读法</strong>是让 GitHub Actions、Jenkins、开发容器这套平台自己跑起来；<strong>B 读法</strong>是平台拿来构建、测试、推送 TensorRT-LLM 镜像的代码。真正的线上编排不在 repo 里。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>文件（答案）</th>
+<th>最显眼数量</th>
+<th>读法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>What runs?</td>
+<td><code>.devcontainer/docker-compose.yml</code>（本地开发）；<code>.github/workflows/*.yml</code>（CI jobs）；<code>jenkins/BuildDockerImage.groovy</code>（Jenkins pod）</td>
+<td>1 个 dev 服务 <code>tensorrt_llm-dev</code>；15 个 GitHub workflow；Jenkins build pod 2 个容器（<code>docker</code> + <code>jnlp</code>）</td>
+<td><strong>(A)</strong> 运行平台本身</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Image / build?</td>
+<td><code>docker/Makefile</code> 主入口；<code>docker/common/install_cmake.sh</code>、<code>sh_env_wrapper.sh</code>、<code>detect_rootless.sh</code>；<code>agent-flow/.../incremental_build.sh</code></td>
+<td>20+ 个 make target；CMake 4.0.3；多阶段 <code>Dockerfile.multi</code> 的 devel/tritondevel/tritonrelease/wheel/release；增量脚本 1 套（锁 + spool + inode refresh）</td>
+<td><strong>(B)</strong> 平台造镜像</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI?</td>
+<td><code>.github/workflows/blossom-ci.yml</code> 核心；<code>jenkins/BuildDockerImage.groovy</code>；<code>docker/common/install_ci.sh</code></td>
+<td>15 个 workflow；1 个自托管标签 <code>blossom</code>；1 个 Jenkins 构建 pipeline；CI 镜像装 6 个 ssh/rsync 包</td>
+<td><strong>(A)</strong> CI 编排（构建产物时跨到 B）</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Deploy?</td>
+<td><code>docker/Makefile</code> 的 <code>%_push</code>；<code>jenkins/BuildDockerImage.groovy</code></td>
+<td>2 类 registry：Artifactory staging、NGC staging/release；0 个 K8s Deployment/Helm/Terraform/Ansible</td>
+<td><strong>(B)</strong> 发布应用镜像</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Config &amp; secrets?</td>
+<td><code>.github/workflows/*.yml</code>；<code>jenkins/BuildDockerImage.groovy</code>；<code>docker/Makefile</code></td>
+<td>12 个显式 GitHub secret + 3 个 repo variable；1 个 K8s imagePullSecret <code>trtllm-artifactory</code>；2 个 BuildKit secret <code>github_clone_token</code>、<code>artifactory_netrc</code></td>
+<td><strong>(A)</strong> CI 密钥 + <strong>(B)</strong> 构建密钥</td>
+</tr>
+</tbody>
+</table>
+<p><strong>缺什么，以及意味着什么</strong></p>
+<ul>
+<li><strong>缺生产部署配置</strong>：这批文件里没有 <code>kubectl apply</code>、Helm chart、Terraform、Ansible、Argo CD、systemd unit。含义是：镜像推到 staging 后，线上发布由外部 NGC/K8s 平台接手；这个 repo 只保证“造得出来、测得过、推得上去”。</li>
+<li><strong>没有 committed <code>.env</code></strong>：devcontainer 用本地环境变量 <code>${DEV_CONTAINER_IMAGE}</code>、<code>${SOURCE_DIR}</code>、<code>${LOCAL_HF_HOME}</code>；CI 用平台 secret/vars。</li>
+<li><code>docker-compose.override-example.yml</code> 只是示例，默认不挂数据卷。</li>
+</ul>
+<p><strong>配置在哪？</strong></p>
+<p>大部分不在 repo 的 <code>.env</code> 里，而在平台设置里：</p>
+<ul>
+<li>GitHub Actions 的 secrets/vars 在仓库设置里，例如 <code>BLOSSOM_KEY</code>、<code>NVSKILLS_CI_DISPATCH_TOKEN</code>、<code>TRTLLM_AGENT_SHARED_TOKEN</code>、<code>ARTIFACTORY_TOKEN</code>、<code>GOGGLES_*</code>。</li>
+<li>Jenkins 用凭据库，例如 <code>default-llm-repo</code>、<code>LLM_ARTIFACTS_CREDENTIALS_ID</code>。</li>
+<li>Kubernetes 用 <code>trtllm-artifactory</code> 这个 imagePullSecret 拉私有镜像。</li>
+<li>构建 token 走 BuildKit secret（构建时临时注入，不写进 <code>docker history</code>）。</li>
+<li><code>docker/Makefile</code> 里是一堆可覆盖的默认值，如 <code>BASE_IMAGE</code>、<code>NGC_STAGING_REPO</code>、<code>PUSH_TO_STAGING</code>。</li>
+</ul>
+<p><strong>部署逻辑在哪跑？</strong></p>
+<ul>
+<li><strong>CI 触发</strong>在 GitHub Actions：<code>ubuntu-latest</code> 是 GitHub 托管 runner，<code>blossom</code> 是自托管 runner，<code>linux-amd64-cpu4</code> 是专用/自托管 runner。</li>
+<li><strong>镜像构建/推送</strong>由 Jenkins 在 Kubernetes 上动态起 pod：cloud <code>kubernetes-cpu</code>、namespace <code>sw-tensorrt</code>、node selector <code>nvidia.com/node_type: builder</code>；build 容器是 privileged Docker-in-Docker（在容器里再跑 Docker 来构建镜像）。</li>
+<li>具体执行落在 <code>docker/Makefile</code> 的 <code>%_build</code> / <code>%_push</code>。生产环境的滚动更新、回滚不在这个 repo 里。</li>
+</ul>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（What runs）：<code>.devcontainer/docker-compose.yml</code> 只定义 1 个开发容器服务。</strong>
+对第一次进 repo 的人来说，最该先知道的是“本地到底起什么”；在给出的静态清单里，唯一像“运行清单”的是 Compose（把容器服务写进 YAML 的启动清单）开发容器，不是生产服务。服务名是 <code>tensorrt_llm-dev</code>（L3），镜像从 <code>${DEV_CONTAINER_IMAGE}</code> 来（L4），并预留所有 NVIDIA GPU（L16-L22）；源码和 HF 缓存分别挂到 <code>/workspaces/tensorrt_llm</code> 和 <code>/huggingface</code>（L24-L26），<code>CCACHE_DIR</code> 指向 repo 内缓存（L28-L30）。最后用 <code>sleep 1000</code> 让容器常驻（L33），说明这是开发环境而非部署单元。</p>
+<p><strong>2（Image/build）：<code>docker/Makefile</code> 用 5 个 stage 组织镜像构建。</strong>
+对第一次构建的人来说，最关心的是“一条命令能不能复现镜像”；上一张卡说的是开发时跑什么，这张卡换成“代码怎样变成镜像”，入口是 <code>docker/Makefile</code>。它从 <code>Dockerfile.multi</code> 里读 <code>BASE_IMAGE</code>（L2），用 <code>STAGE</code> 选择 <code>devel</code>、<code>tritondevel</code>、<code>tritonrelease</code>、<code>wheel</code>、<code>release</code> 五个构建阶段（L201-L210），并最终执行 <code>docker buildx build ... --file Dockerfile.multi</code>（L107-L134）。实际 Dockerfile 没有出现在抓取结果里，所以只能确认构建入口和阶段名，不能确认每一层装了哪些依赖；<code>IMAGE_WITH_TAG</code>（L36）和 <code>--tag</code>（L135）说明镜像名和 tag 是构建时的关键参数。</p>
+<p><strong>3（What builds and publishes）：<code>jenkins/BuildDockerImage.groovy</code> 定义 2 个镜像名。</strong>
+对使用镜像的人来说，关键是它最后会出现在哪个仓库；这张卡的新问题是“谁把构建结果送出去”，答案是 Jenkins（CI，自动构建和发布用的服务器）而不是 GitHub Actions。文件里 <code>IMAGE_NAME</code> 指向 Artifactory（内部制品仓库）的 <code>tensorrt-llm-staging</code>（L23），<code>NGC_IMAGE_NAME</code> 再给它加 <code>/ngc</code> 命名空间（L24），拉取镜像用 <code>ARTIFACTORY_IMAGE_PULL_SECRET</code>（L26）；<code>LLM_ARTIFACTS_PRIMARY</code> 只允许 <code>aws</code> 或 <code>urm</code>（L47），发布凭据由 <code>LLM_ARTIFACTS_CREDENTIALS_ID</code> 提供（L57）。这说明团队把“构建产物”和“镜像发布”分开管理，<code>IMAGE_NAME</code> 和 <code>NGC_IMAGE_NAME</code> 分别对应普通 staging 和 NGC 命名空间；GitHub Actions 的 <code>blossom-ci.yml</code> 只是 <code>/bot run</code> 的人工入口（L37-L53）。</p>
+<p><strong>4（What runs on a deploy）：没有 deploy script；最接近的是 <code>docker/Makefile</code> 的 2 种 push 模式。</strong>
+对要上线的人来说，最关心的是“新版本怎么推、旧版本怎么退”；这张卡问“部署时跑什么”，但这个 repo 没有 Terraform、Ansible、K8s Deployment 或 <code>deploy.sh</code>，所以它不负责把容器启动到服务器上。最接近的是 <code>%_push</code>：<code>PUSH_TO_STAGING=0</code> 时直接 <code>docker push</code>（L141-L145），<code>PUSH_TO_STAGING=1</code> 时先用 <code>rewrite_tag</code> 把 <code>/tensorrt-llm:</code> 改成 <code>/tensorrt-llm-staging:</code> 再推（L91-L93、L146-L151）。这暗示发布方式是“推镜像 tag”，不是“跑服务”；回滚也只能靠重新推旧 tag，文件里没有自动回滚逻辑。</p>
+<p><strong>5（What glues it together）：<code>docker/Makefile</code> 用 2 个 BuildKit secret 管凭据。</strong>
+对维护构建的人来说，最怕 token 泄漏；最后一张卡看“配置和密钥怎么粘住构建”，<code>docker/Makefile</code> 把敏感信息从普通 build arg 里拿出去。<code>GITHUB_CLONE_TOKEN</code> 用于 GitHub clone（L54-L58），<code>ARTIFACTORY_NETRC</code> 用于 Artifactory 认证（L59-L64），而 <code>GITHUB_MIRROR</code> 用来换下载源（L53）。前两个分别变成 <code>--secret id=github_clone_token</code> 和 <code>--secret id=artifactory_netrc</code>（L70-L71），并在 <code>docker buildx build</code> 时传入（L109-L110）。注释明确说 build-arg 的值会留在 <code>docker history</code> 里，所以团队选择 BuildKit secret（构建时临时注入、不写进镜像历史的密钥）；这说明团队把构建可复现和凭据安全当成基础设施的一部分。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>这个仓库没有常驻的 Web 服务，它最典型的&quot;部署&quot;是<strong>把一次提交变成用户能 <code>docker pull</code> 的镜像</strong>。下面走的是最常用的一条路径（PR 评论触发 → Jenkins 构建 → 暂存仓库 → 提升到 NGC 正式仓库），八跳从触发一直走到&quot;新版本可拉取、旧镜像失去名字&quot;。</p>
+<ul>
+<li>
+<p><strong>Hop 1（触发：一条 PR 评论）</strong>：对一个想改代码的人来说，这条评论是他启动整条发布链路的唯一入口。维护者在 PR 下评论 <code>/bot run --ok-to-test-commit &lt;40 位 sha&gt;</code>，GitHub 的 <code>issue_comment</code> 事件（&quot;有人新建了评论&quot;）唤醒 <code>Blossom-CI</code> workflow：<code>on: issue_comment: types: [created]</code>（<code>.github/workflows/blossom-ci.yml:40-42</code>），触及 <strong>CI</strong>。</p>
+</li>
+<li>
+<p><strong>Hop 2（鉴权：这句话算不算数）</strong>：上一跳只知道&quot;有人说了句话&quot;，这一跳才有新职责——判断这个人有没有资格占用构建集群。<code>Authorization</code> job 跑在自托管 runner <code>blossom</code> 上，<code>if:</code> 先匹配命令前缀（<code>/bot run</code>、<code>/bot skip --comment</code>、<code>/bot reuse-pipeline</code>、<code>/bot kill</code>），再用 <code>contains(fromJson('[&quot;2ez4bz&quot;, ...]'), github.actor)</code> 比对评论者白名单（<code>.github/workflows/blossom-ci.yml:53-60</code>）；通过后 step <code>Check if comment is issued by authorized person</code> 执行 <code>blossom-ci</code>，带 <code>OPERATION: 'AUTH'</code> 和 <code>REPO_KEY_DATA: ${{ secrets.BLOSSOM_KEY }}</code>，把解析出的 <code>repo</code> / <code>ref</code> / <code>args1..3</code> 作为 job output <code>args</code> 传给下游（<code>.github/workflows/blossom-ci.yml:56-57</code>），触及 <strong>CI</strong>。</p>
+</li>
+<li>
+<p><strong>Hop 3（交接：从 GitHub 换到 Jenkins）</strong>：从这里开始事情离开 GitHub，进入真正有机器的那一侧；这一跳的职责是把一段 JSON 翻译成构建集群里的一张工单。<code>Vulnerability-scan</code> job 用 <code>fromJson(needs.Authorization.outputs.args).repo</code> 和 <code>.ref</code> 检出代码，然后 step <code>Run blossom action</code> 调用 <code>NVIDIA/blossom-action@main</code>，把 <code>args1</code> / <code>args2</code> / <code>args3</code> 原样传下去；紧随其后的 <code>Job-trigger</code>（<code>name: Start ci job</code>）启动真正的 Jenkins 任务（<code>.github/workflows/blossom-ci.yml</code>，jobs <code>Vulnerability-scan</code> 与 <code>Job-trigger</code>），触及 <strong>deploy</strong>（调度）。</p>
+</li>
+<li>
+<p><strong>Hop 4（准备构建机：一个用完就扔的 Pod）</strong>：构建需要一个能随便折腾、坏了就丢的地方，所以这一跳向 Kubernetes（集群调度系统）申请一台一次性机器。<code>createKubernetesPodConfig(&quot;build&quot;, arch)</code> 在 <code>sw-tensorrt</code> namespace 里拼出 Pod：<code>nodeSelector</code> 要求 <code>nvidia.com/node_type: builder</code>，业务容器是特权模式的 docker-in-docker 镜像 <code>artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm:202608172149_docker_dind_mtu_helper</code>，<code>command: ['/usr/local/bin/dind-mtu']</code>、<code>args: ['start']</code>，并把 PVC <code>sw-tensorrt-pvc</code> 挂到 <code>/mnt/sw-tensorrt-pvc</code> 充当 ccache（编译缓存，让重复编译不必从头开始）（<code>jenkins/BuildDockerImage.groovy:160-230</code>），触及 <strong>what-runs</strong>。</p>
+</li>
+<li>
+<p><strong>Hop 5（构建镜像：把 commit 变成可运行的东西）</strong>：机器有了，这一跳才真正把代码变成镜像。<code>docker/Makefile</code> 的 <code>%_build</code> 先 <code>docker pull $(BASE_IMAGE):$(BASE_TAG)</code>（<code>docker/Makefile:96-98</code>），再跑 <code>docker buildx build --pull --load --file Dockerfile.multi --target $(STAGE) --build-arg GIT_COMMIT=$(git rev-parse HEAD) --secret id=github_clone_token,env=GITHUB_CLONE_TOKEN --tag $(IMAGE_WITH_TAG)</code>（<code>docker/Makefile:100-132</code>、secret 定义在 <code>:70-71</code>）：commit id 被烤进镜像所以产物可追溯，<code>--target</code> 决定只构建到 <code>devel</code> / <code>wheel</code> / <code>release</code> 哪一层，凭据走 BuildKit secret（构建期临时挂载，不会留在 <code>docker history</code> 里）。镜像内部装环境的三个脚本是：<code>install_ci.sh</code> 读 <code>/etc/os-release</code> 的 <code>ID=</code> 决定用 apt 还是 dnf（<code>docker/common/install_ci.sh:20-47</code>），<code>install_cmake.sh</code> 从 <code>$GITHUB_MIRROR</code> 或 github.com 取 <code>cmake-4.0.3-linux-$(uname -m)</code> 解到 <code>/usr/local</code> 并把 <code>export PATH=/usr/local/cmake/bin:$PATH</code> 追加到 <code>${ENV}</code>（<code>docker/common/install_cmake.sh:12-29</code>），<code>sh_env_wrapper.sh</code> 在 source 基础镜像的 shinit 时临时关掉 <code>set -x</code> 再恢复（<code>docker/common/sh_env_wrapper.sh:20-40</code>），触及 <strong>image</strong>。</p>
+</li>
+<li>
+<p><strong>Hop 6（推暂存仓库：产物先离开构建节点）</strong>：镜像躺在构建机上没人能用，这一跳把它搬到别的机器读得到的地方。<code>%_push</code> 在 <code>if [ $(PUSH_TO_STAGING) = 1 ]</code> 分支里先改名再推——<code>rewrite_tag</code> 就是 <code>sed &quot;s/\/tensorrt-llm:/\/tensorrt-llm-staging:/g&quot;</code>——然后 <code>docker push $(call rewrite_tag)</code>，这样一次普通构建<strong>不会覆盖</strong>正式名字下的镜像（<code>docker/Makefile:137-148</code>、<code>:91-94</code>），落点是 <code>artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm-staging</code>（<code>jenkins/BuildDockerImage.groovy:23</code>），触及 <strong>image</strong>（发布）。</p>
+</li>
+<li>
+<p><strong>Hop 7（提升到 NGC：同一批比特换个名字再发一遍）</strong>：暂存仓库里的东西用户还拉不到，这一跳的职责是改仓库、改 tag，而不是重新编译。<code>ngc-devel_%</code> 打开多架构构建 <code>DOCKER_BUILD_OPTS = --pull --builder=multi-builder --platform linux/arm64,linux/amd64</code>，目标仓库 <code>IMAGE_NAME = $(NGC_STAGING_REPO)</code>（即 <code>nvcr.io/nvstaging/tensorrt-llm</code>），<code>IMAGE_TAG = $(TRT_LLM_VERSION)</code>，而 <code>ngc-devel_push</code> 只把 <code>DOCKER_BUILD_ARGS</code> 补成 <code>--push</code>（<code>docker/Makefile:241-247</code>、<code>:73</code>）；<code>ngc-release_%</code> 再拿 <code>DEVEL_IMAGE = $(NGC_STAGING_REPO)/devel:$(TRT_LLM_VERSION)</code> 当作 <code>release</code> 阶段的底座——正式镜像<strong>基于暂存镜像的 tag</strong> 构建，源头只有一份（<code>docker/Makefile:252-255</code>），最终去向由 <code>NGC_REPO ?= nvcr.io/nvidia/tensorrt-llm</code> 和 <code>NGC_AUTO_REPO</code>（按 <code>NGC_USE_STAGING</code> 在暂存/正式间切换，默认 <code>0</code> 即正式）决定（<code>docker/Makefile:74-76</code>），触及 <strong>config</strong>。</p>
+</li>
+<li>
+<p><strong>Hop 8（新版本上线，旧镜像退场）</strong>：对用户来说最后一步只是 <code>docker pull nvcr.io/nvidia/tensorrt-llm:&lt;TRT_LLM_VERSION&gt;</code> 拿到一个新 digest（镜像摘要，唯一标识一份不可变内容）；对旧版本来说则是&quot;失去名字&quot;——没有 tag 指向它，registry 回收前它一直躺在那里，全程没有任何&quot;停容器&quot;的动作（<code>docker/Makefile:74-76</code>、<code>:241-244</code>）。同一轮 CI 还会把测试结果写回 commit status <code>blossom-ci</code>（<code>.github/workflows/l0-test.yml</code> 的 <code>Upload-Test</code> job 内 <code>Update commit status</code> 步骤），作为&quot;这个版本可以算好的&quot;的外部标记，触及 <strong>deploy</strong>。</p>
+</li>
+</ul>
+<p>这条 trace 里没有任何一步在&quot;停掉旧版本&quot;——因为部署单位是不可变的镜像摘要，&quot;下线&quot;退化成&quot;把一个 tag 移走&quot;，所以回滚只是重新指向旧 digest，代价极低，但也就没有健康检查那样的安全网。真正复杂的地方是信任被切成了三段：GitHub Actions 只做鉴权和排队，Jenkins + K8s 才握有构建权限，两个 registry 负责发布；跨边界流动的只有一小段 JSON（<code>args</code>）和 tag 名，镜像本身直到第 6 跳才第一次离开构建节点。<code>PUSH_TO_STAGING=1</code> 的改名逻辑说明作者刻意把&quot;构建&quot;和&quot;发布&quot;拆成两次写操作，代价是一次构建可能在推送成功后、提升前失败，留下一个没人引用的暂存镜像。</p>
+
+</body>
+</html>

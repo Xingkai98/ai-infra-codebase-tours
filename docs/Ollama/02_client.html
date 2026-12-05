@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: Client</h1>
+<p>你在终端里敲下：</p>
+<pre><code>ollama run llama3
+</code></pre>
+<p>屏幕上开始一个字一个字地冒出回答。可是，<strong>是谁把这句话送到服务器？又是谁把 token 一个接一个带回来？</strong></p>
+<p><code>ollama</code> CLI 并不自己加载模型，服务器也不会主动去读你的终端。两边中间必须有一个跑腿的人：它知道服务器地址，知道 REST API 的路径，知道请求体要 JSON 序列化，还知道响应不是一次性返回，而是一行一行流回来的。这个跑腿的人就是 <code>api.Client</code>。</p>
+<p>你可以把它想成快递员：客户把包裹交给它，它按协议填单、送到服务器；服务器如果有回执或分批包裹，它再按顺序带回来，交给等待的人。这一章就拆开这个快递员，看它如何封装 <code>Generate</code>、<code>Chat</code>、<code>Pull</code>、<code>Create</code> 这些方法。服务器地址从哪里来，第 1 章的 <a href="01_envconfig.html">envconfig</a> 已经讲清楚；这里只关心：<strong>拿到地址之后，Client 怎么把一次 HTTP 调用做稳、做薄、做成可复用的形状。</strong></p>
+<hr />
+<h2>2.1 Client 只有两个字段</h2>
+<p>先看 <code>api/client.go</code> 里 <code>Client</code> 的定义：</p>
+<pre><code class="language-go">type Client struct {
+	base *url.URL
+	http *http.Client
+}
+</code></pre>
+<p>就这两个字段（<code>api/client.go:38</code>）。<code>base</code> 是服务器根地址，<code>http</code> 是真正发请求的 HTTP 客户端。没有连接池管理，没有重试队列，没有中间件栈。它像一个只带地址簿和一辆车的快递员，不负责仓储，也不负责生产包裹。</p>
+<p>创建方式有两种。最常用的是 <code>ClientFromEnvironment</code>：</p>
+<pre><code class="language-go">func ClientFromEnvironment() (*Client, error) {
+	return &amp;Client{
+		base: envconfig.Host(),
+		http: http.DefaultClient,
+	}, nil
+}
+</code></pre>
+<p>关键在 <code>envconfig.Host()</code>（<code>api/client.go:74</code>）。它把 <code>OLLAMA_HOST</code> 解析成 <code>*url.URL</code>，默认是 <code>http://127.0.0.1:11434</code>。所以 CLI、测试、第三方 Go 程序只要调用这一个函数，就能和服务端对同一个地址达成一致。第 1 章已经解释过环境变量如何集中管理，这里不再重复。</p>
+<p>另一个入口是 <code>NewClient(base *url.URL, http *http.Client)</code>（<code>api/client.go:81</code>）。它允许你传入自定义地址和自定义 <code>http.Client</code>，测试里常用它来指向 <code>httptest.Server</code>，或者注入带超时、代理、TLS 配置的客户端。</p>
+<p>注意这里的选择：<code>ClientFromEnvironment</code> 直接用 <code>http.DefaultClient</code>。这意味着默认没有总超时，调用方必须靠 <code>context.Context</code> 控制生命周期。这个取舍后面会展开。</p>
+<hr />
+<h2>2.2 非流式请求：<code>do</code> 像寄一封挂号信</h2>
+<p>不是所有接口都需要流式返回。<code>List</code>、<code>Show</code>、<code>Delete</code>、<code>Version</code> 这类请求，服务器处理完一次性回一个 JSON 就够了。Client 用 <code>do</code> 处理它们（<code>api/client.go:96</code>）。</p>
+<p>把 <code>do</code> 的关键动作抽出来，大概是：</p>
+<pre><code class="language-go">data, err = json.Marshal(reqData)
+requestURL := c.base.JoinPath(path)
+request, err := http.NewRequestWithContext(ctx, method, requestURL.String(), reqBody)
+request.Header.Set(&quot;Content-Type&quot;, &quot;application/json&quot;)
+respObj, err := c.http.Do(request)
+respBody, err := io.ReadAll(respObj.Body)
+err = checkError(respObj, respBody)
+err = json.Unmarshal(respBody, respData)
+</code></pre>
+<p>对应到源码里的几个位置：</p>
+<ul>
+<li>请求体先 <code>json.Marshal</code>，再包成 <code>io.Reader</code>（<code>api/client.go:101</code>）；</li>
+<li>用 <code>c.base.JoinPath(path)</code> 拼出完整 URL（<code>api/client.go:116</code>）；</li>
+<li>用 <code>http.NewRequestWithContext</code> 把 <code>context.Context</code> 绑到请求上（<code>api/client.go:132</code>）；</li>
+<li>设置 <code>Content-Type</code>、<code>Accept</code>、<code>User-Agent</code> 三个头（<code>api/client.go:137</code>）；</li>
+<li>真正发送是 <code>c.http.Do</code>（<code>api/client.go:145</code>）；</li>
+<li>读完整个 body 后先 <code>checkError</code>，再反序列化（<code>api/client.go:156</code>）。</li>
+</ul>
+<p>这像寄挂号信：填单、贴邮票、投递、等回执。回执如果写着“查无此人”，你不能继续拆包裹，所以 <code>checkError</code> 必须在 <code>json.Unmarshal</code> 之前。</p>
+<p><code>checkError</code> 在 <code>api/client.go:43</code>。它的规则很直接：</p>
+<ol>
+<li>状态码小于 400，视为成功；</li>
+<li>401 单独处理，返回 <code>AuthorizationError</code>，因为云端模型可能需要登录链接；</li>
+<li>其他大于等于 400 的响应，尽量把 body 解析成 <code>StatusError</code>；</li>
+<li>如果 body 不是合法 JSON，就把整个 body 当成错误消息。</li>
+</ol>
+<p>这带来一个很实用的边界：服务器返回 HTML 错误页时，客户端不会只报一句“解析失败”，而是把 HTML 原文带回来，方便排查反向代理或网关问题。</p>
+<hr />
+<h2>2.3 流式请求：<code>stream</code> 像一路带回多个包裹</h2>
+<p><code>Generate</code>、<code>Chat</code>、<code>Pull</code>、<code>Push</code>、<code>Create</code> 都不能等服务器全部干完再返回。生成模型时，token 是一个一个产生的；拉取模型时，进度是一段一段更新的。如果客户端用 <code>io.ReadAll</code>，用户会盯着空屏幕等到天荒地老。</p>
+<p>所以 Client 有第二条路径：<code>stream</code>（<code>api/client.go:170</code>）。</p>
+<p>它和 <code>do</code> 最大的区别在响应头：<code>Accept</code> 被设置成 <code>application/x-ndjson</code>（<code>api/client.go:203</code>）。NDJSON 就是“一行一个 JSON 对象”。服务器每产生一个事件，就写一行 JSON、换行、刷出去；客户端按行读，每读一行就回调一次。</p>
+<p>核心循环可以压缩成：</p>
+<pre><code class="language-go">scanner := bufio.NewScanner(response.Body)
+scanBuf := make([]byte, 0, maxBufferSize)
+scanner.Buffer(scanBuf, maxBufferSize)
+for scanner.Scan() {
+	if err := fn(scanner.Bytes()); err != nil {
+		return err
+	}
+}
+</code></pre>
+<p>这几行在 <code>api/client.go:217</code> 到 <code>api/client.go:257</code>。<code>maxBufferSize</code> 是 8 MB（<code>api/client.go:168</code>），通过 <code>scanner.Buffer</code> 放宽了 <code>bufio.Scanner</code> 默认 64 KB 的行长度限制。为什么需要 8 MB？因为有些响应行可能包含较大的 JSON，比如带图片、日志或长工具调用参数。但 8 MB 也是硬边界：单行超过它，扫描器会报错，<code>stream</code> 会把错误返回给调用方。</p>
+<p><code>stream</code> 对错误的处理和 <code>do</code> 类似，但多了一层“流式错误对象”：</p>
+<pre><code class="language-go">var errorResponse struct {
+	Error     string `json:&quot;error,omitempty&quot;`
+	SigninURL string `json:&quot;signin_url,omitempty&quot;`
+}
+</code></pre>
+<p>它先把每一行尝试解析成这个结构（<code>api/client.go:222</code>）。如果状态码是 401，就返回 <code>AuthorizationError</code> 并带上 <code>SigninURL</code>（<code>api/client.go:239</code>）；如果状态码大于等于 400，就返回 <code>StatusError</code>；如果 JSON 里带 <code>error</code> 字段，就直接返回这个错误；只有都通过，才调用业务回调 <code>fn(bts)</code>。</p>
+<p>这里有一个很重要的行为：<strong>回调返回错误时，<code>stream</code> 会立刻停止读取并把这个错误向上返回</strong>（<code>api/client.go:257</code>）。这给了调用方“中途取消”的能力。比如 CLI 里用户按 Ctrl+C，或者进度条回调发现磁盘满了，就可以返回错误，让整个拉取停止。</p>
+<p>用快递 analogy 说：<code>do</code> 是等所有包裹到齐再签收；<code>stream</code> 是快递员每到一个包裹就敲门，你可以选择继续收，也可以说“别送了，退回去”。</p>
+<p>下面用一张时序图看一次流式生成：</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as CLI
+    participant L as Client
+    participant H as HTTP
+    participant S as Server
+    C->>L: Ask to run a model
+    L->>L: Build request body and URL
+    L->>H: Send POST to generate endpoint
+    H->>S: Deliver HTTP request
+    S-->>H: Return line delimited JSON stream
+    H-->>L: Read one line at a time
+    L->>L: Decode one JSON chunk
+    L-->>C: Invoke progress callback
+</pre>
+<p>这张图里，Client 不生产 token，也不理解模型；它只负责把 HTTP 流拆成一行一行 JSON，再翻译成 Go 的 <code>GenerateResponse</code> 或 <code>ChatResponse</code>，交给上层。</p>
+<hr />
+<h2>2.4 业务方法只是路由表</h2>
+<p>理解了 <code>do</code> 和 <code>stream</code>，再看 <code>Generate</code>、<code>Chat</code>、<code>Pull</code>、<code>Create</code> 就会非常轻松：它们几乎都只是“路由表 + 解码器”。</p>
+<p>以 <code>Chat</code> 为例：</p>
+<pre><code class="language-go">func (c *Client) Chat(ctx context.Context, req *ChatRequest, fn ChatResponseFunc) error {
+	return c.stream(ctx, http.MethodPost, &quot;/api/chat&quot;, req, func(bts []byte) error {
+		var resp ChatResponse
+		if err := json.Unmarshal(bts, &amp;resp); err != nil {
+			return err
+		}
+		return fn(resp)
+	})
+}
+</code></pre>
+<p>这段在 <code>api/client.go:293</code>。它只做三件事：</p>
+<ol>
+<li>告诉 <code>stream</code>：用 POST，打到 <code>/api/chat</code>；</li>
+<li>把请求体 <code>req</code> 交给 <code>stream</code> 序列化；</li>
+<li>每一行响应先反序列化成 <code>ChatResponse</code>，再交给调用方的 <code>fn</code>。</li>
+</ol>
+<p><code>Generate</code> 在 <code>api/client.go:275</code>，路径是 <code>/api/generate</code>，解码成 <code>GenerateResponse</code>。<code>Pull</code> 在 <code>api/client.go:310</code>，路径是 <code>/api/pull</code>，解码成 <code>ProgressResponse</code>。<code>Create</code> 在 <code>api/client.go:341</code>，路径是 <code>/api/create</code>，同样解码成 <code>ProgressResponse</code>。<code>Push</code> 在 <code>api/client.go:326</code> 附近，也是同一套模式。</p>
+<p>所以整个 Client 的分层非常清楚：</p>
+<table>
+<thead>
+<tr>
+<th>层</th>
+<th>职责</th>
+<th>代码位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>业务方法</td>
+<td>选 HTTP 方法、选路径、选响应类型</td>
+<td><code>api/client.go:275</code>、<code>api/client.go:293</code>、<code>api/client.go:310</code>、<code>api/client.go:341</code></td>
+</tr>
+<tr>
+<td><code>do</code></td>
+<td>一次性请求，读完整 body，反序列化</td>
+<td><code>api/client.go:96</code></td>
+</tr>
+<tr>
+<td><code>stream</code></td>
+<td>流式请求，按行扫描，逐条回调</td>
+<td><code>api/client.go:170</code></td>
+</tr>
+<tr>
+<td><code>checkError</code></td>
+<td>把 HTTP 状态码翻译成 Go 错误</td>
+<td><code>api/client.go:43</code></td>
+</tr>
+</tbody>
+</table>
+<p>这就像快递公司的面单系统：不同业务填不同地址、不同包裹类型，但运输、签收、退件流程是共用的。新增一个接口时，你通常只需要加一个很薄的方法，把路径和响应类型写清楚。</p>
+<hr />
+<h2>2.5 认证、取消与错误：快递员的签字和退件单</h2>
+<p>Client 还处理了两件容易被忽略、但在生产环境很关键的事：认证和取消。</p>
+<p>认证逻辑在 <code>do</code> 和 <code>stream</code> 里各有一份。触发条件是：</p>
+<pre><code class="language-go">if envconfig.UseAuth() || c.base.Hostname() == &quot;ollama.com&quot; {
+</code></pre>
+<p>对应 <code>api/client.go:119</code> 和 <code>api/client.go:184</code>。如果启用了 <code>OLLAMA_AUTH</code>，或者目标主机是 <code>ollama.com</code>，Client 会生成一个带时间戳的 challenge，调用 <code>auth.Sign</code> 签名，把 token 放进 <code>Authorization</code> 头，同时把 <code>ts</code> 放进查询参数。</p>
+<p>这不是普通的用户名密码登录，而是“请求级签名”：方法、路径、时间戳都参与签名。好处是每个请求都能独立校验，不依赖会话状态；代价是代理或网关如果重写了路径，签名可能对不上。这是边界，不是 bug。</p>
+<p>取消则完全依赖 <code>context.Context</code>。<code>http.NewRequestWithContext</code> 在 <code>api/client.go:132</code> 和 <code>api/client.go:198</code> 把 context 绑到请求上；<code>c.http.Do(request)</code> 在 context 取消时会返回错误。对于 <code>Pull</code> 这种可能跑几分钟甚至几小时的请求，调用方必须传一个可取消的 context，否则只能等网络自己断。</p>
+<p>错误处理方面，Client 的模型很薄：</p>
+<ul>
+<li>401 返回 <code>AuthorizationError</code>，云端场景可以拿 <code>SigninURL</code> 让用户登录；</li>
+<li>其他 4xx/5xx 返回 <code>StatusError</code>，里面带状态码和服务器消息；</li>
+<li>流式响应中如果 JSON 带 <code>error</code> 字段，直接返回该错误；</li>
+<li>回调返回的错误原样向上传播。</li>
+</ul>
+<p>这套模型的好处是简单、可预测；坏处是服务器无法返回结构化的错误码，客户端只能比较字符串或状态码。对于 Ollama 这种“CLI 和本地服务器强绑定”的场景，这个取舍是合理的；如果要做多租户 SaaS，通常需要更丰富的错误契约。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>第一，手写薄客户端，而不是生成式 SDK。</strong><br />
+<code>api.Client</code> 没有用 OpenAPI 生成器，也没有为每个端点建独立 transport。它只有 <code>do</code> 和 <code>stream</code> 两个原语，业务方法都是手写的小函数。这样做的好处是代码短、依赖少、调试直接；代价是新增端点时要手动保持路径和类型同步，容易出现“服务器加了字段，客户端没加”的漂移。对于 Ollama 这种 API 面相对稳定、客户端和服务端同仓库发布的项目，手写更划算。</p>
+<p><strong>第二，流式协议选 NDJSON，而不是 WebSocket 或 SSE。</strong><br />
+NDJSON 就是一行一个 JSON，普通 HTTP 响应就能承载，代理、负载均衡、curl 都容易处理。代价是它只能服务器单向推送，不能像 WebSocket 那样双向通信；而且依赖行边界，单行过大就会撞上 8 MB 的扫描上限（<code>api/client.go:168</code>）。对于 token 流和拉取进度，单向已经足够，所以这个选择很务实。</p>
+<p><strong>第三，<code>http.DefaultClient</code> 不设总超时，把控制权交给 context。</strong><br />
+这避免了“拉取大模型时被 30 秒超时误杀”的问题，但也意味着调用方如果忘了传 context，请求可能永久挂起。<code>do</code> 和 <code>stream</code> 都把 context 一路传进 <code>http.NewRequestWithContext</code>，这是正确的边界：库不替调用方决定生命周期，调用方必须自己负责取消。</p>
+<p><strong>第四，回调是同步的，天然形成背压。</strong><br />
+<code>stream</code> 在 <code>fn(bts)</code> 返回之前不会继续读下一行（<code>api/client.go:257</code>）。如果回调很慢，TCP 接收窗口会逐渐填满，服务器写入也会变慢。这是一种简单的背压机制，不需要额外队列；但如果回调里做阻塞 I/O，整个流就会被拖住。高并发场景下，调用方应该让回调尽快返回，把重活丢到自己的队列里。</p>
+<p><strong>第五，错误模型只有两层：<code>StatusError</code> 和 <code>AuthorizationError</code>。</strong><br />
+这让客户端很小，但也牺牲了机器可读的错误分类。上层如果想区分“模型不存在”“磁盘已满”“权限不足”，只能看状态码和字符串。对于本地 CLI 足够；对于平台化产品，这是需要扩展的地方。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>问题一：为什么 Client 要分成 <code>do</code> 和 <code>stream</code> 两条路径？</strong></p>
+<p>答题骨架：<code>do</code> 适合一次性 JSON 响应，先 <code>io.ReadAll</code> 再统一反序列化；<code>stream</code> 适合 NDJSON，用 <code>bufio.Scanner</code> 按行读、逐条回调。两条路径共享 URL 拼接、认证、错误检查，但响应消费方式不同。边界是：<code>stream</code> 有 8 MB 单行上限，且回调阻塞会形成背压；<code>do</code> 不能用于 token 流。常见错误回答是“<code>stream</code> 只是把 <code>do</code> 的 body 分块读”，忽略了 NDJSON 的行边界和逐条解码语义。</p>
+<p><strong>问题二：<code>stream</code> 为什么先解析 <code>errorResponse</code>，而不是直接解析业务响应？</strong></p>
+<p>答题骨架：流式响应可能在任意一行返回错误，尤其在 401 或 5xx 时，body 不是业务 JSON。先解析 <code>{error, signin_url}</code> 可以统一处理错误、登录跳转和状态码。只有没有错误时才调用业务回调。边界是：如果业务响应本身也带 <code>error</code> 字段，会被当成错误；这是协议约定，不是通用解析器。常见坑是直接 <code>json.Unmarshal</code> 成 <code>ChatResponse</code>，结果错误行被解析成空结构，用户只看到“没有输出”。</p>
+<p><strong>问题三：为什么每个业务方法都重复写 <code>json.Unmarshal</code>，不抽一个泛型函数？</strong></p>
+<p>答题骨架：Go 的泛型可以抽，但当前写法把“路径、HTTP 方法、响应类型”放在同一个地方，可读性强，新增端点时改动局部。重复的代码只有几行，抽象反而会增加类型参数和回调签名的复杂度。边界是：端点非常多、响应类型高度相似时，泛型或代码生成更划算。常见错误回答是“重复代码一定坏”，忽略了这个项目更看重薄和直观。</p>
+<p><strong>问题四：Client 没有重试和超时，调用方要注意什么？</strong></p>
+<p>答题骨架：<code>ClientFromEnvironment</code> 使用 <code>http.DefaultClient</code>（<code>api/client.go:74</code>），没有总超时；取消和截止时间完全靠传入的 <code>context.Context</code>。调用方应该为长请求设置合理的 deadline，为可取消操作传入可取消 context。边界是：<code>Pull</code> 这类长任务不能设太短的超时；重试需要调用方自己判断错误是否可重试。常见坑是直接用 <code>context.Background()</code>，导致网络挂起时永久阻塞。</p>
+<p><strong>问题五：如果新增一个 <code>/api/foo</code> 端点，应该改哪里？</strong></p>
+<p>答题骨架：在 <code>api/client.go</code> 加一个薄方法，选择 <code>do</code> 或 <code>stream</code>，写清 HTTP 方法、路径和响应类型；如果是流式，定义回调类型并解码每一行。请求和响应结构体放在 <code>api/types.go</code>。边界是：如果端点需要特殊认证或非 JSON body，可能要绕过现有原语。常见错误是直接在业务层手写 <code>http.NewRequest</code>，绕开统一的错误处理和认证逻辑。</p>
+<hr />
+<p>现在你已经知道，Client 像一个快递员：它不生产包裹，也不理解包裹里装的是什么，但它知道地址、协议、签字和退件规则。<code>Generate</code> 和 <code>Chat</code> 把模型的 token 一车一车带回来，<code>Pull</code> 和 <code>Create</code> 把进度一单一单交给你。</p>
+<p>可快递员送去的 <code>ChatRequest</code> 里到底装了什么？为什么 <code>Messages</code> 可以是多轮对话，<code>Tools</code> 又怎样影响模型输出？下一章我们拆开这个包裹，进入 <a href="03_chatrequest.html">ChatRequest</a>。</p>
+<nav class="bottom"><span><a href="01_envconfig.html">← envconfig</a></span><span><a href="03_chatrequest.html">ChatRequest →</a></span></nav>
+</body>
+</html>

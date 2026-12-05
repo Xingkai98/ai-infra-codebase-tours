@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — Ollama</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（mlxrunner/speculate_batch_test.go, mlxrunner/speculate_depth_test.go, mlxrunner/speculate_probe_test.go, mlxrunner/tokenizer/tokenizer_benchmark_test.go, mlxrunner/tokenizer/tokenizer_reference_benchmark_test.go, app/ui/app/vitest.config.ts, app/ui/app/vitest.shims.d.ts, anthropic/anthropic_test.go…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<pre><code class="language-json">{
+  &quot;runner&quot;: &quot;后端与 CLI/API 用 Go 标准 testing（go test）；前端用 Vitest。Go 测试与源码同目录（例如 anthropic/anthropic_test.go、api/client_test.go、cmd/*_test.go、mlxrunner/*_test.go），不是集中式 tests/ 树；UI 测试配置在 app/ui/app/vitest.config.ts。选 Go 内置框架是为了零额外依赖并和 go test/benchmark 一体；选 Vitest 是为了复用 Vite 配置和 alias。&quot;,
+  &quot;test_data&quot;: &quot;小用例用表驱动内联字面量；复杂对象用 helper 工厂/构造器（如 newTestTokenizer、mtpTestRunner、probeTestRunner、newMTPTestCaches、ccRequest、testPropsMap、newCloudSuggestServer），tokenizer benchmark 还读取 testdata/mini_llama.json。这样小例子直观，复杂 fixture 可复用。&quot;,
+  &quot;browser_driver&quot;: &quot;Vitest browser mode + @vitest/browser/providers/playwright，指定 chromium、headless；只匹配 src/**/*.browser.test.tsx，并由 vitest.shims.d.ts 引入 Playwright provider 类型。用于需要真实浏览器行为的 UI 测试。&quot;,
+  &quot;network_stubbing&quot;: &quot;Go 侧用 net/http/httptest 起本地 mock server，配合自定义 roundTripFunc 和 OLLAMA_HOST 环境变量（如 cmd/cloud_suggest_test.go、cmd/decide_test.go、api/client_test.go），避免测试打到真实服务；前端片段里未看到网络 stub 库。&quot;,
+  &quot;assertions&quot;: &quot;以标准 testing 的 t.Fatalf/t.Errorf 和 slices.Equal 为主；部分包用 google/go-cmp 的 cmp.Diff 做结构化 diff，用 stretchr/testify 的 require/assert 做更简洁的断言。&quot;,
+  &quot;lifecycle&quot;: [
+    &quot;go test 发现 *_test.go 并编译测试包&quot;,
+    &quot;运行 TestXxx；表驱动用例通过 t.Run 起子测试&quot;,
+    &quot;测试体或 helper 构建 fixture（tokenizer、cache、httptest server、mock client 等）&quot;,
+    &quot;执行被测代码并用 t.Fatal/require/assert/cmp.Diff 断言&quot;,
+    &quot;通过 defer 或 t.Cleanup 释放 cache、sampler、mock server 等资源&quot;,
+    &quot;输出 PASS/FAIL 与 benchmark 的 allocs/bytes 报告&quot;,
+    &quot;前端：Vitest 读取 app/ui/app/vitest.config.ts，合并 Vite 配置和 alias；非 browser 模式跑 node 环境，browser 模式启动 Playwright Chromium 执行 src/**/*.browser.test.tsx，再输出报告&quot;
+  ],
+  &quot;shared_setup&quot;: &quot;未发现所有测试共用的单一 setup 文件；共享 setup 主要在各包 *_test.go 的 helper 与包装器里：mlxrunner 用 mlxtest.Run（来自 mlx/mlxtest）统一进入 MLX 测试上下文，cmd 包用 setCmdTestHome、stubCloudSuggest、captureOutput 等 helper，API 测试用 roundTripFunc/testIntPtr 等；前端共享配置集中在 app/ui/app/vitest.config.ts。&quot;
+}
+</code></pre>
+<h2>2. Map what's tested, and what isn't</h2>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;cmd&quot;,
+      &quot;test&quot;: &quot;cmd&quot;,
+      &quot;count&quot;: 53,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;api&quot;,
+      &quot;test&quot;: &quot;api&quot;,
+      &quot;count&quot;: 23,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;mlxrunner&quot;,
+      &quot;test&quot;: &quot;mlxrunner&quot;,
+      &quot;count&quot;: 21,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;anthropic&quot;,
+      &quot;test&quot;: &quot;anthropic&quot;,
+      &quot;count&quot;: 19,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;mlxrunner/tokenizer&quot;,
+      &quot;test&quot;: &quot;mlxrunner/tokenizer&quot;,
+      &quot;count&quot;: 6,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;app/ui/app&quot;,
+      &quot;tests&quot;: &quot;Vitest 配置定义 UI 测试入口：node 环境跑普通测试，browser mode 用 Playwright/Chromium 跑 *.browser.test.tsx；抓取内容里只有测试入口配置，没有具体测试用例。&quot;
+    }
+  ],
+  &quot;untested&quot;: []
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<p>[
+{
+&quot;idiom&quot;: &quot;unit/table-driven&quot;,
+&quot;location&quot;: &quot;anthropic/anthropic_test.go:64&quot;,
+&quot;code&quot;: &quot;func TestUsageCacheReadJSON(t *testing.T) {\n\ttests := []struct {\n\t\tname  string\n\t\tcount *int\n\t\twant  string\n\t}{\n\t\t{name: &quot;unreported&quot;, want: <code>{\&quot;input_tokens\&quot;:10,\&quot;output_tokens\&quot;:2}</code>},\n\t\t{name: &quot;zero&quot;, count: testIntPtr(0), want: <code>{\&quot;input_tokens\&quot;:10,\&quot;cache_read_input_tokens\&quot;:0,\&quot;output_tokens\&quot;:2}</code>},\n\t\t{name: &quot;positive&quot;, count: testIntPtr(4), want: <code>{\&quot;input_tokens\&quot;:6,\&quot;cache_read_input_tokens\&quot;:4,\&quot;output_tokens\&quot;:2}</code>},\n\t}\n\n\tfor _, tt := range tests {\n\t\tt.Run(tt.name, func(t *testing.T) {\n\t\t\tdata, err := json.Marshal(UsageFromMetrics(api.Metrics{\n\t\t\t\tPromptEvalCount:       10,\n\t\t\t\tPromptEvalCachedCount: tt.count,\n\t\t\t\tEvalCount:             2,\n\t\t\t}))\n\t\t\tif err != nil {\n\t\t\t\tt.Fatal(err)\n\t\t\t}\n\t\t\tif got := string(data); got != tt.want {\n\t\t\t\tt.Errorf(&quot;json = %s, want %s&quot;, got, tt.want)\n\t\t\t}\n\t\t})\n\t}\n}&quot;,
+&quot;orientation&quot;: &quot;这张表把“未上报、零、正数”三种缓存读取情况放进同一张表，逐项序列化成 JSON；它断言输出字段的出现与省略完全符合客户端约定。&quot;
+},
+{
+&quot;idiom&quot;: &quot;custom MLX harness&quot;,
+&quot;location&quot;: &quot;mlxrunner/speculate_batch_test.go:72&quot;,
+&quot;code&quot;: &quot;func TestAcceptDraftBatchRejectsMismatchedLengths(t *testing.T) {\n\tmlxtest.Run(t, func(t *mlxtest.T) {\n\t\tm := &amp;schedulingModel{}\n\t\tr := &amp;Runner{Model: m}\n\t\trounds := make([]draftRound, 2)\n\t\tpositions := []int{0, 0}\n\t\tfor i := range rounds {\n\t\t\tcs := m.NewCaches()\n\t\t\tdefer cs[0].Free()\n\t\t\trounds[i] = draftRound{\n\t\t\t\ts: &amp;speculationSession{spec: &amp;speculation{r: r, slotID: i, targets: cs}}, position: &amp;positions[i],\n\t\t\t\tcurrent:    sample.Result{Token: mlx.FromValues([]int32{1}, 1)},\n\t\t\t\tcandidates: &amp;draftCandidates{tokens: mlx.Zeros(mlx.DTypeInt32, 1, i+1)},\n\t\t\t}\n\t\t}\n\t\tfor i, out := range r.acceptDrafts(rounds) {\n\t\t\tif out.err == nil || positions[i] != 0 || rounds[i].s.spec.targets[0].Offset() != 0 {\n\t\t\t\tt.Fatalf(&quot;row %d: error %v position %d&quot;, i, out.err, positions[i])\n\t\t\t}\n\t\t}\n\t\tif len(m.batches) != 0 {\n\t\t\tt.Fatalf(&quot;incompatible rows reached forward: %v&quot;, m.batches)\n\t\t}\n\t})\n}&quot;,
+&quot;orientation&quot;: &quot;它先构造两行草稿验证任务，再让 acceptDrafts 处理长度不一致的输入；断言每行都报错、位置和缓存偏移不变，而且不兼容的行不会进入模型前向计算。&quot;
+},
+{
+&quot;idiom&quot;: &quot;HTTP integration&quot;,
+&quot;location&quot;: &quot;cmd/speech_test.go:78&quot;,
+&quot;code&quot;: &quot;func TestSynthesize(t *testing.T) {\n\tsrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {\n\t\tvar req struct{ Input, Voice string }\n\t\tif r.URL.Path != &quot;/v1/audio/speech&quot; || json.NewDecoder(r.Body).Decode(&amp;req) != nil || req.Input == &quot;&quot; || req.Voice != &quot;Toby&quot; {\n\t\t\tw.WriteHeader(http.StatusBadRequest)\n\t\t\tw.Write([]byte(<code>{\&quot;error\&quot;:{\&quot;message\&quot;:\&quot;input is required\&quot;}}</code>))\n\t\t\treturn\n\t\t}\n\t\twav := make([]byte, 48)\n\t\tbinary.LittleEndian.PutUint32(wav[4:], 0xffffffff)\n\t\tbinary.LittleEndian.PutUint32(wav[40:], 0xffffffff)\n\t\tcopy(wav[44:], []byte{1, 0, 2, 0})\n\t\tw.Write(wav)\n\t}))\n\tdefer srv.Close()\n\tt.Setenv(&quot;OLLAMA_HOST&quot;, srv.URL)\n\n\twav, err := synthesize(t.Context(), &quot;phonon&quot;, &quot;Toby&quot;, &quot;hello&quot;)\n\tif err != nil || binary.LittleEndian.Uint32(wav[4:]) != 40 || binary.LittleEndian.Uint32(wav[40:]) != 4 {\n\t\tt.Fatalf(&quot;WAV lengths not recorded: %x, %v&quot;, wav, err)\n\t}\n\tif _, err := synthesize(t.Context(), &quot;phonon&quot;, &quot;Toby&quot;, &quot;&quot;); err == nil || err.Error() != &quot;input is required&quot; {\n\t\tt.Fatalf(&quot;server error lost: %v&quot;, err)\n\t}\n}&quot;,
+&quot;orientation&quot;: &quot;测试启动一个本地 HTTP 服务器模拟语音接口，把 OLLAMA_HOST 指向它后调用 synthesize；既断言成功时 WAV 长度字段被修正，也断言服务端错误原样传回。&quot;
+},
+{
+&quot;idiom&quot;: &quot;CLI end-to-end&quot;,
+&quot;location&quot;: &quot;cmd/cloud_suggest_test.go:219&quot;,
+&quot;code&quot;: &quot;func TestPullHandler_CloudSuggestionAccepted(t *testing.T) {\n\tserver := newCloudSuggestServer(t)\n\tprompts := stubCloudSuggest(t, true, func(string) (bool, error) { return true, nil })\n\n\tif err := PullHandler(newPullTestCmd(t), []string{&quot;some-model&quot;}); err != nil {\n\t\tt.Fatalf(&quot;PullHandler returned error: %v&quot;, err)\n\t}\n\n\tif want := []string{&quot;some-model&quot;, &quot;some-model:cloud&quot;}; !slices.Equal(server.pullModels, want) {\n\t\tt.Fatalf(&quot;pulled models = %v, want %v&quot;, server.pullModels, want)\n\t}\n\tif len(*prompts) != 1 || !strings.Contains((*prompts)[0], <code>\&quot;some-model:cloud\&quot;</code>) {\n\t\tt.Fatalf(&quot;prompts = %v, want one prompt mentioning some-model:cloud&quot;, *prompts)\n\t}\n}&quot;,
+&quot;orientation&quot;: &quot;它用假服务器和可替换的确认函数跑 PullHandler，模拟用户同意拉取云端替身模型；断言命令会先拉原模型、再拉 :cloud 模型，并只弹一次确认。&quot;
+},
+{
+&quot;idiom&quot;: &quot;factory&quot;,
+&quot;location&quot;: &quot;anthropic/deferred_tools_test.go:21&quot;,
+&quot;code&quot;: &quot;func ccRequest(t *testing.T, tools, messages string) MessagesRequest {\n\tt.Helper()\n\tvar req MessagesRequest\n\tbody := <code>{\&quot;model\&quot;:\&quot;glm-5.3:cloud\&quot;,\&quot;max_tokens\&quot;:1024,\&quot;stream\&quot;:true,\&quot;tools\&quot;:[</code> + tools + <code>],\&quot;messages\&quot;:[</code> + messages + <code>]}</code>\n\tif err := json.Unmarshal([]byte(body), &amp;req); err != nil {\n\t\tt.Fatalf(&quot;unmarshal request: %v&quot;, err)\n\t}\n\treturn req\n}&quot;,
+&quot;orientation&quot;: &quot;这个 helper 把散落的 tools/messages JSON 片段拼成完整的 MessagesRequest；它让每个测试只写自己关心的请求片段，而不重复完整请求外壳。&quot;
+},
+{
+&quot;idiom&quot;: &quot;shared-setup&quot;,
+&quot;location&quot;: &quot;cmd/cloud_suggest_test.go:62&quot;,
+&quot;code&quot;: &quot;func stubCloudSuggest(t *testing.T, interactive bool, confirm func(prompt string) (bool, error)) <em>[]string {\n\tt.Helper()\n\n\toldTTY, oldConfirm := isInteractiveTerminal, confirmCloudSuggestion\n\tt.Cleanup(func() {\n\t\tisInteractiveTerminal, confirmCloudSuggestion = oldTTY, oldConfirm\n\t})\n\n\tisInteractiveTerminal = func() bool { return interactive }\n\n\tprompts := &amp;[]string{}\n\tconfirmCloudSuggestion = func(prompt string) (bool, error) {\n\t\t</em>prompts = append(*prompts, prompt)\n\t\tif confirm == nil {\n\t\t\tt.Errorf(&quot;unexpected cloud suggestion prompt: %q&quot;, prompt)\n\t\t\treturn false, nil\n\t\t}\n\t\treturn confirm(prompt)\n\t}\n\treturn prompts\n}&quot;,
+&quot;orientation&quot;: &quot;这个 setup helper 在测试期间替换两个全局钩子，并用 t.Cleanup 保证恢复；它返回收集到的提示语，让测试可以检查交互行为而不碰真实终端。&quot;
+},
+{
+&quot;idiom&quot;: &quot;benchmark&quot;,
+&quot;location&quot;: &quot;mlxrunner/tokenizer/tokenizer_benchmark_test.go:183&quot;,
+&quot;code&quot;: &quot;func BenchmarkTokenizerEncodeSentencePiece(b *testing.B) {\n\ttok := benchmarkLoadFromBytes(b, []byte(benchmarkSentencePieceJSON))\n\ttext := strings.Repeat(&quot;hello world\n&quot;, 64)\n\n\tb.ReportAllocs()\n\tb.SetBytes(int64(len(text)))\n\tb.ResetTimer()\n\n\tfor range b.N {\n\t\tbenchmarkSinkIDs = tok.Encode(text, false)\n\t}\n}&quot;,
+&quot;orientation&quot;: &quot;基准测试加载 SentencePiece 词表，对同一段文本反复 Encode，并报告分配次数和吞吐；它用 b.N 让 Go 的基准框架自动决定循环次数。&quot;
+}
+]</p>
+
+</body>
+</html>

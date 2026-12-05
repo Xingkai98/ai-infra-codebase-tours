@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — DeepInfer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — DeepInfer</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（deepinfer/model_executor/layers/tilelang_ops/asc/kv_quant.py, deepinfer/model_executor/layers/tilelang_ops/asc/load_paged_kv_cache.py, deepinfer/model_executor/layers/tilelang_ops/asc/store_kv_cache.py, deepinfer/model_executor/layers/tilelang_ops/cuda/load_paged_kv_cache.py, deepinfer/model_executor/layers/tilelang_ops/cuda/store_kv_cache.py, deepinfer/model_executor/layers/tilelang_ops/load_paged_kv_cache.py, deepinfer/model_executor/layers/tilelang_ops/store_kv_cache.py, deepinfer/model_config_loader.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<blockquote>
+<p>产品视角：用户给一段文本，系统先切成 token，Transformer 读上下文并预测下一个 token，采样器反复选 token，最后再把 token 变回文本。下面只画这条主线；分页 KV cache、量化、索引搬运是让长上下文跑得快的“传菜带”。</p>
+</blockquote>
+<p>记法：<code>Q=total_q</code>，<code>K=total_k</code>，<code>V=vocab_size</code>，<code>B=block_size</code>，<code>P=num_blocks</code>，<code>H=num_heads</code>，<code>D=head_dim</code>，<code>S=num_segments</code>。<br />
+代码里的最终产物是 <code>SamplerOutput</code> 里的 token id / logprob，不是人类可读文本。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Input loading：请求文本进入系统</td>
+<td><code>prompt bytes → input_ids [Q] int32 + positions [Q] int32</code></td>
+<td>GLUE</td>
+<td>文本先由外部 tokenizer 变成 token id；本切片没有 tokenizer 源码，入口从 <code>InputMetadata</code> / <code>SamplerInputs</code> 开始。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Preprocessing：批处理、分页 KV cache 准备</td>
+<td><code>token ids [Q] + slot_mapping [n] int32 + load_segments [S,4] int32 → InputMetadata + paged KV cache [P,B,1,288/528] uint8 + kv_index [Q,topk] int32</code></td>
+<td>GLUE</td>
+<td>把 FP8/FP4 量化、scale 和分页搬运写成 TileLang kernel；main cache 用每 token `[data</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Encoder / model body：自回归 Transformer 的注意力切片</td>
+<td><code>q [Q,H,D] bf16 + KV（prefill: [K,1,D] bf16；decode: paged cache [P,B,1,288/528] uint8）+ kv_index [Q,topk] int32 → attn_out [Q,H,D_v] bf16</code></td>
+<td>THE NEURAL NET</td>
+<td>用稀疏 MLA / FlashMLA，V4.1 直接读 paged FP8/FP4 KV cache；不是 dense attention，也不是先反量化成完整 bf16 cache。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Decoder / head：LM head 产出 logits</td>
+<td><code>hidden_states [Q,hidden] bf16 → logits [Q,V] fp32</code></td>
+<td>THE NEURAL NET</td>
+<td><code>get_logits</code> 用 <code>bf16_gemm_nt</code> 算全词表 logits；可选 <code>force_topk</code> 只保留 top-k 空间，减少采样计算。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Decoding strategy：采样循环与投机验证</td>
+<td><code>logits [Q,V] fp32 + temperature/top_p/top_k/seeds → sampled_token_ids [Q] int32（+ logprobs / accept 结果）</code></td>
+<td>GLUE</td>
+<td><code>fused_sample</code> 做 temperature、top-k/top-p、log-softmax 和采样；MTP 投机 token 走接受/拒绝规则，拒绝时按 residual probability 重采样，而不是 beam search。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Tokenizer / label map：token id 映射回文本</td>
+<td><code>sampled_token_ids [Q] int32 → text bytes</code></td>
+<td>GLUE（缺失）</td>
+<td>本切片没有 detokenizer；<code>SamplerOutput</code> 只交 token id，可读文本映射在仓库外或未给出，因此这里明确标为缺失。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>旁路，不计入输入流</strong>：<code>model_config_loader.load_model_config</code> 读 HF <code>config.json</code>；<code>model_loader.get_model</code> / <code>load_hf_checkpoint</code> 在 meta 设备建模型并加载权重，<code>checkpoint_load_watchdog</code> 管加载超时。权重是侧边装载的 checkpoint，不是用户输入经过的一站。</p>
+<p><strong>KV cache 管道说明</strong>：<code>store_kv_cache_tl</code>、<code>load_paged_kv_cache_tl</code>、<code>kv_quant.py</code>、<code>get_kv_index.py</code>、<code>kv_index_cat.py</code> 支撑第 2–3 行；布局定义在 <code>cache_common.py</code> 的 <code>V41_FORMAT</code>（FP8，528 B/token）和 <code>V41_FP4_FORMAT</code>（FP4，288 B/token）。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p>下面按槽位卡片写；源码里没有完整 tokenizer，也没有完整 Transformer 层，我按能读到的阶段落卡并标出缺席槽位。</p>
+<p><strong>Card 1（输入加载）：<code>deepinfer/model_executor/layers/tilelang_ops/asc/load_paged_kv_cache.py</code> 用 <code>load_segments</code> 把分页 KV cache 拉成连续 token 行，<code>-1</code> 页补零。</strong>
+用户看不到这一步，但模型每读一段历史 KV，都是它把“书架上的一页”取下来。输入是 <code>[num_segments,4] int32</code>，每行 <code>[src_block_id, src_begin, src_end, dst_offset]</code>；<code>src_block_id == -1</code> 写零，输出是 <code>[total_k, output_dim]</code> 的 BF16 或量化值/scale。Ascend 分支限制 <code>index_batch_size in (1,4)</code>，且只有 index cache 且 <code>block_size in (32,64)</code> 才允许 4；CUDA 分支用 <code>token_tile=min(block_size,8/32)</code> 控制每次搬多少 token。Python wrapper 在 NPU 上对 <code>total_k &gt;= 16384</code> 且 mostly full pages 启用 <code>index_batch_size=4</code>。文件指针：<code>asc/load_paged_kv_cache.py:L25-L39</code>（断言）、<code>L73-L80</code>（strides）、<code>cuda/load_paged_kv_cache.py:L24-L33</code>、<code>load_paged_kv_cache.py:L89-L94</code>。</p>
+<p><strong>Card 2（预处理）：<code>.../asc/kv_quant.py</code> 与 <code>.../asc/store_kv_cache.py</code> 把 BF16 KV 量化成 FP8/FP4，主缓存一行同时写 value 和 scale。</strong>
+上一张卡只把 KV 页搬到连续内存，这张卡再把它们压成更省空间的低比特表示：输入 <code>kv [n, layout.num_elements] bf16</code> 和 <code>slot_mapping [n] int32</code>，输出 <code>cache [num_blocks, block_size, 1, bytes_per_token] uint8</code>，<code>slot == -1</code> 的 token 直接跳过。V41 的 FP8 格式是 512 个元素、每 32 个共享一个 <code>ue8m0</code> scale，约 528 B/token；FP4 格式是 512 个元素、每 16 个共享一个 <code>e4m3</code> scale，约 288 B/token，定义在 <code>cache_common.py:L101-L120</code>。<code>make_kv_quant_impl</code> 只接受 <code>group_size in (16,32)</code> 和 <code>sf_format in (&quot;ue8m0&quot;,&quot;e4m3&quot;)</code>，且 FP4+e4m3 必须 group16（<code>asc/kv_quant.py:L100-L103</code>）；<code>quantize_value</code> 在 L153-L174 做乘 inverse、饱和和 FP4 sticky-bit 打包。<code>store_kv_cache</code> 会按 <code>tokens_per_tile</code>、<code>rows_per_step</code> 和 UB 容量选 tile，主缓存 records 连续写 <code>[data | scale]</code>，index cache 仍按页内 data/SF 分区（<code>asc/store_kv_cache.py:L52-L122</code>）。这些格式常量不是训练权重，但 attention 读 cache 时必须和写入时完全一致，改错不会报错，只会读出一堆“看起来像数”的噪声。</p>
+<p><strong>Card 3（编码器）：<code>.../layers/attention_backend.py</code> 直接依赖 <code>flash_mla</code> 的稀疏 MLA，头数只接受 64 或 128。</strong>
+KV 已经就位，接下来这张卡才真正做注意力计算，把 query 和历史 KV 压成上下文摘要。输入 <code>query [total_q, num_heads_q, head_dim]</code> 和 <code>kv_a_with_mqa [total_k, 1, head_dim]</code>，输出 <code>[total_q, num_heads_q, head_dim_v]</code> 和 <code>lse [total_q, num_heads_q]</code>。如果头数不在 <code>FLASH_MLA_HEAD_CHOICES=(64,128)</code>，<code>_pad_attention_heads</code> 会补零到下一个允许值，算完再切回原头数（L5-L19）。prefill 走 <code>prefill_attn_varlen_sparse</code>（L20-L53），decode 走 <code>decode_mla_mqa_sparse</code>（L54-L130），都吃稀疏 <code>indices</code> 和调用方传入的 <code>softmax_scale</code>。源码里能看到的编码器只是 attention 后端，不包含完整 Transformer 层；所以这张卡只负责“读哪些 KV、怎么加权求和”，不负责生成下一层 hidden state。</p>
+<p><strong>Card 4（解码器/输出头）：<code>sampler_utils.py</code> 用一次 BF16 GEMM 把 hidden states 投成词表 logits，<code>_PROMPT_LOGPROB_CHUNK_SIZE=8192</code> 控制分块。</strong>
+注意力给出上下文向量后，输出头把它变成词表里每个 token 的分数。输入 <code>hidden_states [total_q, hidden_size]</code> 和 <code>embedding [vocab_size, hidden_size]</code>，输出 <code>logits [total_q, vocab_size]</code> float32；<code>get_logits</code> L21-L29 用 <code>bf16_gemm_nt</code> 做 GEMM，并断言最后一维等于 <code>vocab_size</code>。<code>compute_prompt_logprobs</code> L85-L117 按 8192 行一块算，避免一次把整个 prompt 的 logits 都留在显存里。这张卡只产出打分，不决定采样；真正的 token 选择在后面的解码策略卡。</p>
+<p><strong>缺席槽位（Card 5，tokenizer/label map）：源码里没有 tokenizer 实现。</strong> 词表契约只以 <code>vocab_size</code> 和 <code>embedding</code> 矩阵出现在 <code>sampler.py:L74-L90</code> 与 <code>sampler_utils.py:L21-L29</code>；也就是说这条 pipeline 假设上游已经给 token id，字节到 id 的转换不在本次源码里。</p>
+<p><strong>Card 6（检查点）：<code>model_loader.py</code> 从 HF 目录加载权重，30 分钟 watchdog 超时直接 <code>os.abort()</code>。</strong>
+在跑这些计算之前，权重必须先从磁盘进到设备；这是横切前置条件，不参与 tensor 形状变换。用户给的是 HF 模型目录：<code>load_model_config</code> 读 <code>config.json</code> 并要求存在 <code>vl_aligner</code>（<code>model_config_loader.py:L9-L20</code>），<code>get_model</code> 在 <code>torch.device(&quot;cuda&quot;)</code> 下构建并断言所有参数都在 CUDA（<code>model_loader.py:L72-L88</code>）。<code>build_model_on_meta</code> L131 先在 meta 设备上搭参数容器，<code>load_hf_checkpoint</code> L141-L156 用 <code>HFCoverage</code> 校验 missing/shape，再在 <code>checkpoint_load_watchdog(timeout=30*60)</code> 里加载权重。关键常量是 <code>30*60</code> 秒超时（L50），以及 <code>assert &quot;vl_aligner&quot;</code> 和 <code>p.is_cuda</code>；这些条件不满足会直接失败，不会静默降级。</p>
+<p><strong>Card 7（解码策略）：<code>sampler.py</code> 把 logits 变成 token，支持 top-k/top-p、黑名单、结构化输出 mask 和 MTP 投机验证。</strong>
+有了 logits 之后，最后一步才是决定输出哪个 token，以及要不要接受草稿 token。输入 <code>logits [total_q, vocab_size]</code> 和每个请求的 sampling 参数，输出 <code>SamplerOutput</code>，里面是 sampled/verified/predict token 及 logprob。<code>Sampler.__init__</code> L74-L90 读 <code>DEEPINFER_SAMPLER_FORCE_TOPK</code>、<code>DEEPINFER_USE_NEXTN_DECODE</code> 和 <code>DEEPINFER_DECODE_TOKEN_BLACKLIST</code>；<code>forward</code> L95 起按 prefill/decode 分流。<code>process_sampling</code> L119 起先 <code>topk</code>，再 <code>fused_sample</code> 做 temperature/top-p/top-k/log-softmax，并在 MTP 路径上用 draft logprob 做 rejection。这些阈值和 mask 是运行时可靠性层，不是权重的一部分；改 <code>force_topk</code> 或 blacklist 会直接改变用户看到的输出。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>对用户来说，决定“下一个词是什么”的并不是一个黑盒步骤，而是一串形状不断变化的数据：一个 BF16 KV 特征行先被压成 FP8+scale 存进 paged cache，再被读回、送进 attention，最后变成词表上的一个 token ID。这里选最常见的一类输入——<strong>一行 KV 特征</strong>（不是图片/音频）：它是每个 token、每个 attention 层都会写进缓存并读出的数据。下面把这一行从原始 BF16 字节追到 caller 拿到的 token ID；更外层的 tokenizer 把 token ID 变成文字，不在本次爬取文件里。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Step</th>
+<th>Card</th>
+<th>What runs</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>把 BF16 KV 行整理成固定宽度</td>
+<td>input</td>
+<td><code>store_kv_cache</code> 用 <code>_flatten_kv</code> 把输入整理成 <code>(n, 512)</code> BF16，一行的原始字节是 <code>512 × 2 = 1024 B</code>。</td>
+<td><code>deepinfer/model_executor/layers/tilelang_ops/store_kv_cache.py:23-30,53-54</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>选缓存格式并准备 store kernel</td>
+<td>preprocess</td>
+<td><code>resolve_kv_cache_layout</code> 和 <code>split_kv_cache</code> 把 V41 FP8 cache 看成 <code>(num_blocks, block_size, 1, 528)</code> uint8，一行是 <code>512 B 数据 + 16 B UE8M0 scale</code>。</td>
+<td><code>deepinfer/model_executor/layers/tilelang_ops/store_kv_cache.py:50,62-74</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>按 32 个元素一组求 scale</td>
+<td>preprocess</td>
+<td>CUDA store kernel 把一行拆成 <code>groups=16</code> 组、每组 <code>32</code> 个 BF16；<code>reduce_absmax</code> 得到 <code>(16,)</code> amax，再生成 <code>(16,)</code> uint8 scale 和 <code>(16,)</code> float32 乘数。</td>
+<td><code>deepinfer/model_executor/layers/tilelang_ops/cuda/store_kv_cache.py:103-124</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>量化并写进 paged cache</td>
+<td>preprocess</td>
+<td><code>T.cast(channel * scale, T.float8_e4m3fn)</code> 把 <code>(16,32)</code> BF16 变成 <code>(16,32)</code> FP8；按 <code>slot_mapping</code> 写入 <code>(512,)</code> FP8 值和 <code>(16,)</code> scale，合计 <code>528 B/行</code>。</td>
+<td><code>deepinfer/model_executor/layers/tilelang_ops/cuda/store_kv_cache.py:125-132</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>从 paged cache 读回并反量化</td>
+<td>preprocess</td>
+<td><code>load_paged_kv_cache</code> 分配 <code>(total_k, 512)</code> BF16 输出；load kernel 读 <code>uint8</code> scale，<code>reinterpret</code> 成 FP32 后乘 FP8 值，再 <code>T.cast(..., T.bfloat16)</code> 写回 <code>kv[dst, channel]</code>。</td>
+<td><code>deepinfer/model_executor/layers/tilelang_ops/load_paged_kv_cache.py:70-105</code>；<code>deepinfer/model_executor/layers/tilelang_ops/cuda/load_paged_kv_cache.py:101-126</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>attention 消费 KV 行</td>
+<td>encoder</td>
+<td><code>decode_mla_mqa_sparse</code> 拿 query <code>(total_q, num_heads, head_dim)</code> BF16 和 paged key cache，调用 <code>flash_mla_with_kvcache</code>，输出 attention <code>(total_q, num_heads, head_dim_v)</code> BF16。</td>
+<td><code>deepinfer/model_executor/layers/attention_backend.py:72-130</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>hidden state 投成词表 logits</td>
+<td>decoder/head</td>
+<td><code>gather</code> 取出待采样行 <code>(num_reqs, hidden_size)</code>，<code>get_logits</code> 调 <code>bf16_gemm_nt</code> 得到 <code>(num_reqs, vocab_size)</code> FP32。</td>
+<td><code>deepinfer/model_executor/layers/sampler.py:140-141</code>；<code>deepinfer/model_executor/layers/sampler_utils.py:20-28</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>抽一个 token 返回给调用方</td>
+<td>decoding</td>
+<td><code>process_sampling</code> 可选 <code>topk</code> 到 <code>(num_reqs, force_topk)</code>，<code>fused_sample</code> 做 temperature/top-p/top-k/log-softmax 和随机采样，返回 <code>candidate_token_ids</code> <code>(num_reqs,)</code> int32，再由 <code>SamplerOutput</code> 交给 caller。</td>
+<td><code>deepinfer/model_executor/layers/sampler_utils.py:150-195</code>；<code>deepinfer/model_executor/layers/sampler.py:224-232,300-315</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 揭示出 ML pipeline 的核心不是“一个大模型函数”，而是一串有明确数据契约的 stage：<code>(n,512)</code> 的 BF16 特征行先变成 <code>528 B</code> 的量化缓存记录，再变回 <code>(total_k,512)</code> 的 BF16，最后被采样器压成 <code>(num_reqs,)</code> 的离散 token ID。每个 hop 都在改变形状、精度或存储位置，而缓存、量化和 kernel 只是把这些边界接起来的“管道”。真正对用户有意义的输出，是最后那一小撮 token ID；前面的所有长张量、scale 和 cache 行，都是为了稳定、便宜地把它们算出来。</p>
+
+</body>
+</html>

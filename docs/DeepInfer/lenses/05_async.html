@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异步队列、后台任务与事件 — DeepInfer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>异步队列、后台任务与事件 — DeepInfer</h1>
+<blockquote>
+<p>Lens：<code>ch11-queues-jobs-events</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（csrc/engine/pybind_scheduler.cpp, csrc/engine/scheduler.hpp, deepinfer/worker/<strong>init</strong>.py, deepinfer/worker/base.py, deepinfer/worker/cache_engine.py, deepinfer/worker/cuda_graph_runner.py, deepinfer/worker/decode_perf_cache.py, deepinfer/worker/dflash_cuda_graph_runner.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the async architecture</h2>
+<h2>1. 架构选择</h2>
+<p><strong>用 ZOS 把调度和执行拆成前后两步。</strong> 团队让 CPU 侧 scheduler 先产出下一步的 <code>SchedulerOutputs</code>，GPU 侧 <code>Worker</code> 用上一步的采样结果修正本步的 <code>seqlens_q/k</code>，并把 decode 的后处理推迟到下一步 forward 之后执行；所以“响应之后”的工作不是队列消费者，而是下一轮 forward 的旁路。不寻常的是 <code>SchedulerOutputs</code> 的 <code>clone_states/clone_blocks/zero_states</code> 和 <code>process_outputs</code> 返回数组都零拷贝借用内部/静态缓冲，注释明确要求本 step 消费完、禁止跨 step 持有，这迫使异步层围绕极短生命周期设计。</p>
+<h2>2. 五条 lane</h2>
+<p><strong>背景作业 — ZOS 的延迟 decode 后处理（没有 Redis/Celery 队列）。</strong> 用户看到的是 token 更快地连续吐出：当前 decode 的采样结束事件不必立刻阻塞 CPU，<code>Worker.execute_model_step</code> 先把这一步的 <code>WorkerStepState</code> 存到 <code>prev_step_state</code>，等下一次 step 开头做完新的 forward，再回头 <code>_post_process_step</code>。触发点是“下一次 <code>execute_model_step</code>”，不是队列 worker；工具/约定是 <code>Worker._post_process_step</code>、<code>Worker.flush_inflight_reqs</code> 和 <code>EngineCallbacks.post_process_fn</code>，环境开关 <code>DEEPINFER_ZERO_OVERHEAD_SCHEDULING</code> 决定 decode 是否走延迟路径。教科书替代是每步 sample 后同步 <code>synchronize</code>、post-process、立刻返回 response；团队不用它，因为每 token 的 CPU-GPU 同步会打断流水线。文件：<code>deepinfer/worker/worker.py</code>、<code>deepinfer/worker/zos_status.py</code>、<code>deepinfer/worker/base.py</code>。</p>
+<p><em>从请求内的延迟后处理切到进程启动时的准备：触发点不再是下一步 forward，而是一次性 warm-up 和缓存加载。</em> <strong>计划任务（cron）— 空位，用启动期 CUDA graph 捕获与 decode 性能缓存填充。</strong> 用户感知的是首请求不因 graph capture 或测速抖动；<code>WorkerBase.warm_up_model</code> 会调用 <code>ModelRunner.capture_model</code>，<code>CudaGraphRunner.capture</code> 按 <code>build_graph_batch_sizes</code> 生成的 batch size 逐个捕获，<code>DFlashCudaGraphRunner</code> 也做同样的事。<code>DecodePerfCache</code> 在 <code>load_decode_perf_cache</code> 时清理过期文件、读最新曲线，<code>write_decode_perf_cache</code> 用 tmp + <code>os.replace</code> 原子落盘，并靠 TTL 而不是定时器失效。教科书替代是首个真实请求到来时再捕获/测速，或起一个 cron 定时刷新；团队没有 cron 守护进程，因为 GPU graph 捕获必须在服务就绪前完成，缓存也只是启动时读一次。文件：<code>deepinfer/worker/base.py</code>、<code>deepinfer/worker/cuda_graph_runner.py</code>、<code>deepinfer/worker/dflash_cuda_graph_runner.py</code>、<code>deepinfer/worker/decode_perf_cache.py</code>。</p>
+<p><em>从进程内准备切到跨进程方向：触发点变成 CP/DP 通信需求，工作从本 rank 流向对端 rank。</em> <strong>出站 webhook — 空位，用跨 rank 控制面广播/allreduce 填充。</strong> 用户感知的是多卡/多 rank 下输入元数据和采样参数保持一致；当 <code>context_parallel_group().size() &gt; 1</code> 时，<code>_prepare_input_driver</code> 会把 <code>InputMetadata</code> 的扁平字典用 <code>broadcast_tensor_dict</code> 从 <code>src=0</code> 广播，follower 在 <code>_prepare_input_follower</code> 接收，sampler inputs 也有同样路径。<code>Scheduler::_dp_allreduce</code> 用 <code>c10d::ProcessGroup</code> 对数值做 allreduce，pybind 侧 <code>cp_broadcast_object</code> 则是更粗粒度的对象广播。教科书替代是第三方 webhook 或消息队列把事件推给外部服务；这里没有外部 webhook，团队直接用 NCCL/Gloo 进程组，因为控制消息必须和 GPU 执行同频、不能经外部 broker 绕一圈。文件：<code>deepinfer/worker/model_runner.py</code>、<code>csrc/engine/scheduler.hpp</code>、<code>csrc/engine/pybind_scheduler.cpp</code>、<code>deepinfer/worker/base.py</code>。</p>
+<p><em>从短促的跨 rank 广播切到长期在线的控制通道：触发点变成 worker 进程启动后反复等待方法调用。</em> <strong>实时连接 — 空位，用常驻 slave worker 控制循环填充。</strong> 用户感知的是 GPU worker 不用每个请求重新建 CUDA 上下文和进程组；<code>WorkerBase.start_slave_worker_loop</code> 在非 driver worker 上进入 <code>while True</code>，<code>cp_broadcast_object(None)</code> 收 <code>method</code> 和 <code>kwargs</code>，再 <code>getattr(self, method)(**kwargs)</code> 执行。这是长连接式控制面，不是 WebSocket；<code>set_pdeathsig(SIGKILL)</code> 保证父进程死掉时子进程被内核杀掉，<code>stop</code> 里用 <code>dist.barrier()</code> + <code>userbuffer.close()</code> 避免析构挂住。教科书替代是每任务 fork 一个进程或走 HTTP RPC；团队不用它，因为模型、KV cache、NCCL 通信子和 CUDA graph 都是重量级、必须常驻。文件：<code>deepinfer/worker/base.py</code>、<code>deepinfer/worker/worker.py</code>。</p>
+<p><em>最后从一条控制连接切到一次采样结果触发的扇出：触发点是 <code>sampler_output</code> 和 <code>scheduler_outputs</code>，工作在同一进程内分发给多个后处理动作。</em> <strong>进程内事件级联 — <code>EngineCallbacks</code> 与 <code>Scheduler</code> 后处理。</strong> 用户感知的是一次采样完成后，请求输出、序列状态、KV/state 块回收能一起推进而不丢生命周期；<code>Worker._post_process_step</code> 先同步 <code>sample_end_evt</code>，再 <code>model_runner.post_process</code>，然后调用 <code>engine_callbacks.post_process_fn</code>，把这一步的 <code>WorkerStepState</code> 变成 <code>request_outputs</code>。<code>Scheduler</code> 侧 <code>process_outputs</code> 提交 accepted/output token，<code>clone_and_zero_states_and_blocks</code> 在 CUDA stream 上批量克隆/清零，<code>SequenceMetadataPool.release</code> 归还池化元数据；pybind 注释反复提醒 <code>clone_states/clone_blocks/zero_states</code> 和返回数组是零拷贝借用，必须在本 step 消费完。教科书替代是发布 <code>order.placed</code> 式事件总线，让多个 listener 异步订阅；团队不用它，因为热路径上多一次事件分发就多一次分配和生命周期风险，直接回调更容易控制“下一步之前必须消费完”的约束。文件：<code>deepinfer/worker/worker.py</code>、<code>csrc/engine/pybind_scheduler.cpp</code>、<code>csrc/engine/scheduler.hpp</code>、<code>deepinfer/worker/zos_status.py</code>。</p>
+<h2>3. Mermaid 架构图</h2>
+<p>代码里没有数据库和第三方 webhook；图中用本地文件系统和对端 rank 进程组作为最接近的外部依赖。</p>
+<pre class="mermaid">flowchart LR
+  subgraph P["DeepInfer 进程内异步层"]
+    REQ["请求入口<br/>Worker.execute_model_step"]
+    BG["背景作业<br/>ZOS 延迟 post-process"]
+    TASK["计划任务 cron 空位<br/>启动期 CUDA graph + perf cache"]
+    OUT["出站 webhook 空位<br/>broadcast / allreduce"]
+    CONN["实时连接空位<br/>slave worker loop"]
+    EVT["进程内事件级联<br/>EngineCallbacks / Scheduler"]
+  end
+
+  FS[("本地文件系统<br/>DecodePerfCache<br/>无数据库")]
+  PEER["对端 rank / 进程组<br/>NCCL/Gloo"]
+  GPU["GPU<br/>CUDA graphs"]
+
+  REQ --> EVT
+  REQ --> BG
+  REQ --> OUT
+  BG --> EVT
+  BG --> GPU
+  EVT --> GPU
+  TASK --> GPU
+  TASK --> FS
+  OUT <--> PEER
+  CONN <--> PEER
+</pre>
+<h2>2. Read each background job as a state machine</h2>
+<p>先说明筛选口径：这些文件里没有 cron 或 HTTP 入口；我按“有自定义状态或恢复路径的后台任务”挑出 5 个，从状态少到多排。<code>pybind_scheduler.cpp</code> 的纯绑定、<code>runtime_config.py</code> 的环境变量、<code>cache_engine.py</code> 的布局计算、<code>schedule_mtp_varlen.py</code> 的纯 GPU kernel 不单独算 job，它们是 job 内部的一步或纯配置。</p>
+<p><strong>Job 1 — 让 driver 把活分给 GPU worker。</strong> 这是多卡推理的“传话员”：driver 进程把“加载模型”“执行一步”“关闭”等方法名和参数广播给每个 worker，用户请求才能被分到多张 GPU 上跑。代码在 <code>deepinfer/worker/base.py</code>，触发类型是 <strong>boot</strong>：<code>WorkerBase.__init__</code> 发现自己不是 driver worker，就进入循环；之后每个方法由 driver 通过 <code>cp_broadcast_object</code> 广播触发，属于 <strong>offload/RPC</strong>。<br />
+<strong>States</strong>：boot → 等 RPC（阻塞）→ 执行方法 → 回到等 RPC；<code>stop()</code> 时走 barrier、关 userbuffer、<code>os._exit(0)</code>。<br />
+<strong>失败与恢复</strong>：循环里没有 try/except，某个方法抛异常会离开循环并带走 worker 进程；父进程死掉时 <code>pdeathsig</code> 会给它发 <code>SIGKILL</code>，防止留下孤儿进程。恢复靠上层重启 worker，没有进程内重试。</p>
+<pre><code class="language-python"># deepinfer/worker/base.py
+if not is_driver_worker:
+    gc.collect()
+    gc.freeze()
+    self.start_slave_worker_loop()
+
+def set_pdeathsig(sig: int = signal.SIGKILL) -&gt; None:
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(_PR_SET_PDEATHSIG, sig, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), f&quot;prctl(PR_SET_PDEATHSIG, {sig}) failed&quot;)
+
+def start_slave_worker_loop(self) -&gt; None:
+    set_pdeathsig(signal.SIGKILL)
+    while True:
+        method, kwargs = cp_broadcast_object(None)  # driver 广播：方法名 + 参数
+        getattr(self, method)(**kwargs)
+</code></pre>
+<p>说明：worker 的生命周期就是一个 <code>while True</code>：等 RPC、执行、再等；没有循环内重试，恢复单位是“重启进程”。</p>
+<p><strong>Job 2 — 缓存 decode 性能曲线，省掉下次启动的重新测速。</strong> RPC 循环只保证方法能送到 worker；这个 job 再往前走一步，它不怕方法抛异常，而是怕磁盘上留下半截 JSON 或过期文件，恢复故事从“重启进程”变成“缓存 miss 后重算”。它把不同 batch size 的 decode 耗时写到本地缓存，下次 warm-up 直接读，减少启动时间。代码在 <code>deepinfer/worker/decode_perf_cache.py</code>，触发类型是 <strong>boot/warm-up + inline</strong>：<code>warm_up_model</code> 里先读缓存，miss 时 profile 完再写；只有 rank 0 碰磁盘，其他 rank 通过 broadcast 拿结果。<br />
+<strong>States</strong>：无缓存/过期 → rank 0 清理旧文件并读取 → 校验 batch_sizes → 命中返回；未命中 → profile → 写 <code>.tmp</code> → <code>fsync</code> → 原子 rename → 下次可用。<br />
+<strong>失败与恢复</strong>：读写异常会被 catch 并打 warning，临时文件尽量删掉；缓存 miss 不影响启动，下一次运行重新算。清理阈值比读取 TTL 多 2 小时，避免并发进程读到一半文件被删。</p>
+<pre><code class="language-python"># deepinfer/worker/base.py（warm-up 里的触发点）
+if envs.DEEPINFER_ENABLE_MTP_VARLEN:
+    self.decode_perf_curve = self.model_runner.profile_decode_perf()
+
+# deepinfer/worker/decode_perf_cache.py
+def load_decode_perf_cache(self):
+    if self.cache_dir is None:
+        return None
+    cached = None
+    if dist.get_rank(group=self.group) == 0:
+        now_s = int(time.time())
+        os.makedirs(self.cache_dir, exist_ok=True)
+        self._cleanup(now_s, self.ttl_s + 2 * 60 * 60)
+        cached = self._read(now_s)
+    out = [cached]
+    dist.broadcast_object_list(out, src=dist.get_global_rank(self.group, 0), group=self.group)
+    return out[0]
+
+def write_decode_perf_cache(self, results):
+    if self.cache_dir is None or dist.get_rank(group=self.group) != 0:
+        return
+    filename = f&quot;{self.hash_key}.{uuid.uuid4().hex}.{int(time.time())}&quot;
+    tmp = os.path.join(self.cache_dir, filename + &quot;.tmp&quot;)
+    final = os.path.join(self.cache_dir, filename)
+    with open(tmp, &quot;w&quot;) as f:
+        json.dump(results, f, separators=(&quot;,&quot;, &quot;:&quot;))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, final)  # 原子改名，别人不会读到半个 JSON
+</code></pre>
+<p>说明：这就是“读缓存/写缓存”两段状态；写坏最多丢掉一次缓存，下一次重新 profile，不会影响请求正确性。</p>
+<p><strong>Job 3 — 把 decode 的 GPU launch 录成 CUDA graph，降低每步开销。</strong> 缓存坏了最多重算；CUDA graph capture 把失败点推进到启动期的一次性 GPU 资源分配，capture 失败会让整个 warm-up 起不来。CUDA graph 可以理解成“把一串 GPU 操作录下来，之后按一下 replay 重放”，减少每个 decode step 的 CPU launch 开销，用户侧看到的是更低延迟和更高吞吐。代码在 <code>deepinfer/worker/cuda_graph_runner.py</code>，触发类型是 <strong>boot/warm-up + inline</strong>：<code>warm_up_model</code> 调 <code>capture_model</code> 做 capture；每个 decode step 调 <code>replay</code>。<br />
+<strong>States</strong>：未初始化 → 按 batch size 逐个 capture（warmup、录 graph、instantiate）→ ready → replay → <code>destroy()</code> 回到未初始化。<br />
+<strong>失败与恢复</strong>：capture 里抛异常会中断 warm-up；<code>destroy()</code> 会清掉 graph、memory pool、stream。没有自动重试，恢复靠重启进程重新 capture。</p>
+<pre><code class="language-python"># deepinfer/worker/base.py（warm-up 里触发）
+if self.model_runner.use_cuda_graph:
+    self.model_runner.capture_model(self.gpu_cache)
+
+# deepinfer/worker/cuda_graph_runner.py
+def capture(self, model, kv_caches, prepare_input_fn, padding_seq_metadata):
+    self.destroy()
+    self.padding_seq_metadata_list = [padding_seq_metadata] * self.max_batch_size
+    self.graphs = {}
+    self.graph_memory_pool = None
+    self.graph_stream = torch.cuda.Stream()
+
+    for batch_size in reversed(self.batch_sizes):
+        graph = torch.cuda.CUDAGraph(keep_graph=True)
+        with torch.cuda.graph(
+            graph,
+            pool=self.graph_memory_pool,
+            stream=self.graph_stream,
+            capture_error_mode=&quot;thread_local&quot;,
+        ):
+            model_output = _run_model(
+                model, kv_caches, input_metadata_source,
+                input_metadata_device, not self.input_on_device,
+            )
+            output.copy_(model_output)
+        graph.instantiate()
+        self.graphs[batch_size] = CudaGraphData(
+            graph, graph_handle, output,
+            input_metadata_source, input_metadata_device,
+        )
+
+def replay(self, cuda_graph_data):
+    cuda_graph_data.graph.replay()
+    return cuda_graph_data.output
+</code></pre>
+<p>说明：capture 是启动期一次性状态迁移，replay 是每步的短路径；失败在启动期暴露，不会悄悄带到用户请求里。</p>
+<p><strong>Job 4 — ZOS 下把上一步的后处理推迟到下一步，和下一次 forward 重叠。</strong> 启动期 capture 的失败会立刻暴露；ZOS 的延迟后处理把失败推迟到下一步，必须显式 <code>flush</code> 才能回收上一步。ZOS 指 zero-overhead scheduling（异步调度），它把“收上一步的采样结果、写回请求输出”挪到下一步 forward 后面，减少等待，用户侧尾延迟更稳。代码在 <code>deepinfer/worker/worker.py</code>，触发类型是 <strong>inline + offload/deferred</strong>：每个 decode step 在 <code>execute_model_step</code> 里决定当场收尾还是把 <code>WorkerStepState</code> 挂到 <code>prev_step_state</code>。<br />
+<strong>States</strong>：<code>prev_step_state = None</code> → 当前 decode step 存入 <code>prev_step_state</code> → 下一步先 <code>_post_process_step(prev)</code> → 再决定是否存当前步 → <code>flush_inflight_reqs()</code> 清空。<br />
+<strong>失败与恢复</strong>：<code>_post_process_step</code> 会 <code>sample_end_evt.synchronize()</code>，确保 GPU 采样完成；如果 step 抛异常，代码没有 step 内重试，引擎需要调用 <code>flush_inflight_reqs()</code> 把上一份 inflight 状态收掉，否则上一步的输出和元数据还挂着。</p>
+<pre><code class="language-python"># deepinfer/worker/worker.py（execute_model_step 的核心顺序）
+main_model_output = self.model_runner.execute_main_model(
+    seq_metadata_list, self.gpu_cache, metadata_zos=metadata_zos, total_q=total_q
+)
+request_outputs = self._post_process_step(self.prev_step_state)  # 先收上一步的尾
+sampler_output = self.model_runner.execute_sample(
+    seq_metadata_list, input_metadata, model_output, self.gpu_cache
+)
+curr = WorkerStepState(
+    seq_metadata_list=seq_metadata_list,
+    scheduler_outputs=scheduler_outputs,
+    sampler_output=sampler_output,
+    is_prompt=is_prompt,
+    is_placeholder=is_placeholder,
+    sample_end_evt=sample_end_evt,
+)
+if is_prompt or not envs.DEEPINFER_ZERO_OVERHEAD_SCHEDULING:
+    request_outputs = np.concatenate([request_outputs, self._post_process_step(curr)])
+    self.prev_step_state = None
+else:
+    self.prev_step_state = curr  # 推迟到下一步，和下一次 forward 重叠
+
+def flush_inflight_reqs(self):
+    request_outputs = self._post_process_step(self.prev_step_state)
+    self.prev_step_state = None
+    return request_outputs
+</code></pre>
+<p>说明：这里的状态不是“有没有锁”，而是“上一份 step 的收尾有没有交出去”；<code>flush_inflight_reqs()</code> 是失败或关闭时的收尾阀门。</p>
+<p><strong>Job 5 — 调度器一个 step：决定哪些请求上 GPU、哪些等下一轮。</strong> ZOS 只跨一步；调度器一个 step 同时管 <code>waiting</code>、<code>running</code>、<code>finished</code>、<code>preempted</code>、<code>aborted</code> 和 block/state 分配，失败会影响整批请求。它不是单独的后台线程，而是每个 engine step 都会跑的队列状态机，直接影响公平性、吞吐和超时率。代码在 <code>csrc/engine/scheduler.hpp</code> 和 <code>csrc/engine/pybind_scheduler.cpp</code>，触发类型是 <strong>inline</strong>：engine 每步调 <code>schedule()</code>，worker 执行完再调 <code>process_outputs()</code>。<br />
+<strong>States</strong>：<code>waiting</code> → 被 <code>schedule()</code> 选中（<code>prompt_run</code> 或 decode）→ <code>running</code> → <code>process_outputs()</code> 提交 token → <code>finished</code>；被抢占时回 <code>waiting</code> 等重算；取消时标成 <code>FINISHED_ABORTED</code>；最后 <code>free_seq()</code> 释放 block/state。<br />
+<strong>失败与恢复</strong>：<code>abort_sequence()</code> 会同时扫 <code>running</code> 和 <code>waiting</code>，把未完成请求标成 <code>FINISHED_ABORTED</code>；<code>COMPLETION</code> engine 启动时强制 <code>stop_preempted_request=true</code>，因为它没有 prefill 通道重算被抢占请求。异常恢复靠 abort、preempt/recompute 和 <code>free_seq()</code> 释放资源，没有静默丢请求。</p>
+<pre><code class="language-cpp">// csrc/engine/pybind_scheduler.cpp
+py::class_&lt;Scheduler&gt;(engine, &quot;Scheduler&quot;)
+    .def(&quot;add_sequence&quot;, &amp;Scheduler::add_sequence, py::arg(&quot;seq&quot;))
+    .def(&quot;abort_sequence&quot;, &amp;Scheduler::abort_sequence, py::arg(&quot;request_ids&quot;))
+    .def(&quot;schedule&quot;, &amp;Scheduler::schedule, py::arg(&quot;sequence_metadata_pool&quot;),
+         &quot;调度一个 step，返回 (seq_metadata_list, scheduler_outputs)。&quot;)
+    .def(&quot;process_outputs&quot;, &amp;Scheduler::process_outputs,
+         py::arg(&quot;scheduler_outputs&quot;), py::arg(&quot;accepted_token_ids&quot;),
+         py::arg(&quot;output_token_ids&quot;), py::arg(&quot;so_status&quot;))
+    .def_readonly(&quot;waiting&quot;, &amp;Scheduler::waiting)
+    .def_readwrite(&quot;running&quot;, &amp;Scheduler::running);
+
+// csrc/engine/scheduler.hpp（节选）
+std::vector&lt;SequencePtr&gt; abort_sequence(std::vector&lt;std::string&gt; &amp;request_ids) {
+    std::vector&lt;SequencePtr&gt; abort_seqs;
+    auto abort_in_queue = [&amp;](auto &amp;queue, auto &amp;request_id) {
+        for (auto &amp;seq : queue) {
+            if (seq-&gt;request.request_id == request_id &amp;&amp; !seq-&gt;is_finished()) {
+                seq-&gt;schedule.status = SequenceStatus::FINISHED_ABORTED;
+                num_aborted += 1;
+                abort_seqs.push_back(seq);
+            }
+        }
+    };
+    for (auto &amp;request_id : request_ids) {
+        abort_in_queue(running, request_id);
+        abort_in_queue(waiting, request_id);
+    }
+    return abort_seqs;
+}
+</code></pre>
+<p>说明：入口只做两件事：新请求进 <code>waiting</code>，取消请求从 <code>running/waiting</code> 标成 <code>FINISHED_ABORTED</code>；真正的调度和提交在 <code>schedule()</code> / <code>process_outputs()</code> 里推进 <code>waiting → running → finished</code>。</p>
+<h2>3. Trace one user action across the async lanes it fires</h2>
+<h1>追踪：用户提交一次生成请求，到 token 陆续回流的异步旅程</h1>
+<blockquote>
+<p>说明：这个仓库是纯推理引擎，没有 HTTP 框架或消息队列，因此本 trace 选出的“最中心异步扇出”是<strong>一次生成请求从入队到流式返回 token</strong>。在语义上它等价于电商里的“下单”：用户点下“发送/生成”的那一刻系统只确认收到请求，真正产生 side effect 的是后面调度、GPU 前向、采样、engine 回调、磁盘缓存几级异步通道接力。</p>
+</blockquote>
+<hr />
+<p><strong>t = +0 ms — scheduling 入队 lane</strong>（<code>csrc/engine/scheduler.hpp</code> L134–141，<code>Scheduler::add_sequence</code>）。
+请求被包装成 <code>Sequence</code>，<code>request.arrival_time</code> 打点后被推入 <code>Scheduler::waiting</code> 队列；此刻并不分配 GPU 资源，只是登记“有人想生成”。</p>
+<p><strong>t = +1 ms — 调度决策 + 零拷贝借用 lane</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> <code>Scheduler.schedule</code> 绑定，约 L88–91）。
+调度线程从 <code>waiting</code> 里挑出本 step 的批次，构造 <code>SchedulerOutputs</code>，携带 <code>scheduled_seqs</code>、<code>prompt_run</code>、<code>num_batched_tokens</code>；同时把 <code>clone_states</code> / <code>clone_blocks</code> / <code>zero_states</code> 三个数组以<strong>零拷贝借用</strong>方式暴露给 Python——它们直接指向 <code>Scheduler</code> 的内部 <code>std::vector</code>，下一次 <code>schedule()</code> 会原地清空复用，所以消费方必须在本 step 内用完，不能把引用跨 step 保存。</p>
+<p><strong>t = +1 ms — KV/state 分配 lane</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> <code>try_allocate_seq</code>、<code>engine.def(&quot;clone_and_zero_states_and_blocks&quot;, ...)</code>）。
+<code>try_allocate_seq</code> 在 <code>BlockManagerMutexAcquire</code> 保护下同时申请 KV block 与 state slot；如果 <code>_can_allocate_with_state</code> 返回 <code>LATER</code>，请求会继续留在 <code>waiting</code>。fork 出来的 seq 会走 <code>Scheduler::_clone_state</code>（<code>csrc/engine/scheduler.hpp</code>，约 L218–230），把 <code>(旧 state, 新 state)</code> 写进 <code>clone_states</code>，等 Worker 一起在 CUDA stream 上做真实拷贝。</p>
+<p><strong>t = +30 ms — 主模型 forward lane</strong>（<code>deepinfer/worker/worker.py</code> <code>execute_model_step</code>，约 L90–130；<code>deepinfer/worker/model_runner.py</code> <code>_prepare_input_driver</code>）。
+prompt 步走 eager 路径（<code>run_cuda_graph = not is_prompt and ...</code>），<code>SequenceMetadata</code> 先转成 <code>InputMetadata</code> 再 H2D 上卡。多 CP 的部署还会调用 <code>broadcast_tensor_dict</code> 把输入元数据广播到其它 context-parallel rank——这一步就是全部 CP rank 的同步点。</p>
+<p><strong>t = +30 ms — sampler lane</strong>（<code>deepinfer/worker/model_runner.py</code> <code>prepare_sampler_inputs</code> / <code>execute_sample</code>；<code>deepinfer/worker/worker.py</code> 约 L150–165）。
+<code>execute_sample</code> 采样出本 step 的 <code>SamplerOutput</code>，携带 <code>sampled_token_ids_gpu</code>、<code>confidence_rates_gpu</code>、<code>num_accepted_tokens_gpu</code>。在 MTP varlen 模式下，<code>compute_seqlens_q_by_confidence_rates</code>（<code>deepinfer/model_executor/layers/tilelang_ops/schedule_mtp_varlen.py</code>）会按 confidence 排名重新分配下一 step 的 <code>seqlens_q</code>，把本次采样结果直接渗透到下一步的调度里。</p>
+<p><strong>t = +30 ms — 上一步 post-process lane（ZOS 重叠）</strong>（<code>deepinfer/worker/worker.py</code> <code>_post_process_step</code>，约 L250–290）。
+启用 zero-overhead scheduling 时，decode 步的 post-process 被<strong>故意推迟到下一步</strong>：先 <code>sample_end_evt.synchronize()</code> 等上一步采样完成，再 <code>cuda_graph_timer.flush_out()</code> 回收 CUDA graph 计时，最后 <code>model_runner.post_process(...)</code> 落定 token。这就是这个系统里最显式的“异步 lane”：CPU 侧处理旧数据时，GPU 已经在跑新的 forward。</p>
+<p><strong>t = +30 ms — engine 回调 + 流式返回 lane</strong>（<code>deepinfer/worker/worker.py</code> 约 L270–295）。
+<code>engine_callbacks.post_process_fn(step_state)</code> 把 token 交回 Engine，由 Engine 判断是否达到 <code>max_tokens</code> / EOS / stop string 等终止条件，并决定何时把增量 token 推给客户端。<code>seq_metadata_list</code> 通过 <code>SequenceMetadataPool.release</code> 归还对象池——如果这里忘记 release，下一次 <code>schedule()</code> 就借不到 metadata。</p>
+<p><strong>t = +30 ms → +若干 decode loop — 持续调度 lane</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> <code>Scheduler.process_outputs</code>、<code>Scheduler.schedule</code>）。
+Engine 把上一步采样结果喂回 <code>Scheduler.process_outputs</code>，返回 <code>first_token_latencies</code>（<code>float64[n]</code>）和 <code>pushed_tokens_before_finish</code>（<code>int32[n]</code>）——这两个数组同样是<strong>零拷贝借用</strong>进程级静态缓冲，下一次调用即被覆写。下一轮 <code>schedule()</code> 继续挑批次，ZOS 下 CPU 调度与 GPU 执行重叠进行。</p>
+<p><strong>t = +数秒 — 收尾/释放 lane</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> <code>Scheduler.free_seq</code>、<code>get_finished_seqs_info</code>）。
+生成完成或被 <code>abort_sequence</code> 打断时，<code>free_seq</code> 把 block/state 归还 <code>BlockManager</code>；<code>get_finished_seqs_info</code> 汇总所有 finished 序列。注意被 abort 的 seq 仍保留在队列里直到真正 <code>free_seq</code>，所以 <code>num_aborted</code> 只是一个计数器。</p>
+<p><strong>t = +分钟级（冷启动旁路）— decode perf cache 落盘 lane</strong>（<code>deepinfer/worker/decode_perf_cache.py</code> <code>load_decode_perf_cache</code> / <code>write_decode_perf_cache</code>）。
+冷启动且 <code>DEEPINFER_ENABLE_MTP_VARLEN</code> 打开时，<code>model_runner.profile_decode_perf</code> 会为每个 batch size 测一条延迟曲线；rank0 通过 <code>open(tmp, &quot;w&quot;) → fsync → os.replace</code> 原子写入 <code>DEEPINFER_DECODE_PERF_CACHE_DIR</code>，过期文件在下次启动时被 <code>_cleanup</code> 清掉。后续所有 rank 通过 <code>broadcast_object_list</code> 拿到同一条曲线，避免重复 profiling——这是用户完全看不见、但决定“第二台机器启动多快”的异步通道。</p>
+<hr />
+<p><strong>What this trace reveals</strong>：这个引擎把“一次生成”拆成<strong>调度线程、GPU forward/sample、ZOS 延迟 post-process、engine 回调、跨 rank 广播、磁盘缓存</strong>几级独立的流水线，彼此之间靠<strong>零拷贝借用的 C++ 数组和显式 <code>pool.release</code></strong> 做生命周期约定——而不是靠消息队列。写 async 代码时最容易犯的两个错在这里都被迫显式化：<strong>借来的 <code>clone_states</code> / <code>zero_states</code> / <code>first_token_latencies</code> 一旦跨 step 持有就会被下一次 <code>schedule()</code> / <code>process_outputs</code> 覆写</strong>；而 ZOS 下 <code>prev_step_state</code> 把上一步的 <code>SchedulerOutputs</code>、<code>SamplerOutput</code> 和 <code>SequenceMetadata</code> 一起挂住，任何提前 <code>release</code> 都会让下一步的 <code>_post_process_step</code> 拿到悬空对象。整套设计追求的是<strong>把 CPU 从 GPU 的同步点里踢出去</strong>，代价是每个跨 lane 的对象都得自己算清楚“谁在什么时候还活着”。</p>
+<hr />
+<h2>变体动作</h2>
+<p><strong>变体 1 — 用户按“停止生成”或客服后台 <code>abort</code> 一个请求。</strong>
+触发是请求层面的“撤回”，而不是新提交。<code>Scheduler::abort_sequence</code>（<code>csrc/engine/scheduler.hpp</code> L143 起）会同时扫 <code>running</code> 和 <code>waiting</code> 两个队列——因为多模态预处理失败的 seq 会带着 <code>schedule.schedulable=false</code> 滞留在 <code>waiting</code>——把命中的 <code>SequenceStatus::FINISHED_ABORTED</code> 标上并 <code>num_aborted += 1</code>。真正释放 block/state 是在之后的 <code>free_seq</code> 与 <code>get_finished_seqs_info</code>，所以 abort 是一个“标记 + 排空”的两段式动作。</p>
+<p><strong>变体 2 — 集群扩容：一台新 worker 冷启动，与用户请求完全无关。</strong>
+与变体 1 不同，这里的触发是<strong>部署事件</strong>而不是用户操作。<code>WorkerBase.__init__</code>（<code>deepinfer/worker/base.py</code>）依次走 <code>init_model → init_dist → init_cache_engine → warm_up_model → capture_model</code>；<code>profile_num_available_blocks</code> 先 <code>all_reduce</code> 出所有 rank 的最小可用 block 数，<code>warm_up_model</code> 里 <code>model_runner.capture_model</code> 按 <code>build_graph_batch_sizes</code> 为每档 batch size 抓一张 CUDA graph，同时 <code>DecodePerfCache.load_decode_perf_cache</code> 尝试从磁盘读回历史延迟曲线，命中就跳过 <code>profile_decode_perf</code>。这就是为什么“热集群”的第二次扩容往往比第一次快一个数量级。</p>
+<p><strong>变体 3 — 用户发起一次多轮对话的第二轮。</strong>
+这次触发是<strong>同一会话的下一轮 prompt</strong>，但带上了上一轮已经落好的 KV block。<code>Scheduler::add_sequence</code> 在 <code>engine_type == EngineType::NORMAL</code> 时走 <code>seq-&gt;reserve_output_tokens()</code> + <code>seq-&gt;cache.block_table.reserve(_block_table_capacity(*seq))</code>，把历史 token 对应的 block 表容量提前预留；<code>Scheduler::schedule</code> 在挑批次时如果命中前缀缓存（<code>block_manager</code> 看到 block 仍被 pin 住），<code>num_cached_tokens_gpu</code> 会大于 0，从而只对新增 token 做 prefill。换句话说，变体 3 与主 trace 走的是同一条调度/forward/sample 链，但 <strong>side effect 从“从头算”变成“只算增量”</strong>，用户感知就是第二轮的首 token 延迟明显更低。</p>
+<p><strong>变体 4 — 用户拉长 <code>max_tokens</code> 触发 chunked prefill。</strong>
+最后一个变体把触发放在<strong>采样参数</strong>而不是用户点击上：用户把 <code>max_tokens</code> 设得很大、prompt 又长。此时 <code>chunked_prefill = true</code> 会让 <code>Scheduler::schedule</code> 把一次超长 prefill 切成多个 step——<code>_adjust_chunk_size</code> 负责保证不会切在多模态图片中间（<code>_is_inside_image_pad_region</code>），<code>prompt_limit = max_model_len</code>；每个 chunk 仍复用主 trace 里那条 <code>execute_model_step → forward → sample → post-process</code> 通道，只是 <code>is_prompt=true</code> 会跨多个 step。这条变体的 side effect 不在生成出多少 token，而在于<strong>调度层把“一个用户动作”摊平成多个异步 step</strong>，从而把显存峰值压到可接受范围。</p>
+
+</body>
+</html>

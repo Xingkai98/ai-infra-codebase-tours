@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — llama.cpp</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — llama.cpp</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（tests/test-speculative-rejection-sampling.cpp, scripts/snapdragon/qdc/tests/conftest.py, tools/server/tests/conftest.py, tools/server/tests/fixtures/mcp_burst_server.py, tools/server/tests/fixtures/mcp_crash_server.py, tools/server/tests/fixtures/mcp_echo_server.py, tools/server/tests/fixtures/mcp_grandchild_server.py, tools/server/tests/fixtures/mcp_malformed_server.py…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<pre><code class="language-json">{
+  &quot;runner&quot;: [
+    &quot;C++：CMake/CTest 执行 tests/test-speculative-rejection-sampling.cpp 这类带 main() 的独立测试二进制；团队选它是因为零第三方单测依赖，失败用 LOG_ERR 和非零退出码表达。&quot;,
+    &quot;Python 服务端：pytest 发现并运行 tools/server/tests/unit，pytest.ini 用 heavy、slow、serial 标记区分重模型/慢/串行用例；选 pytest 是因为 fixture、参数化和 marker 足够覆盖本地服务器集成测试。&quot;,
+    &quot;Python 端侧：pytest 运行 scripts/snapdragon/qdc/tests，conftest.py 用 session 级 Appium driver 连接设备；选 Appium 是为了在真机/模拟器上复现 QDC 场景。&quot;,
+    &quot;UI 组件故事：Storybook 承载 ui/apps/chat/tests/stories 下的 stories；选 Storybook 是为了在浏览器里按组件状态逐个预览和验证交互。&quot;
+  ],
+  &quot;test_data&quot;: [
+    &quot;C++：测试函数内联构造 common_params、sampling 参数和随机草稿分布 q；parse_n_trials_arg 只负责 --n-trials，没有通用工厂。&quot;,
+    &quot;服务端：SpecCase dataclass + CASES/PROMPTS 常量定义模型、阈值和提示词；test_speculative.py 用 ServerPreset.stories15m_moe() 与 create_server() 工厂重置全局 server。&quot;,
+    &quot;UI：fixtures.ts 里的 createMessage、createUploadedFile、seedStores、installFakeServer、openScreenConversation 等工厂/播种函数构建消息、附件、MCP 状态和假服务器。&quot;,
+    &quot;MCP 外部进程：tools/server/tests/fixtures/mcp_*.py 是可控的 stdio JSON-RPC 假服务，用来复现 burst、crash、malformed、slow、grandchild 等边界。&quot;
+  ],
+  &quot;browser_driver&quot;: &quot;scripts/snapdragon/qdc/tests/conftest.py 用 Appium 的 webdriver.Remote 连接 http://127.0.0.1:4723/wd/hub，驱动真机/模拟器跑 QDC 用例；服务端和 C++ 测试不使用浏览器驱动。&quot;,
+  &quot;network_stubbing&quot;: [
+    &quot;UI 故事用 installFakeServer 替换 window.fetch，拦截 /v1/chat/completions、/props、/v1/models，并用 ReadableStream 模拟 SSE 流。&quot;,
+    &quot;服务端测试不 mock HTTP：启动真实本地 llama-server，用 ServerProcess.make_request 访问接口；模型通过 download_file 从 Hugging Face 下载。MCP 测试用 mcp_*.py 假子进程替代外部 MCP 服务。&quot;
+  ],
+  &quot;anything_else&quot;: [
+    &quot;pytest-xdist 并行：tools/server/tests/conftest.py 读取 workerinput，为每个 worker 分配不同 PORT，避免端口冲突。&quot;,
+    &quot;filelock：load_server_presets 用 FileLock 串行化跨 worker 的模型下载/预设加载，防止并发写坏缓存。&quot;,
+    &quot;pytest markers：pytest.ini 定义 heavy、slow、serial；heavy 用例需要大模型和 GPU，可按 marker 筛选。&quot;,
+    &quot;断言方式：C++ 手动记录 ok/LOG_ERR 并返回非零；pytest 用普通 assert；UI 故事靠 fixture 播种和替身让故事自己断言或展示。&quot;,
+    &quot;QDC 报告：pytest_sessionfinish 读取 results.xml 并调用 write_qdc_log 写入设备日志。&quot;
+  ],
+  &quot;lifecycle&quot;: {
+    &quot;ctest_cpp&quot;: [
+      &quot;CTest 发现并启动 test-speculative-rejection-sampling 可执行文件&quot;,
+      &quot;main() 解析 --n-trials，common_init() 初始化公共参数&quot;,
+      &quot;common_params_parse() 解析模型参数，llama_backend_init() 初始化后端&quot;,
+      &quot;test_speculative_rejection_sampling() 加载目标模型、处理 prompt、采样并跑 n_trials 次拒绝采样&quot;,
+      &quot;逐 token 比较经验分布与目标分布，失败打印 LOG_ERR 并返回 1&quot;,
+      &quot;llama_backend_free() 清理，进程退出码交给 CTest 汇总&quot;
+    ],
+    &quot;pytest_server&quot;: [
+      &quot;pytest 读取 pytest.ini 和 conftest.py&quot;,
+      &quot;session 级 configure_worker_port 为当前 xdist worker 设置 PORT&quot;,
+      &quot;session 级 load_server_presets 在 FileLock 下调用 ServerPreset.load_all()&quot;,
+      &quot;每个测试前由测试自己的 fixture/工厂准备 ServerPreset 或 ServerProcess&quot;,
+      &quot;测试启动本地 llama-server，发 HTTP 请求并 assert 响应/指标&quot;,
+      &quot;after-each stop_server_after_each_test 停止 server_instances 中的所有服务&quot;,
+      &quot;session 结束打印 pytest 汇总；heavy/slow 可按 marker 筛选&quot;
+    ],
+    &quot;pytest_qdc&quot;: [
+      &quot;pytest 读取 scripts/snapdragon/qdc/tests/conftest.py&quot;,
+      &quot;session 级 autouse driver fixture 创建 Appium webdriver.Remote&quot;,
+      &quot;测试在真机/模拟器上执行 QDC 用例&quot;,
+      &quot;pytest_sessionfinish 读取 results.xml 并写 QDC 日志&quot;,
+      &quot;pytest 打印最终结果&quot;
+    ],
+    &quot;storybook_ui&quot;: [
+      &quot;Storybook 加载 ui/apps/chat/tests/stories 下的故事&quot;,
+      &quot;故事 beforeEach 调用 seedStores/seedNewChat 等播种全局 store&quot;,
+      &quot;需要网络的故事调用 installFakeServer 替换 window.fetch，必要时用 openScreenConversation 导入 IndexedDB 会话&quot;,
+      &quot;故事渲染组件并执行交互/可视化检查&quot;,
+      &quot;beforeEach 返回的 restore 回滚 store、fetch 和 IndexedDB 测试数据&quot;
+    ]
+  },
+  &quot;shared_setup&quot;: [
+    &quot;tools/server/tests/conftest.py：所有服务端 pytest 继承 configure_worker_port（按 xdist worker 分配端口）、stop_server_after_each_test（每个测试后停 server）、load_server_presets（session 级 FileLock 下加载预设）。&quot;,
+    &quot;scripts/snapdragon/qdc/tests/conftest.py：session 级 autouse driver 为所有 QDC 测试创建同一个 Appium 会话；pytest_sessionfinish 统一写 results.xml。&quot;,
+    &quot;ui/apps/chat/tests/stories/chat/form/fixtures.ts：seedStores 统一覆盖 server/models/settings/conversations/tools/MCP 等 store，并返回 restore 供 beforeEach 清理。&quot;,
+    &quot;ui/apps/chat/tests/stories/chat/screen/chat-screen.fixtures.ts：installFakeServer 提供聊天流式响应；seedNewChat/openScreenConversation 把单模型服务器状态和 IndexedDB 会话准备好。&quot;
+  ]
+}
+</code></pre>
+<h2>2. Map what's tested, and what isn't</h2>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;tools/server&quot;,
+      &quot;test&quot;: &quot;tools/server/tests/unit&quot;,
+      &quot;count&quot;: 16,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;tests&quot;,
+      &quot;tests&quot;: &quot;保护用户拿到的生成结果：验证 speculative rejection sampling 在任意 draft 分布下仍保持 target 分布；这是 1 个根级 C++ 测试，对应 common/sampling.cpp 的采样逻辑，不绑定单一源码目录。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;scripts/snapdragon/qdc/tests&quot;,
+      &quot;tests&quot;: &quot;保护端侧真机测试的可重复性：本批只有 Appium driver 和 results.xml 上传等 conftest 夹具，0 个实际用例。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;tools/server/tests/fixtures&quot;,
+      &quot;tests&quot;: &quot;保护 MCP 客户端在真实故障下不把用户卡死：假服务器覆盖正常回声、崩溃、超时、畸形 JSON、通知与响应同包、孙进程占住管道等场景；是 helper，0 个独立用例。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;ui/apps/chat/tests/stories&quot;,
+      &quot;tests&quot;: &quot;保护聊天界面的可见状态：构造表单、消息、屏幕、MCP、语音、Markdown 表格、Mermaid 图和假 Hugging Face 账户等 Storybook 夹具；本批 0 个可执行断言。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;ui/apps/chat/demo/fixtures&quot;,
+      &quot;tests&quot;: &quot;保护演示/回放体验：生成确定性的合成对话 trace；这是 demo 数据，不是测试目录，本批 0 个断言。&quot;
+    }
+  ],
+  &quot;untested&quot;: [
+    &quot;scripts/snapdragon/qdc&quot;
+  ]
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<pre><code class="language-json">[
+  {
+    &quot;idiom&quot;: &quot;system spec&quot;,
+    &quot;location&quot;: &quot;tools/server/tests/unit/test_spec_methods.py:188&quot;,
+    &quot;code&quot;: &quot;@pytest.mark.heavy\n@pytest.mark.slow\n@pytest.mark.parametrize(\&quot;case\&quot;, selected_cases(), ids=lambda c: c.name)\ndef test_spec_method(case: SpecCase):\n    server = make_server(case)\n    try:\n        server.start(timeout_seconds=1800)\n        outputs = generate(server)\n        m = spec_metrics(server)\n    finally:\n        server.stop()\n\n    accept_rate = m[\&quot;accepted_tokens\&quot;] / m[\&quot;draft_tokens\&quot;] if m[\&quot;draft_tokens\&quot;] else 0.0\n    accept_len = 1.0 + m[\&quot;accepted_tokens\&quot;] / m[\&quot;drafts\&quot;] if m[\&quot;drafts\&quot;] else 1.0\n    print(\n        f\&quot;SPEC_RESULT {case.name}: drafted={m['draft_tokens']:.0f} accepted={m['accepted_tokens']:.0f} \&quot;\n        f\&quot;steps={m['drafts']:.0f} accept_rate={accept_rate:.4f} accept_len={accept_len:.4f}\&quot;\n    )\n\n    assert all(outputs), f\&quot;{case.name}: at least one request returned no tokens\&quot;\n    assert m[\&quot;draft_tokens\&quot;] &gt; 0, f\&quot;{case.name}: no tokens were drafted\&quot;\n    assert m[\&quot;drafts\&quot;] &gt; 0, f\&quot;{case.name}: no speculative verification steps ran\&quot;\n    assert (\n        accept_rate &gt;= case.min_accept_rate\n    ), f\&quot;{case.name}: accept rate {accept_rate:.3f} &lt; {case.min_accept_rate}\&quot;\n    assert (\n        accept_len &gt;= case.min_accept_len\n    ), f\&quot;{case.name}: accept length {accept_len:.3f} &lt; {case.min_accept_len}\&quot;&quot;,
+    &quot;orientation&quot;: &quot;先看系统级：这个测试为每种投机解码方法启动真实 server、下载真实模型并请求 /completion，再读 /metrics 的累计计数，断言接受率与接受长度不低于阈值。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;request spec&quot;,
+    &quot;location&quot;: &quot;tools/server/tests/unit/test_speculative.py:26&quot;,
+    &quot;code&quot;: &quot;def test_with_and_without_draft():\n    global server\n    request = {\n        \&quot;prompt\&quot;: \&quot;I believe the meaning of life is\&quot;,\n        \&quot;temperature\&quot;: 0.2,\n        \&quot;top_k\&quot;: 5,\n        \&quot;seed\&quot;: 4242,\n        \&quot;n_predict\&quot;: 16,\n        \&quot;return_tokens\&quot;: True,\n    }\n\n    server.model_draft = None  # disable draft model\n    server.spec_type = None\n    server.start()\n    res = server.make_request(\&quot;POST\&quot;, \&quot;/completion\&quot;, data=request)\n    assert res.status_code == 200\n    tokens_no_draft = res.body[\&quot;tokens\&quot;]\n    server.stop()\n\n    # create new server with draft model\n    create_server()\n    server.start()\n    res = server.make_request(\&quot;POST\&quot;, \&quot;/completion\&quot;, data=request)\n    assert res.status_code == 200\n    assert res.body[\&quot;timings\&quot;][\&quot;draft_n\&quot;] &gt; 0\n    tokens_draft = res.body[\&quot;tokens\&quot;]\n\n    assert tokens_no_draft == tokens_draft\n\n    server.stop()\n    create_server()\n    assert server.spec_draft_n_max is not None\n    server.spec_synth_rates = [0.0] * server.spec_draft_n_max\n    server.start()\n    res = server.make_request(\&quot;POST\&quot;, \&quot;/completion\&quot;, data=request)\n\n    assert res.status_code == 200\n    assert res.body[\&quot;timings\&quot;][\&quot;draft_n\&quot;] &gt; 0\n    assert res.body[\&quot;timings\&quot;][\&quot;draft_n_accepted\&quot;] == 0\n    assert res.body[\&quot;tokens\&quot;] == tokens_no_draft&quot;,
+    &quot;orientation&quot;: &quot;换到请求层：先用没有 draft model 的 server 取一组 token，再用带 draft model 的 server 请求同一 prompt，断言两者 token 完全一致；最后把合成接受率设为 0，确认没有接受 draft token 时输出仍不变。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;shared-setup&quot;,
+    &quot;location&quot;: &quot;tools/server/tests/unit/test_speculative.py:22&quot;,
+    &quot;code&quot;: &quot;@pytest.fixture(autouse=True)\ndef fixture_create_server():\n    return create_server()&quot;,
+    &quot;orientation&quot;: &quot;再看共享 setup：这个 autouse fixture 在每个测试前自动调用 create_server()，把全局 server 重置成带 draft model 的标准配置，避免上一个测试留下的状态影响下一个测试。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;factory&quot;,
+    &quot;location&quot;: &quot;tools/server/tests/unit/test_spec_methods.py:111&quot;,
+    &quot;code&quot;: &quot;def make_server(case: SpecCase) -&gt; ServerProcess:\n    server = ServerProcess()\n    server.model_hf_repo = None\n    server.model_hf_file = None\n    server.model_file = model_path(case.target)\n    server.n_ctx = 1024\n    server.n_slots = 1\n    server.n_gpu_layer = int(os.environ.get(\&quot;N_GPU_LAYERS\&quot;, 99))\n    server.fa = \&quot;on\&quot;\n    server.temperature = 0.0\n    server.server_metrics = True\n    server.spec_type = case.spec_type\n    server.spec_draft_n_gpu_layer = server.n_gpu_layer\n    if case.draft:\n        server.model_draft = model_path(case.draft)\n    if case.n_max:\n        server.spec_draft_n_max = case.n_max\n    return server&quot;,
+    &quot;orientation&quot;: &quot;这里把范围再缩小到数据工厂：make_server 把一个 SpecCase 数据对象翻译成可启动的 ServerProcess，负责下载目标模型、可选下载 draft 模型，并设置上下文、GPU 层数、投机方法和 metrics 开关。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;standalone harness&quot;,
+    &quot;location&quot;: &quot;tests/test-speculative-rejection-sampling.cpp:198&quot;,
+    &quot;code&quot;: &quot;int main(int argc, char ** argv) {\n    std::setlocale(LC_NUMERIC, \&quot;C\&quot;);\n\n    common_params params;\n    params.n_ctx = 256;\n\n    common_init();\n\n    auto parsed = parse_n_trials_arg(argc, argv, 5000);\n    if (!parsed) {\n        return 1;\n    }\n    const int fargc = (int) parsed-&gt;argv.size() - 1;\n\n    if (!common_params_parse(fargc, parsed-&gt;argv.data(), params, LLAMA_EXAMPLE_COMMON)) {\n        return 1;\n    }\n\n    LOG(\&quot;Using target model '%s'\\n\&quot;, params.model.path.c_str());\n\n    llama_backend_init();\n\n    const int result = test_speculative_rejection_sampling(params, parsed-&gt;n_trials);\n    if (result == 0) {\n        LOG(\&quot;\\nAll tests passed.\\n\&quot;);\n    } else {\n        LOG(\&quot;\\nSome tests failed.\\n\&quot;);\n    }\n\n    llama_backend_free();\n    return result;\n}&quot;,
+    &quot;orientation&quot;: &quot;最后看 C++ 独立入口：main 解析 --n-trials、初始化 llama 后端、调用统计测试函数，并用返回码告诉 CI 通过还是失败；真正的分布断言在 test_speculative_rejection_sampling 里完成。&quot;
+  }
+]
+</code></pre>
+
+</body>
+</html>

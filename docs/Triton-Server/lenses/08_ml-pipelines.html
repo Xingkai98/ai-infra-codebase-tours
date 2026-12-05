@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — Triton Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — Triton Server</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（qa/L0_response_cache/cache_key_model.py, qa/L0_response_cache/generate_cache_key_models.py, python/openai/openai_frontend/engine/utils/tokenizer.py, qa/L0_backend_onnxruntime/gen_io_pooling_models.py, qa/L0_batcher/preserve_ordering_cache_test.py, qa/L0_custom_model_config/test.sh, qa/L0_initializer_as_input/generate_test_model.py, qa/L0_io/gen_libtorch_model.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<p>先给结论：这批源码不是一条统一的大模型推理流水线，而是 Triton Server 的 QA / 模型生成器集合。下面沿最完整、最可验证的请求路径画图：客户端 → Triton HTTP/gRPC → Python backend 的 <code>cache_key</code> 模型 → <code>SUM</code>/<code>MAX</code> → 响应；<code>response cache</code> 是旁路。其他 ONNX / LibTorch 文件主要是替换中间“模型计算”那一格。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Input loading</td>
+<td>客户端 NumPy <code>(M,N) int32</code>（batch 版 <code>(B,D)</code>）→ HTTP/gRPC 请求字节</td>
+<td>GLUE</td>
+<td>客户端用 <code>InferInput</code> + <code>set_data_from_numpy(binary_data=True)</code> 直接发二进制张量，而不是发 JSON/base64 或让服务端读文件。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Preprocessing / request normalization</td>
+<td>HTTP/gRPC 请求字节 → <code>INPUT</code> NumPy 数组 <code>(M,N) int32</code></td>
+<td>GLUE</td>
+<td>Triton 按 <code>config.pbtxt</code> 校验 name/dtype/dims；模型侧只做 <code>pb_utils.get_input_tensor_by_name(...).as_numpy()</code>，不在服务端做归一化、缩放、tokenization。</td>
+</tr>
+<tr>
+<td>2b</td>
+<td>Response cache lookup（旁路）</td>
+<td>请求 key（输入张量 + <code>parameters</code>）→ 命中则直接拿缓存的 <code>SUM</code>/<code>MAX</code>，未命中才进模型</td>
+<td>GLUE</td>
+<td>团队选择启用 Triton 内置 <code>response_cache { enable: true }</code>，而不是在业务层自己写缓存；重复请求可以跳过下面的模型计算。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Encoder</td>
+<td>跳过：<code>(M,N) int32</code> 不压成 learned embedding，直接按行处理</td>
+<td>GLUE</td>
+<td>这里没有 CNN/Transformer 编码器；另一个团队可能先把每行编码成向量再输出。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Decoder / head（模型计算）</td>
+<td><code>(M,N) int32</code> → <code>SUM (M,) int64</code>、<code>MAX (M,) int32</code>；batch 版 <code>(B,D) int32</code> → <code>(B,1)</code></td>
+<td>GLUE（手写归约，不是 <code>THE NEURAL NET</code>）</td>
+<td>团队用 <code>max(axis=-1)</code> 和 <code>sum(axis=-1, dtype=int64)</code> 做归约，支持配置 <code>reduction=max</code> 和请求参数 <code>scale</code>；另一个团队可能训练分类/回归 head，或换成 ONNX/LibTorch 计算图。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>Tokenizer / label map</td>
+<td>跳过：输出名 <code>SUM</code>、<code>MAX</code> 本身就是最终机器可读结果</td>
+<td>GLUE</td>
+<td>没有 class-id→label 映射，也没有 detokenization；另一个团队可能把输出 id 映射成人类可读标签或文本。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>Decoding strategy</td>
+<td>跳过：没有逐 token 循环；cache hit 时直接返回缓存的张量</td>
+<td>GLUE</td>
+<td>这里靠确定性归约和响应缓存；另一个团队可能实现 argmax、beam search、sampling 等生成循环。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>检查点 / 权重（不在请求主路）</strong>：<code>cache_key</code> 这条路径没有训练权重。<code>generate_engine.py</code> 是旁路：HF/TensorRT-LLM 模型路径 → <code>LLM(...)</code> → <code>engine.save(engines_path)</code>；<code>tokenizer.py</code> 只是加载并缓存 tokenizer。它们是“准备模型/词表”的离线或启动步骤，不是一次输入经过的 stage。</p>
+<p><strong>这条路径缺少</strong>：<code>THE NEURAL NET</code>、真正的 tokenizer、label map、decoding loop。若把 ONNX / LibTorch 测试模型换进来，Stage 4 会变成 <code>Add</code>/<code>Sub</code>/<code>MatMul</code> 等计算图；若把 <code>generate_engine.py</code> 的 TensorRT-LLM 引擎换进来，encoder/decoder 会在引擎内部，但爬取源码没有给出 per-prompt 的生成循环，不能在这张图上假装它存在。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p>这份 crawl 不是一个完整的生产 pipeline，而是 Triton 的 QA/plumbing 集合；最接近“数据进、答案出”的主链是 OpenAI frontend + TensorRT-LLM。<code>qa/L0_*</code> 多数在测缓存、批处理、队列、配置和实例更新，我会把它们当服务端管道，不把测试脚本硬说成模型层。下面按 slot 只给有源码证据的卡，缺失槽位在卡间点明。</p>
+<p><strong>Card 1 (输入加载 / input loading): <code>qa/L0_libtorch_instance_group_kind_model/client.py</code> 把 QA 输入合同硬编码成两个 <code>[1,16]</code> FP32 张量。</strong>
+用户侧看到的是两个固定长度向量：<code>INPUT0</code> 是 0..15，<code>INPUT1</code> 是 32..47，客户端用 <code>httpclient.InferInput(&quot;INPUT0&quot;, [1,16], &quot;FP32&quot;)</code> 和 <code>INPUT1</code> 建请求（<code>client.py:58-65</code>）。模型必须返回同形状的 <code>OUTPUT__0</code> 和 <code>OUTPUT__1</code>，测试才用 <code>input0+input1</code> 与 <code>input0-input1</code> 对比（<code>client.py:79-86</code>）。这里没有 OpenAI 文本入口；真正的文本输入加载产品代码不在这份 crawl 里，只有 gRPC/HTTP QA 客户端。失败路径由 <code>InferenceServerException</code> 和 <code>client_timeout</code> 体现，例如缓存测试里请求超时/无响应会 <code>self.fail</code>（<code>preserve_ordering_cache_test.py:54-66</code>）。硬编码的 <code>16</code>、FP32 和数值区间是测试合同，不是训练权重常量。</p>
+<p><strong>Card 2/3 (preprocessing / encoder): 这两个槽位在这份源码里没有独立实现。</strong>
+文本 tokenization 我放到后面的 tokenizer 卡，不把它重复成图像式 resize/normalize；这份 crawl 里没有 <code>(720,1280,3)→(224,224,3)</code> 这类 shape transform。也没有一个单独把输入压成 hidden representation 的 encoder 文件；LLM 是 decoder-only，编码和生成都在 TensorRT-LLM engine 内部。</p>
+<p><strong>Card 4 (decoder/head): <code>qa/L0_openai/generate_engine.py</code> 用 TensorRT-LLM <code>LLM</code> 构建 decoder，并硬编码 <code>dtype=&quot;float16&quot;</code>、<code>max_batch_size=128</code>。</strong>
+这一槽位把“模型路径”变成可服务的生成引擎：<code>LLM(model, dtype=&quot;float16&quot;, max_batch_size=128, build_config=config, guided_decoding_backend=&quot;xgrammar&quot;, lora_config=lora_config)</code> 在 <code>generate_engine.py:44-51</code>。输入是 token id 序列，输出在 TensorRT-LLM 内部变成 logits/next-token；源码没有写死 <code>seq_len</code> 或 <code>vocab_size</code>，只限制 batch 到 128。<code>BuildConfig(plugin_config=PluginConfig(gemm_plugin=&quot;auto&quot;))</code> 在 L35，<code>float16</code> 和 <code>gemm_plugin=&quot;auto&quot;</code> 会改变数值/性能路径，换掉它们可能让同一权重表现不同。这个文件不包含 <code>forward</code> 实现，真正的 decoder 在 <code>tensorrt_llm</code> 依赖里；所以这里更像“decoder 的装配说明书”，不是完整网络代码。</p>
+<p><strong>Card 5 (tokenizer / label map): <code>python/openai/openai_frontend/engine/utils/tokenizer.py</code> 是约 106 行的 tokenizer 适配层，并原地缓存 <code>all_special_ids</code>、<code>all_special_tokens</code> 和 <code>len</code>。</strong>
+用户文本先经过这一层变成模型可读的 token id，生成结束后再靠同一套 vocabulary 把 id 变回文本；源码本身不定义词表，词表合同来自 <code>AutoTokenizer.from_pretrained</code>（<code>tokenizer.py:90-95</code>）。进入的是模型名/路径和 <code>trust_remote_code</code>、<code>tokenizer_revision</code> 等参数，出来的是 HuggingFace tokenizer 对象；没有固定张量 shape，只有变长 token 序列。<code>get_cached_tokenizer</code> 在 L48-L50 缓存特殊 token 集合和长度，避免 transformers 每次重算；<code>CachedTokenizer</code> 在 L52-L67 原地替换 <code>__class__</code>。硬编码的 <code>tokenizer_mode=&quot;auto&quot;</code>、<code>trust_remote_code=False</code> 和 slow/fast 分支（L70-L106）会改变分词结果；换 <code>tokenizer_name</code> 或 revision 等于换 vocabulary，权重会看不懂新 id。</p>
+<p><strong>Card 6 (checkpoints): <code>qa/L0_openai/generate_engine.py</code> 把 HuggingFace 权重加载/编译成 TensorRT-LLM engine，并保存到 <code>engines_path</code>；LoRA 适配器的目标层和 rank 是硬编码的。</strong>
+这一槽位决定“训练好的东西从磁盘哪里来、以什么格式被服务”：<code>LLM(model, ...)</code> 接收 HF model id/path，<code>engine.save(engines_path)</code> 在 <code>generate_engine.py:53</code> 写出 engine 目录。<code>LoraConfig(lora_target_modules=[&quot;attn_q&quot;,&quot;attn_k&quot;,&quot;attn_v&quot;], max_lora_rank=8, max_loras=4, max_cpu_loras=8)</code> 在 L37-L42，说明 LoRA 只挂在 attention 的 q/k/v 上；LoRA 可以理解成给大模型加几张可替换的小便签，换 target modules 或 rank 会让已有 adapter 对不上。<code>dtype=&quot;float16&quot;</code>、<code>max_batch_size=128</code>（L46-L47）也是 checkpoint/engine 构建常量，不是运行时随便调的。仓库里其他 QA 还会生成 TorchScript <code>.pt</code>（<code>gen_libtorch_model.py:87-91</code>）和 ONNX <code>.onnx</code>（<code>gen_io_pooling_models.py</code>），说明 Triton 的 checkpoint 可以是多种文件格式；但 LLM 主链对应的是 TensorRT-LLM engine。</p>
+<p><strong>Card 7 (decoding strategy): <code>qa/L0_openai/generate_engine.py</code> 把生成可靠性层设成 <code>guided_decoding_backend=&quot;xgrammar&quot;</code>，没有 beam search、fallback 或阈值代码。</strong>
+用户看到的“答案”不是裸 logits，而是被结构化约束后的 token 序列；xgrammar 在 <code>generate_engine.py:49</code> 被传给 <code>LLM</code>，负责 guided decoding/语法约束，像给生成器一条带护栏的车道。源码没有展示 beam width、temperature、top-p 或 fallback 分支；这些策略要么在 TensorRT-LLM 内部默认值里，要么不在这份 crawl 中。能确定的硬编码只有 <code>guided_decoding_backend=&quot;xgrammar&quot;</code>，它不改变权重，但会改变输出是否合法、是否满足 JSON/grammar 约束。<code>max_batch_size=128</code> 和 <code>dtype=&quot;float16&quot;</code> 在 L46-L47 是 serving 常量，不是 decoding 采样参数。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>代表输入选 <code>cache_key</code> Python 模型的一次 infer 请求：输入是 INT32 矩阵 <code>[[1, 5, 2], [4, 3, 0]]</code>，shape 为 <code>(2, 3)</code>，请求参数为 <code>{&quot;scale&quot;: 2}</code>。假设这是 response cache miss，所以请求会进入 <code>execute()</code>；若缓存命中，Triton 会在模型代码之前直接复用旧响应。这个模型不是神经网络，下面的 <code>encoder</code> 只能类比为“把一行数字压成一个代表值”的归约步骤。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>步骤</th>
+<th>解剖阶段</th>
+<th>发生了什么（含形状/值）</th>
+<th>位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>声明输入契约</td>
+<td><code>input</code></td>
+<td>配置声明 <code>INPUT</code> 是 <code>TYPE_INT32</code>、<code>dims: [-1, -1]</code>，且 <code>max_batch_size: 0</code>，所以本例按非批处理矩阵处理。</td>
+<td><code>qa/L0_response_cache/generate_cache_key_models.py:35-36</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>请求进入 <code>execute()</code></td>
+<td><code>input</code></td>
+<td><code>requests</code> 列表长度为 <code>1</code>，循环取出这个请求准备处理。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:41-43</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>把张量暴露成 NumPy 数组</td>
+<td><code>preprocess</code></td>
+<td>Triton 已把协议里的原始字节还原成张量；<code>as_numpy()</code> 后得到 <code>data</code>，shape <code>(2, 3)</code>，值 <code>[[1, 5, 2], [4, 3, 0]]</code>，dtype <code>int32</code>。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:44</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>解析请求参数</td>
+<td><code>preprocess</code></td>
+<td><code>request.parameters()</code> 被 JSON 解析成 <code>{&quot;scale&quot;: 2}</code>，后面用来缩放输出。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:45</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>沿最后一维算最大值</td>
+<td><code>encoder</code></td>
+<td><code>data.max(axis=-1, keepdims=False)</code> 把每行压成一个最大值，得到 <code>maximum = [5, 4]</code>，shape <code>(2,)</code>，dtype <code>int32</code>。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:46</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>沿最后一维求和</td>
+<td><code>encoder</code></td>
+<td><code>data.sum(axis=-1, dtype=np.int64, keepdims=False)</code> 把每行求和并提升为 <code>int64</code>，得到 <code>total = [8, 7]</code>，shape <code>(2,)</code>。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:47</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>按 <code>reduction</code> 选择 <code>total</code></td>
+<td><code>decoder/head</code></td>
+<td>本例 <code>self.reduction</code> 是默认值 <code>&quot;sum&quot;</code>，所以不覆盖，<code>total</code> 仍是 <code>[8, 7]</code>、shape <code>(2,)</code>、dtype <code>int64</code>。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:48-49</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>用 <code>scale</code> 缩放 <code>total</code></td>
+<td><code>decoder/head</code></td>
+<td><code>[8, 7] * 2</code> 得到 <code>[16, 14]</code>，shape 仍为 <code>(2,)</code>，dtype 为 <code>int64</code>；注意 <code>maximum</code> 不受 <code>scale</code> 影响。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:50</code></td>
+</tr>
+<tr>
+<td>9</td>
+<td>构造两个输出张量</td>
+<td><code>decoder/head</code></td>
+<td>封装 <code>SUM = [16, 14]</code>（<code>int64</code>，shape <code>(2,)</code>）和 <code>MAX = [5, 4]</code>（<code>int32</code>，shape <code>(2,)</code>）。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:51-56</code></td>
+</tr>
+<tr>
+<td>10</td>
+<td>返回响应给调用方</td>
+<td><code>decoding</code></td>
+<td><code>responses</code> 长度为 <code>1</code> 并被返回；Triton 再按输出配置把 <code>SUM</code> 和 <code>MAX</code> 序列化回调用方，调用方最终拿到 <code>SUM=[16, 14]</code>、<code>MAX=[5, 4]</code>。</td>
+<td><code>qa/L0_response_cache/cache_key_model.py:59</code>；输出声明见 <code>qa/L0_response_cache/generate_cache_key_models.py:38-39</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 说明 ML 流水线的核心不是“调用模型”四个字，而是一连串带契约的 handoff：输入配置固定 dtype 和维数，<code>execute()</code> 里每一步都产生新的 shape/dtype，最后再按输出配置交还给调用方。<code>max</code> 和 <code>sum</code> 本身很简单，但把它们放进 Triton 后，缓存、请求参数、张量封装和响应序列化这些“管道”决定了调用方能不能稳定拿到结果。</p>
+
+</body>
+</html>

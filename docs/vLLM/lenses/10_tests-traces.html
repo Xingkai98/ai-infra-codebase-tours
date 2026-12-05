@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — vLLM</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（tests/v1/e2e/spec_decode/conftest.py, tests/conftest.py, .buildkite/lm-eval-harness/conftest.py, .buildkite/test_areas/benchmarks.yaml, .buildkite/test_areas/spec_decode.yaml, benchmarks/attention_benchmarks/batch_spec.py, tests/benchmarks/<strong>init</strong>.py, tests/benchmarks/test_audio_dataset.py…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<p>{
+&quot;runner&quot;: &quot;pytest — 用 fixture、marker、参数化和 conftest.py 统一组织单元测试、端到端测试和 CLI 测试；Buildkite 直接执行 pytest -v -s，并按测试组自动分片。&quot;,
+&quot;test_data&quot;: &quot;pytest fixture 加测试内小工厂/内联字面量 — 共享 tokenizer、JSON schema、随机参数和媒体样本；每个测试只拼自己需要的 dict、JSONL、WAV/PNG 或参数对象，减少对真实模型和外部数据的依赖。&quot;,
+&quot;network_stubbing&quot;: &quot;aiohttp.test_utils.TestServer、自定义 _FakeSession/<em>FakeResponse、monkeypatch、unittest.mock — 用本地 SSE/HTTP 服务或脚本化流替代真实 vLLM/OpenAI 服务；HuggingFace 下载等外部调用用 patch/MagicMock 拦住。&quot;,
+&quot;cli_runner&quot;: &quot;subprocess — CLI 端到端测试直接执行 vllm bench、vllm serve 等命令，检查退出码、stdout/stderr 和 JSON 输出。&quot;,
+&quot;assertions&quot;: &quot;pytest.raises/pytest.approx、numpy.testing、torch.testing — 覆盖异常、浮点误差、数组和张量比较。&quot;,
+&quot;ci_sharding&quot;: &quot;Buildkite automatic_shard 加 pytest 命令 — 在 CI 层按测试组和文件依赖分片运行，不用 pytest-xdist 承担并行调度。&quot;,
+&quot;lifecycle&quot;: [
+&quot;CI 按 .buildkite/test_areas/*.yaml 选择测试组，进入 tests/ 或子目录执行 pytest -v -s ...；pytest 收集 test</em><em>.py 和各级 conftest.py。&quot;,
+&quot;启动阶段加载 tests/conftest.py：安装 tblib 的 pickling_support，按 cgroup CPU quota 设置 OMP_NUM_THREADS，避免 torch 线程池超配。&quot;,
+&quot;建立 session 级资源：release_dynamo_tracked_fakes 等 session autouse fixture；测试文件内 session 级 fixture（如 hf_tokenizer）按需获取。&quot;,
+&quot;每个测试前执行 autouse fixture：init_test_http_connection 重置全局 HTTP client；cleanup_fixture 判断是否做全局清理；局部 fixture 构造 sampling_config、model_name、dist_init、workspace_init、sample_json_schema 等。&quot;,
+&quot;测试体运行：可直接调用函数，也可用 aiohttp TestServer/伪造 session 测请求函数，或用 subprocess 调 vllm bench CLI。&quot;,
+&quot;测试后 teardown：yield fixture 的清理逻辑执行，如 reset_torch_dynamo、cleanup_dist_env_and_memory、reset_workspace_manager、删除临时文件；异常继续抛给 pytest。&quot;,
+&quot;pytest 汇总通过/失败并打印报告；CI 再按 Buildkite 步骤收集日志和分片结果。&quot;
+],
+&quot;shared_setup&quot;: {
+&quot;tests/conftest.py&quot;: &quot;全局 autouse fixtures：init_test_http_connection、cleanup_fixture；全局资源/数据 fixture：dist_init、default_vllm_config、workspace_init、narrow_dummy_fp8_weights、sample_json_schema、release_dynamo_tracked_fakes；模块导入前处理 tblib pickling 和 OMP_NUM_THREADS。&quot;,
+&quot;tests/v1/e2e/spec_decode/conftest.py&quot;: &quot;sampling_config、model_name，以及 autouse reset_torch_dynamo，每个 spec decode e2e 测试后重置 torch dynamo。&quot;,
+&quot;.buildkite/lm-eval-harness/conftest.py&quot;: &quot;pytest_addoption 增加 --config-list-file/--tp-size；pytest_generate_tests 按配置文件动态参数化 config_filename。&quot;,
+&quot;tests/benchmarks/</em>.py&quot;: &quot;局部 session fixture（如 hf_tokenizer）、pytestmark = pytest.mark.skip_global_cleanup、_write_jsonl/<em>args_for</em>* 等小工厂，按测试文件自建数据。&quot;
+}
+}</p>
+<h2>2. Map what's tested, and what isn't</h2>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;vllm/benchmarks&quot;,
+      &quot;test&quot;: &quot;tests/benchmarks&quot;,
+      &quot;count&quot;: 113,
+      &quot;tier&quot;: &quot;WARM&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;tests/v1/e2e/spec_decode&quot;,
+      &quot;tests&quot;: &quot;本次抓取只见 conftest.py 提供 sampling_config、model_name 和 torch._dynamo.reset 夹具；可见 test 函数为 0，真实 e2e 用例未出现在输入中。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;.buildkite/lm-eval-harness&quot;,
+      &quot;tests&quot;: &quot;仅 conftest.py 为 LM eval harness 注册 --config-list-file、--tp-size 并按配置列表参数化，不是业务单测。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;.buildkite/test_areas&quot;,
+      &quot;tests&quot;: &quot;CI YAML 编排 benchmarks、spec_decode 等作业的设备、超时和依赖，不是 pytest 测试代码本身。&quot;
+    }
+  ],
+  &quot;untested&quot;: [
+    &quot;benchmarks/attention_benchmarks&quot;
+  ]
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<pre><code class="language-json">[
+  {
+    &quot;idiom&quot;: &quot;unit&quot;,
+    &quot;location&quot;: &quot;tests/benchmarks/test_sampling_params.py:128&quot;,
+    &quot;code&quot;: &quot;    def test_zero_range_ratio_gives_constant_lengths(self):\n        rng = np.random.default_rng(7)\n        input_lens, output_lens, _ = get_sampling_params(\n            rng, 20, 0.0, 128, 64, self._tok()\n        )\n        assert np.all(input_lens == 128)\n        assert np.all(output_lens == 64)&quot;,
+    &quot;orientation&quot;: &quot;准备固定随机种子和假 tokenizer，调用 get_sampling_params 生成 20 个请求的长度；断言 range_ratio 为 0 时输入和输出长度都保持常量。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;integration&quot;,
+    &quot;location&quot;: &quot;tests/benchmarks/test_responses_request_func.py:173&quot;,
+    &quot;code&quot;: &quot;def test_request_payload_is_accepted_by_the_server_schema():\n    \&quot;\&quot;\&quot;Every field sent must be a real ResponsesRequest field.\n\n    This is what makes the backend safe to list in OPENAI_COMPATIBLE_BACKENDS:\n    the flags that membership enables have to reach the model, and the server\n    drops unknown fields without complaining.\n    \&quot;\&quot;\&quot;\n    from vllm.entrypoints.openai.responses.protocol import ResponsesRequest\n\n    sampling = {\n        \&quot;temperature\&quot;: 0.7,\n        \&quot;top_p\&quot;: 0.9,\n        \&quot;top_k\&quot;: 20,\n        \&quot;min_p\&quot;: 0.05,\n        \&quot;frequency_penalty\&quot;: 0.2,\n        \&quot;presence_penalty\&quot;: 0.1,\n        \&quot;repetition_penalty\&quot;: 1.05,\n    }\n    seen: dict = {}\n    output = run(\n        [PREAMBLE, text_delta(\&quot;hi\&quot;), usage_event(5, 1)],\n        seen=seen,\n        extra_body=sampling,\n        ignore_eos=True,\n        model_name=\&quot;served-alias\&quot;,\n        request_id=\&quot;bench-7\&quot;,\n        extra_headers={\&quot;x-team\&quot;: \&quot;perf\&quot;},\n    )\n\n    assert output.success\n    # --served-model-name wins over --model, as on the other backends.\n    assert seen[\&quot;payload\&quot;][\&quot;model\&quot;] == \&quot;served-alias\&quot;\n    # The route is behind validate_json_request, which 415s a missing type.\n    assert seen[\&quot;headers\&quot;][\&quot;Content-Type\&quot;] == \&quot;application/json\&quot;\n    assert seen[\&quot;headers\&quot;][\&quot;x-request-id\&quot;] == \&quot;bench-7\&quot;\n    assert seen[\&quot;headers\&quot;][\&quot;x-team\&quot;] == \&quot;perf\&quot;\n    assert seen[\&quot;payload\&quot;] == {\n        \&quot;model\&quot;: \&quot;served-alias\&quot;,\n        \&quot;input\&quot;: \&quot;Why is the sky blue?\&quot;,\n        \&quot;max_output_tokens\&quot;: 16,\n        \&quot;stream\&quot;: True,\n        \&quot;store\&quot;: False,\n        \&quot;ignore_eos\&quot;: True,\n        **sampling,\n    }\n    assert set(seen[\&quot;payload\&quot;]) &lt;= set(ResponsesRequest.model_fields)\n    ResponsesRequest.model_validate(seen[\&quot;payload\&quot;])&quot;,
+    &quot;orientation&quot;: &quot;换到真实请求层：本地启动 SSE 测试服务器，让 bench 的 Responses 请求函数发送带采样参数、服务别名和自定义 header 的请求；服务器捕获 payload，测试断言响应成功、header 正确，并且 payload 字段全部能通过 ResponsesRequest 校验。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;e2e&quot;,
+    &quot;location&quot;: &quot;tests/benchmarks/test_bench_startup.py:27&quot;,
+    &quot;code&quot;: &quot;@pytest.mark.benchmark\ndef test_bench_startup_serves_matching_completion_after_restart(tmp_path):\n    port = get_open_port()\n    output = tmp_path / \&quot;startup.json\&quot;\n    cmd = [\n        \&quot;vllm\&quot;,\n        \&quot;bench\&quot;,\n        \&quot;startup\&quot;,\n        \&quot;--serve-cmd\&quot;,\n        f\&quot;vllm serve facebook/opt-125m --enforce-eager --port {port}\&quot;,\n        \&quot;--num-iters-cold\&quot;,\n        \&quot;1\&quot;,\n        \&quot;--num-iters-warmup\&quot;,\n        \&quot;0\&quot;,\n        \&quot;--num-iters-warm\&quot;,\n        \&quot;1\&quot;,\n        \&quot;--output-json\&quot;,\n        str(output),\n    ]\n    subprocess.run(cmd, check=True, timeout=900)\n    results = json.loads(output.read_text())\n    for phase in (\&quot;cold\&quot;, \&quot;warm\&quot;):\n        assert results[f\&quot;{phase}_verified_starts\&quot;] == 1\n        (ready,) = results[f\&quot;{phase}_ready_times\&quot;]\n        (first_token,) = results[f\&quot;{phase}_first_token_times\&quot;]\n        assert 0 &lt; ready &lt; first_token\n    with pytest.raises(ConnectionRefusedError):\n        socket.create_connection((\&quot;127.0.0.1\&quot;, port), timeout=1).close()&quot;,
+    &quot;orientation&quot;: &quot;再上一层驱动整个 CLI：用子进程运行 vllm bench startup，让它启动并重启一个 vllm serve 的 OPT 模型服务；测试读取冷/热两阶段 JSON，断言启动验证次数、ready 早于首 token，并确认进程结束后端口已关闭。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;factory&quot;,
+    &quot;location&quot;: &quot;tests/benchmarks/test_custom_dataset_chat_template_kwargs.py:55&quot;,
+    &quot;code&quot;: &quot;@pytest.mark.benchmark\ndef test_chat_template_kwargs_forwarded(tmp_path: Path) -&gt; None:\n    \&quot;\&quot;\&quot;--chat-template-kwargs must reach the client-side apply_chat_template.\&quot;\&quot;\&quot;\n    jsonl = tmp_path / \&quot;data.jsonl\&quot;\n    _write_one(jsonl)\n\n    tok = _RecordingTokenizer()\n    get_samples(_args(str(jsonl), {\&quot;thinking\&quot;: True}), tok)\n\n    assert tok.captured_kwargs == {\&quot;thinking\&quot;: True}&quot;,
+    &quot;orientation&quot;: &quot;换到测试数据构造：用 _write_one 写一行 JSONL 假数据，用 _args 组装命令行参数，把 chat_template_kwargs 传进 get_samples；断言 tokenizer 的 apply_chat_template 收到思考参数。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;shared-setup&quot;,
+    &quot;location&quot;: &quot;tests/benchmarks/test_plot_filters.py:56&quot;,
+    &quot;code&quot;: &quot;    @pytest.mark.parametrize(\n        \&quot;target,expected_count\&quot;,\n        [\n            (\&quot;5.0\&quot;, 1),\n            (\&quot;10.0\&quot;, 1),\n            (\&quot;1.0\&quot;, 1),\n        ],\n    )\n    def test_equal_to_numeric(self, target, expected_count):\n        \&quot;\&quot;\&quot;Test PlotEqualTo with numeric values.\&quot;\&quot;\&quot;\n        filter_obj = PlotEqualTo(\&quot;request_rate\&quot;, target)\n        result = filter_obj.apply(self.df_numeric)\n        assert len(result) == expected_count&quot;,
+    &quot;orientation&quot;: &quot;最后看共享初始化：setup_method 预先建好三个 DataFrame；该测试只用数值表，对 request_rate 做等值过滤，断言匹配行数。&quot;
+  }
+]
+</code></pre>
+
+</body>
+</html>

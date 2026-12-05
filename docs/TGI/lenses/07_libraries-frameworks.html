@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — TGI</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — TGI</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（backends/gaudi/server/text_generation_server/layers/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/layers/attention/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/layers/awq/quantize/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/layers/compressed_tensors/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/layers/gptq/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/layers/moe/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/models/<strong>init</strong>.py, backends/gaudi/server/text_generation_server/models/custom_modeling/<strong>init</strong>.py…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<p>说明：输入里 <code>gptq/__init__.py</code>、两个 <code>models/__init__.py</code>、<code>configuration_gemma3.py</code>、<code>idefics_config.py</code> 在爬取内容中被截断；下面这些文件的 LOC 标为“约/截断”，其余按可见内容计数。外部库不是本库模块，放在 Tier 4 说明。</p>
+<h2>依赖地图（先看谁 import 谁）</h2>
+<ul>
+<li><code>models/__init__.py</code>（<code>server/</code> 与 <code>backends/gaudi/</code>）→ <code>layers/__init__.py</code>、<code>layers/attention/__init__.py</code>、<code>custom_modeling/*</code> 配置、<code>utils/adapter</code>、<code>adapters/lora</code>。</li>
+<li><code>layers/__init__.py</code> → <code>tensor_parallel</code>、<code>linear</code>、<code>speculative</code>、<code>layernorm</code>、<code>conv</code>、<code>lora</code>（这些实现文件未在输入中）；Gaudi 版额外 → <code>fp8</code>。</li>
+<li><code>layers/attention/__init__.py</code> → <code>.common</code>、<code>.kv_cache</code> + 平台分支：<code>server/</code> 走 <code>.cuda/.rocm/.ipex</code>，<code>backends/gaudi/</code> 走 <code>.hpu</code>。</li>
+<li><code>layers/moe/__init__.py</code> → <code>layers/__init__.py</code>、<code>.fp8</code>、<code>.unquantized</code>、<code>.fused_moe</code>（Gaudi）或 <code>marlin</code>/<code>.gptq_marlin</code>（server）。</li>
+<li><code>layers/gptq/__init__.py</code> → <code>utils.weights</code>、平台 <code>.hpu</code> 或 <code>.ipex/.triton</code>、<code>awq.quantize</code>、<code>awq.conversion_utils</code>。</li>
+<li><code>layers/marlin/__init__.py</code> → <code>.fp8</code>、<code>.gptq</code>、<code>.marlin</code>。</li>
+<li><code>layers/awq/quantize/__init__.py</code> → <code>.hpu</code> 或 <code>.ipex/.cuda</code>。</li>
+<li><code>layers/compressed_tensors/__init__.py</code> → <code>.loader</code>。</li>
+<li><code>metadata_kernels.py</code> → <code>torch</code>、<code>triton</code>、<code>utils.import_utils</code>、<code>utils.log</code>。</li>
+<li>配置类 → <code>transformers</code>；<code>config.h</code> 无 import；<code>.pre-commit-config.yaml</code> 是工具链。</li>
+</ul>
+<hr />
+<h2>Tier 1 — 公共入口与模型工厂：用户代码最先碰到的门面</h2>
+<p><strong><code>server/text_generation_server/models/__init__.py</code>（约 600+ 行，截断）</strong><br />
+这是通用后端的模型登记表和工厂入口。用户传 <code>model_id</code>、量化方式、<code>speculate</code> 等参数，<code>get_model</code> 把它们变成具体的 <code>Model</code> 对象。要留意的设计是：可选模型用 <code>try/except ImportError</code> 包起来，导入失败只降级 <code>FLASH_ATTENTION</code>，不会让整个包起不来；<code>ModelType</code> 枚举同时维护模型类型、显示名和 Hugging Face URL。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/models/__init__.py</code>（约 400+ 行，截断）</strong><br />
+这是 Gaudi/HPU 后端的同名模型入口，职责和上面一样，但导入的是 HPU 版 <code>FlashCausalLM</code>、<code>FlashVlmCausalLM</code> 等实现。它的设计选择是“后端复制一份模型登记表”：HPU 不支持的模型和 attention 能力在导入阶段就被筛掉，而不是等运行到一半再报错。</p>
+<p><strong><code>server/text_generation_server/layers/__init__.py</code>（35 行）</strong><br />
+这是通用后端的层组件门面，把 <code>TensorParallelColumnLinear</code>、<code>TensorParallelRowLinear</code>、<code>get_linear</code>、<code>SpeculativeHead</code>、LoRA 层等重新导出。用户或内部模型代码只需要 <code>from text_generation_server.layers import ...</code>。设计上它利用导入副作用给 <code>load_layer_norm</code>、<code>load_conv2d</code> 挂上 <code>load</code> 方法，所以这个 <code>__init__</code> 不只是空转发。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/__init__.py</code>（36 行）</strong><br />
+这是 Gaudi 版层门面，和通用版几乎一样，但多导出 <code>Fp8Linear</code>。设计选择是保持与通用版同名 API，让模型代码尽量不用关心底层是 CUDA 还是 HPU；差异集中在 <code>fp8</code> 等后端实现里。</p>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls server/text_generation_server/models/__init__.py \
+   backends/gaudi/server/text_generation_server/models/__init__.py \
+   server/text_generation_server/layers/__init__.py \
+   backends/gaudi/server/text_generation_server/layers/__init__.py
+</code></pre>
+<hr />
+<h2>Tier 2 — 内部运行时与后端适配：门面后面真正干活的零件</h2>
+<p>上一层只负责“选哪条路”；这一层是选完路之后真正加载权重、跑 attention、跑 MoE 的机械部件。</p>
+<p><strong><code>server/text_generation_server/layers/attention/__init__.py</code>（41 行）</strong><br />
+它按 <code>SYSTEM</code> 把 attention 请求分派到 CUDA、ROCm 或 IPEX 实现，并导出 <code>KVCache</code>、<code>get_kv_scales</code>。用户看到的是“模型能跑 attention”，背后是平台分支。设计选择是启动时就决定平台：不支持的 <code>SYSTEM</code> 直接 <code>ImportError</code>，避免运行时才发现没 kernel；<code>KVCache</code> 放在最后导入，是为了确保 <code>reshape_and_cache</code> 已定义。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/attention/__init__.py</code>（36 行）</strong><br />
+这是 HPU 版 attention 门面，导出 HPU 的 <code>attention</code>、<code>paged_attention</code>、<code>paged_attention_mla</code>、<code>set_block_mapping</code>，并额外提供 <code>HPUPagedAttentionMetadata</code>、<code>KVCompressCache</code>。设计选择是把 HPU 特有的 metadata 裁剪函数一起导出，调用方不需要知道 HPU 的 block mapping 细节。</p>
+<p><strong><code>server/text_generation_server/layers/awq/quantize/__init__.py</code>（9 行）</strong><br />
+它根据 <code>SYSTEM</code> 选择 IPEX 或 CUDA 的 <code>WQLinear</code>，这是 AWQ 量化线性层的入口。设计选择是“没有 fallback”：平台不匹配时就不导出 <code>WQLinear</code>，让上层明确知道当前环境不支持该 kernel。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/awq/quantize/__init__.py</code>（4 行）</strong><br />
+Gaudi 版 AWQ 量化入口，直接导出 HPU 的 <code>WQLinear</code>。设计选择是极薄：只做一件转发，把后端差异完全收进 <code>.hpu</code>。</p>
+<p><strong><code>server/text_generation_server/layers/compressed_tensors/__init__.py</code>（4 行）</strong><br />
+导出 <code>CompressedTensorsLoader</code>，让模型加载 compressed-tensors 格式的量化权重。设计选择是只公开 loader，不暴露内部解析细节，调用方拿到的就是一个统一“权重加载器”。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/compressed_tensors/__init__.py</code>（4 行）</strong><br />
+Gaudi 版同名入口，同样只导出 <code>CompressedTensorsLoader</code>。设计选择是保持与通用版相同的公开名，后端差异留在 <code>.loader</code> 内。</p>
+<p><strong><code>server/text_generation_server/layers/gptq/__init__.py</code>（约 350 行，截断）</strong><br />
+它定义 <code>GPTQWeight</code> 和 <code>GPTQWeightsLoader</code>，负责读取 GPTQ/AWQ 量化权重，并决定用 Exllama、IPEX 还是 Triton 的量化线性层。用户看到的是“量化模型能加载并推理”。设计选择是大量使用惰性导入：只有真的要用 Exllama 或 AWQ kernel 时才 import；<code>use_exllama</code> 还受 bits、<code>desc_act</code>、<code>HAS_EXLLAMA</code> 共同控制，缺少可选 kernel 时能降级或给出明确报错。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/gptq/__init__.py</code>（约 330 行，截断）</strong><br />
+Gaudi 版 GPTQ 权重加载器，保持 <code>GPTQWeight</code>/<code>GPTQWeightsLoader</code> 的接口，但线性层走 <code>.hpu.QuantLinear</code>，没有 Exllama 分支。设计选择是“同一套 loader 协议，不同后端线性实现”，这样模型加载代码不需要为 HPU 改一套权重读取逻辑。</p>
+<p><strong><code>server/text_generation_server/layers/marlin/__init__.py</code>（16 行）</strong><br />
+导出 Marlin 相关能力：<code>GPTQMarlinFP8Linear</code>、<code>GPTQMarlinWeightsLoader</code>、<code>MarlinWeightsLoader</code>、<code>can_use_gptq_marlin</code>、<code>repack_gptq_for_marlin</code>。它让 GPTQ 权重可以改打包成 Marlin kernel 能吃的格式。设计选择是门面很薄，真正的 CUDA Marlin 细节藏在 <code>.fp8</code>、<code>.gptq</code>、<code>.marlin</code> 子模块里，可选 kernel 不污染主入口。</p>
+<p><strong><code>server/text_generation_server/layers/moe/__init__.py</code>（约 300 行）</strong><br />
+它定义 MoE 层的 <code>Protocol</code>、慢速但通用的 <code>DenseMoELayer</code>、以及按权重加载器选择后端的 <code>SparseMoELayer</code>。用户看到的是“混合专家模型能把每个 token 路由到少数专家”。设计选择是用 <code>runtime_checkable</code> 的 <code>Protocol</code> 代替多重继承，避免 <code>nn.Module</code> 继承链变乱；<code>SparseMoELayer.is_supported</code> 先判断 loader 能不能用 fused kernel，不能就明确拒绝。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/layers/moe/__init__.py</code>（约 260 行）</strong><br />
+Gaudi 版 MoE 层，同样有 dense fallback 和 sparse 选择，但只支持 unquantized/FP8 等 HPU 路径，不接 Marlin。设计选择是保留同一套 <code>MoELayer</code> 协议，但 fused top-k 从 <code>.fused_moe</code> 或 <code>moe_kernels</code> 取，HPU 专属 kernel 在导入期就绑定好。</p>
+<p><strong><code>server/text_generation_server/models/custom_modeling/__init__.py</code>（0 行）</strong><br />
+空文件，只用来把 <code>custom_modeling</code> 标成 Python 包。设计选择是故意不在包导入时做任何副作用，避免导入一个目录就触发大量模型实现。</p>
+<p><strong><code>backends/gaudi/server/text_generation_server/models/custom_modeling/__init__.py</code>（0 行）</strong><br />
+Gaudi 版空包标记。设计选择同上：包边界保持安静，具体模型模块按需导入。</p>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls server/text_generation_server/layers/{attention,awq/quantize,compressed_tensors,gptq,marlin,moe}/__init__.py \
+   backends/gaudi/server/text_generation_server/layers/{attention,awq/quantize,compressed_tensors,gptq,moe}/__init__.py \
+   server/text_generation_server/models/custom_modeling/__init__.py \
+   backends/gaudi/server/text_generation_server/models/custom_modeling/__init__.py
+</code></pre>
+<hr />
+<h2>Tier 3 — 无 I/O 的核心：纯配置、编译期常量与索引计算</h2>
+<p>这一层不负责“请求进来怎么走”，而是提供可被 fork 或别的 runtime 复用的纯逻辑：配置类只存参数，Triton 文件只做索引/搬运，C 头文件只给编译期常量。</p>
+<p><strong><code>server/text_generation_server/models/custom_modeling/gemma3/configuration_gemma3.py</code>（约 300+ 行，截断）</strong><br />
+它定义 <code>Gemma3TextConfig</code>，把 Gemma3 的层数、hidden size、RoPE、sliding window、soft-capping 等参数收进一个 <code>PretrainedConfig</code> 子类。用户看到的是“加载 Gemma3 时配置能被正确解析”。设计选择是文件头明确写着由 <code>modular_gemma3.py</code> 自动生成，不要手改；核心逻辑就是纯数据校验和默认值，不碰模型权重。</p>
+<p><strong><code>server/text_generation_server/models/custom_modeling/idefics_config.py</code>（约 400+ 行，截断）</strong><br />
+它定义 Idefics 的视觉配置、Perceiver 配置和总配置三个 <code>PretrainedConfig</code> 类，负责保存多模态模型的图像/文本参数。设计选择是用 <code>model_type = &quot;idefics&quot;</code> 和 <code>attribute_map</code> 把 Hugging Face 的配置字段映射到内部字段，纯配置、无运行时 I/O。</p>
+<p><strong><code>server/text_generation_server/models/metadata_kernels.py</code>（350 行）</strong><br />
+它提供 Triton kernel 和 Python fallback，用来做 block table 的 padded/ragged 转换、position/slot id 准备、next input id 拷贝、slot 过滤。用户看到的是“长序列批处理时索引整理得更快”。设计选择是 <code>has_triton()</code> 只在 CUDA 上启用 Triton，否则走普通 Python 循环；这些函数只做张量索引和搬运，不读文件、不发请求，所以可被别的 runtime 复用。</p>
+<p><strong><code>server/exllamav2_kernels/exllamav2_kernels/config.h</code>（15 行）</strong><br />
+这是 ExllamaV2 kernel 的 C 预处理器配置，定义最大 GEMM 行数、权重数，以及 2/3/4/5/6/8 bit 的量化模式开关。设计选择是全部用编译期宏：哪些 bit 模式编进 kernel 在编译时决定，运行时没有配置解析开销。</p>
+<p>列出本层文件：</p>
+<pre><code class="language-bash">ls server/text_generation_server/models/custom_modeling/gemma3/configuration_gemma3.py \
+   server/text_generation_server/models/custom_modeling/idefics_config.py \
+   server/text_generation_server/models/metadata_kernels.py \
+   server/exllamav2_kernels/exllamav2_kernels/config.h
+</code></pre>
+<hr />
+<h2>Tier 4 — 外部依赖与工具链：库站在这上面，但不属于库的内部模块</h2>
+<p>这一层不是本库源码模块，而是依赖图必须画出的“地基”。核心运行依赖包括 <code>torch</code>（张量/模型）、<code>transformers</code>（配置与模型基类）、<code>triton</code>（GPU kernel）、<code>loguru</code>（日志）、<code>huggingface_hub</code>（模型下载）、<code>pydantic</code>（配置校验）、<code>compressed_tensors</code>（压缩权重格式）、<code>moe_kernels</code>（MoE fused top-k）。设计上这些依赖大多被放在函数内部或 <code>try/except ImportError</code> 里，可选 kernel 缺失时尽量降级而不是让整个服务起不来。</p>
+<p><strong><code>.pre-commit-config.yaml</code>（24 行）</strong><br />
+这是仓库工具链配置，不是运行时模块。它固定了 <code>check-yaml</code>、<code>end-of-file-fixer</code>、<code>black</code>、<code>cargo-check/fmt/clippy</code>、<code>ruff</code> 等钩子。设计选择是版本全部 pin 住，保证本地和 CI 的格式化/静态检查行为一致。</p>
+<p>列出本层文件与外部 import：</p>
+<pre><code class="language-bash">ls .pre-commit-config.yaml
+rg -n &quot;^(import|from) (torch|transformers|loguru|huggingface_hub|pydantic|compressed_tensors|triton|moe_kernels)&quot; server backends
+</code></pre>
+<hr />
+<h2>Engine call-out</h2>
+<p>如果只点两个模块，我点 <strong><code>layers/attention/__init__.py</code></strong> 和 <strong><code>layers/moe/__init__.py</code></strong>（<code>server/</code> 与 <code>backends/gaudi/</code> 各有一份对应实现）。原因是：请求真正进入前向计算后，attention 模块决定每个 token 怎么读 KV cache、走哪个平台的 paged attention；MoE 模块决定每个 token 被路由到哪些专家、用 dense fallback 还是 fused sparse kernel。<code>models/__init__.py</code> 是入口和工厂，负责把 <code>model_id</code> 变成具体模型；<code>metadata_kernels.py</code> 是热路径旁边的索引加速器，但最核心的每-token 计算引擎在 attention 和 MoE 这两层。</p>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p>按“顶层模型工厂 → 注意力后端 → 量化权重 → MoE → 批次元数据”走一遍。<code>server/</code> 与 <code>backends/gaudi/</code> 是同一职责的两套后端镜像；下面以 <code>server/</code> 为主，HPU 镜像在收尾卡说明。</p>
+<hr />
+<h2>卡片 1：<strong><code>models/__init__.py</code>：用户启动时选模型的门厅</strong></h2>
+<p>这是你从模型 ID 走到具体推理实现的门厅。它先用 <code>ModelType</code> 枚举把 <code>llama</code>、<code>qwen2</code>、<code>mixtral</code> 等用户可见类型映射到 Hugging Face 的模型类型、下载地址和“是否多模态”；然后在导入时试探 Flash Attention 模型是否可用，失败就把 <code>FLASH_ATTENTION</code> 关掉，只保留非 Flash 路径。真正的 <code>get_model()</code> 再结合配置、量化方式和 LoRA 适配器，决定实例化哪个 <code>Model</code> 子类。它押注的数据结构是 <code>ModelType</code> 枚举和 <code>__all__</code> 这张“当前环境可用模型类”的表。</p>
+<pre><code class="language-python"># server/text_generation_server/models/__init__.py:64-91,117-123
+FLASH_ATTENTION = True
+
+try:
+    from text_generation_server.models.flash_causal_lm import FlashCausalLM
+    from text_generation_server.models.vlm_causal_lm import VlmCausalLM
+    ...
+    from text_generation_server.layers.attention import SUPPORTS_WINDOWING
+except ImportError as e:
+    log_master(logger.warning, f&quot;Could not import Flash Attention enabled models: {e}&quot;)
+    SUPPORTS_WINDOWING = False
+    FLASH_ATTENTION = False
+
+if FLASH_ATTENTION:
+    __all__.append(FlashCausalLM)
+    __all__.append(IdeficsCausalLM)
+
+class ModelType(enum.Enum):
+    DEEPSEEK_V2 = {
+        &quot;type&quot;: &quot;deepseek_v2&quot;,
+        &quot;name&quot;: &quot;Deepseek V2&quot;,
+        &quot;url&quot;: &quot;https://huggingface.co/deepseek-ai/DeepSeek-V2&quot;,
+    }
+</code></pre>
+<p>一句话：导入期的 <code>try/except</code> 把“环境有没有 Flash 模型”变成全局能力开关，后面的工厂只在这张能力表里挑实现。<br />
+重点看：<code>server/text_generation_server/models/__init__.py</code>、<code>models/model.py</code>、<code>models/flash_causal_lm.py</code>。</p>
+<hr />
+<p>上一层只决定“用哪个模型类”，这一层进一步决定同一个注意力调用落到哪套硬件内核上。</p>
+<h2>卡片 2：<strong><code>layers/attention/__init__.py</code>：注意力后端的硬件路由</strong></h2>
+<p>这是每次 <code>attention</code> / <code>paged_attention</code> 调用背后的硬件路由。它先看环境变量 <code>USE_FLASH_ATTENTION</code> 是否被显式关掉，再看 <code>SYSTEM</code> 是 <code>cuda</code>、<code>rocm</code> 还是 <code>ipex</code>，然后从对应子包导入 <code>attention</code>、<code>paged_attention</code> 和 <code>SUPPORTS_WINDOWING</code>。最后它导入 <code>KVCache</code>，并用注释强调：必须先定义好 <code>reshape_and_cache</code>，KV 缓存才能安全构造。它押注的数据结构是“平台字符串 → 具体内核函数”的分派表，以及 <code>KVCache</code> 这组缓存张量。</p>
+<pre><code class="language-python"># server/text_generation_server/layers/attention/__init__.py:1-33
+import os
+from text_generation_server.utils.import_utils import SYSTEM
+from .common import Seqlen
+
+if os.getenv(&quot;USE_FLASH_ATTENTION&quot;, &quot;&quot;).lower() == &quot;false&quot;:
+    raise ImportError(&quot;`USE_FLASH_ATTENTION` is false.&quot;)
+if SYSTEM == &quot;cuda&quot;:
+    from .cuda import SUPPORTS_WINDOWING, attention, paged_attention
+elif SYSTEM == &quot;rocm&quot;:
+    from .rocm import SUPPORTS_WINDOWING, attention, paged_attention
+elif SYSTEM == &quot;ipex&quot;:
+    from .ipex import SUPPORTS_WINDOWING, attention, paged_attention
+else:
+    raise ImportError(f&quot;System {SYSTEM} doesn't support flash/paged attention&quot;)
+
+from .kv_cache import KVCache, get_kv_scales
+
+__all__ = [
+    &quot;attention&quot;, &quot;get_kv_scales&quot;, &quot;paged_attention&quot;,
+    &quot;SUPPORTS_WINDOWING&quot;, &quot;KVCache&quot;, &quot;Seqlen&quot;,
+]
+</code></pre>
+<p>一句话：整个文件就是一次导入时分支，<code>SYSTEM</code> 决定后续所有 attention 调用指向 CUDA、ROCm 还是 IPEX 实现。<br />
+重点看：<code>layers/attention/__init__.py</code>、<code>layers/attention/cuda.py</code>、<code>layers/attention/kv_cache.py</code>。</p>
+<hr />
+<p>模型和注意力后端定了之后，下一步是把磁盘上的量化权重变成可调用的线性层；这一层开始接触 GPTQ/AWQ 的打包权重量。</p>
+<h2>卡片 3：<strong><code>layers/gptq/__init__.py</code>：量化权重的装载与内核选择</strong></h2>
+<p>这是 GPTQ/AWQ 模型加载时最关键的翻译层。<code>GPTQWeightsLoader</code> 从权重文件里取出 <code>qweight</code>、<code>qzeros</code>、<code>scales</code>、<code>g_idx</code>，必要时把 AWQ 的打包格式转成 Exllama/GPTQ 格式；<code>GPTQWeight.get_linear()</code> 再根据 <code>use_awq_kernel</code>、<code>use_exllama</code>、<code>SYSTEM</code> 决定返回 <code>WQLinear</code>、<code>ExllamaQuantLinear</code> 还是 Triton/IPEX 的 <code>QuantLinear</code>。它押注的数据结构是 <code>GPTQWeight</code> 这个 dataclass：四个量化张量加位宽、分组大小和两个内核开关，就是后续所有量化矩阵乘法的“配方”。</p>
+<pre><code class="language-python"># server/text_generation_server/layers/gptq/__init__.py:29-75
+@dataclass
+class GPTQWeight(Weight):
+    qweight: torch.Tensor
+    qzeros: torch.Tensor
+    scales: torch.Tensor
+    g_idx: Optional[torch.Tensor]
+    bits: int
+    groupsize: int
+    use_awq_kernel: bool
+    use_exllama: bool
+
+    def get_linear(self, bias: torch.Tensor):
+        if self.use_awq_kernel:
+            from text_generation_server.layers.awq.quantize import WQLinear
+            return WQLinear(...)
+        elif self.use_exllama:
+            from text_generation_server.layers.gptq import ExllamaQuantLinear
+            return ExllamaQuantLinear(self, bias)
+        else:
+            if SYSTEM == &quot;ipex&quot; and not (...):
+                from .ipex import QuantLinear
+            else:
+                from .triton import QuantLinear
+            return QuantLinear(self.qweight, self.qzeros, self.scales,
+                               self.g_idx, bias, self.bits, self.groupsize)
+</code></pre>
+<p>一句话：<code>get_linear()</code> 是量化层的工厂，同一个 <code>GPTQWeight</code> 可以被 AWQ、Exllama、Triton/IPEX 三套内核解释。<br />
+重点看：<code>layers/gptq/__init__.py</code>、<code>layers/gptq/triton.py</code>、<code>layers/gptq/ipex.py</code>、<code>layers/awq/quantize/__init__.py</code>。</p>
+<hr />
+<p>线性层解决的是单个矩阵乘法；MoE 还要多解决“每个 token 只走少数专家”的路由和批处理。</p>
+<h2>卡片 4：<strong><code>layers/moe/__init__.py</code>：专家路由与稀疏执行的装配</strong></h2>
+<p>这是 Mixture-of-Experts 模型里决定“用慢而通用的全专家层，还是用融合内核的稀疏专家层”的地方。<code>DenseMoELayer</code> 会把所有专家都算一遍再按路由权重加权，适合没有融合内核的量化格式；<code>SparseMoELayer</code> 则根据 <code>weights.loader</code> 的具体类型选出 <code>UnquantizedSparseMoELayer</code>、<code>FP8SparseMoELayer</code> 或 <code>GPTQMarlinSparseMoELayer</code>。它押注的数据结构是 <code>MoELayer</code> 协议和 <code>WeightsLoader</code> 类型，因为这两者决定实际执行哪条专家计算路径；<code>forward()</code> 本身只是把调用委托给内部 <code>self.moe</code>。</p>
+<pre><code class="language-python"># server/text_generation_server/layers/moe/__init__.py:168-216
+class SparseMoELayer(nn.Module):
+    def __init__(..., weights: Weights, ...):
+        super().__init__()
+        if (
+            isinstance(weights.loader, DefaultWeightsLoader)
+            and isinstance(weights.loader.weight_class, UnquantizedWeight)
+        ) or isinstance(weights.loader, HybridFP8UnquantLoader):
+            if isinstance(weights.loader, HybridFP8UnquantLoader) and weights.loader.to_fp8:
+                cls = FP8SparseMoELayer
+            else:
+                cls = UnquantizedSparseMoELayer
+        elif isinstance(weights.loader, GPTQMarlinWeightsLoader) and can_use_marlin_moe_gemm(...):
+            cls = GPTQMarlinSparseMoELayer
+        else:
+            raise ValueError(...)
+        self.moe = cls(...)
+
+    def forward(self, x: torch.Tensor, *, gating_output: torch.Tensor) -&gt; torch.Tensor:
+        return self.moe(x, gating_output=gating_output)
+</code></pre>
+<p>一句话：构造函数就是一条选择链，先看 loader 能不能支持，再实例化对应专家层；<code>forward()</code> 只是转发。<br />
+重点看：<code>layers/moe/__init__.py</code>、<code>layers/moe/unquantized.py</code>、<code>layers/moe/fp8.py</code>、<code>layers/moe/gptq_marlin.py</code>。</p>
+<hr />
+<p>专家层算的是模型内部张量；到了批次级别，还要把变长请求的 block table 整理成内核能读的元数据。</p>
+<h2>卡片 5：<strong><code>metadata_kernels.py</code>：批次元数据的张量打包</strong></h2>
+<p>这是推理批次进入 attention 前的“装箱工”。它把每个请求的 <code>block_tables</code> 从二维补齐格式压成 ragged 一维格式，给 FlashInfer 之类的内核使用；也负责把新 token、位置 id、slot 索引写进连续张量。关键函数 <code>block_tables_to_ragged()</code> 先判断 <code>has_triton()</code>：有 Triton 就启动 <code>triton_block_tables_to_ragged</code>，否则用 Python 循环兜底。它押注的数据结构是 <code>block_tables</code> 和 <code>cu_seqlen</code> 这组“按请求切段”的索引，后面的内核都按这套切段读数据。</p>
+<pre><code class="language-python"># server/text_generation_server/models/metadata_kernels.py:50-98
+def block_tables_to_ragged(...):
+    total_len = sum(input_lengths) + sum(cache_lengths)
+    block_tables_ragged = torch.empty(
+        total_len, dtype=torch.int32, device=block_tables.device
+    )
+
+    if has_triton():
+        cu_seqlen = input_lengths_tensor.new_zeros(input_lengths_tensor.shape[0] + 1)
+        torch.cumsum(input_lengths_tensor + cache_lengths_tensor, out=cu_seqlen[1:], dim=0)
+
+        def grid(meta):
+            return (
+                triton.cdiv(max_current_length, meta[&quot;BLOCK_SIZE&quot;]),
+                len(cache_lengths),
+            )
+
+        triton_block_tables_to_ragged[grid](
+            cu_seqlen, block_tables, block_tables_ragged,
+            block_tables.shape[1], BLOCK_SIZE=256,
+        )
+    else:
+        offset = 0
+        for i, (input_length, cache_length) in enumerate(zip(input_lengths, cache_lengths)):
+            seq_len = cache_length + input_length
+            block_tables_ragged[offset : offset + seq_len] = block_tables[i][:seq_len]
+            offset += seq_len
+    return block_tables_ragged
+</code></pre>
+<p>一句话：这是一张“有 Triton 走内核、没有就退循环”的路径图，输出是后续 attention 直接消费的 ragged block table。<br />
+重点看：<code>models/metadata_kernels.py</code>、<code>layers/attention/common.py</code>、<code>layers/attention/kv_cache.py</code>。</p>
+<hr />
+<h2>收尾卡：其余模块是导出表、常量或纯配置</h2>
+<p>剩下的模块不承担请求/调用控制流，最多只有导入期的小分派或纯数据声明。<code>layers/__init__.py</code> 和 <code>layers/marlin/__init__.py</code> 是“把常用类摆到台面上”的导出表；<code>layers/compressed_tensors/__init__.py</code> 只重导出 <code>CompressedTensorsLoader</code>；<code>layers/awq/quantize/__init__.py</code> 只有按 <code>SYSTEM</code> 选 <code>WQLinear</code> 的小分支，不驱动主调用流程；<code>models/custom_modeling/__init__.py</code> 是空文件；<code>server/exllamav2_kernels/exllamav2_kernels/config.h</code> 是编译期位宽/行数常量；<code>gemma3/configuration_gemma3.py</code> 和 <code>idefics_config.py</code> 是模型配置 dataclass，只保存超参数；<code>.pre-commit-config.yaml</code> 是仓库工具配置。<code>backends/gaudi/</code> 下的同名模块是 HPU 侧镜像，职责相同，只是把 CUDA/ROCm 内核换成了 HPU 内核。</p>
+<h2>3. Trace one real request through the modules</h2>
+<blockquote>
+<p>选择追踪：标准 CUDA server 路径的一次普通 decoder-only 文本生成请求（单条 prompt，先 prefill 再逐 token decode）。这是 TGI 最中心、最常跑的操作；Gaudi/HPU 是同一请求的硬件后端变体。<br />
+说明：抓取片段缺少 HTTP/gRPC 入口、sampler 和 tokenizer，因此库内入口从 <code>get_model()</code>/模型 forward 边界切入，出口到“token id 值”为止；最后一步说明 server 如何把它变成 UTF-8 bytes。长文件行号为近似行。</p>
+</blockquote>
+<hr />
+<p><strong>1. 库先导入公开的层 API，请求会用到哪些“积木”在这里定下来</strong>（<code>server/text_generation_server/layers/__init__.py</code> L1-L9，tier: package import）</p>
+<pre><code class="language-python">from text_generation_server.layers.tensor_parallel import (
+    TensorParallelColumnLinear,
+    TensorParallelRowLinear,
+    TensorParallelEmbedding,
+)
+from text_generation_server.layers.linear import (
+    get_linear,
+    FastLinear,
+)
+</code></pre>
+<p>解释：模型代码从这里拿线性层、embedding、LoRA 等基础层；这是“从 import 开始”的入口。</p>
+<p><strong>2. 请求的模型 ID 被模型工厂变成具体 <code>Model</code> 对象</strong>（<code>server/text_generation_server/models/__init__.py</code> L≈600，tier: model factory）</p>
+<pre><code class="language-python">def get_model(
+    model_id: str,
+    lora_adapter_ids: Optional[List[str]],
+    ...
+) -&gt; Model:
+    global FLASH_ATTENTION
+    if speculate is not None:
+        set_speculate(speculate)
+</code></pre>
+<p>解释：<code>get_model()</code> 根据模型类型、量化方式和硬件能力选 <code>FlashCausalLM</code> 等实现；模型通常加载一次，后续请求复用；<code>speculate</code> 控制是否启用推测解码。</p>
+<p><strong>3. 普通 decode 选中 paged attention 和 KV cache 实现</strong>（<code>server/text_generation_server/layers/attention/__init__.py</code> L9-L26，tier: attention dispatch）</p>
+<pre><code class="language-python">if SYSTEM == &quot;cuda&quot;:
+    from .cuda import (
+        SUPPORTS_WINDOWING,
+        attention,
+        paged_attention,
+    )
+...
+from .kv_cache import KVCache, get_kv_scales
+</code></pre>
+<p>解释：<code>SYSTEM</code> 决定走 CUDA、ROCm 还是 IPEX；普通 decode 会调用 <code>paged_attention</code>，历史 K/V 存在 <code>KVCache</code> 的分页里。</p>
+<p><strong>4. 给新 token 发“座位号”和“历史位置号”</strong>（<code>server/text_generation_server/models/metadata_kernels.py</code> L121-L137，tier: metadata kernel）</p>
+<pre><code class="language-python">def prepare_position_slot_ids(...):
+    def grid(meta):
+        return (
+            triton.cdiv(max_input_length, meta[&quot;BLOCK_SIZE&quot;]),
+            len(cache_lengths),
+        )
+    triton_prepare_position_slot_ids[grid](
+        cache_lengths, cu_seqlen, cu_slots, position_ids, slot_indices, BLOCK_SIZE=256
+    )
+</code></pre>
+<p>解释：Triton kernel 并行写 <code>position_ids</code>（第几个 token）和 <code>slot_indices</code>（KV cache 哪一格），像给每个 token 分座位；<code>block_tables_to_ragged</code> 也会把 block table 转成 attention 能顺序读的格式。</p>
+<p><strong>5. Paged attention 读历史、写当前，产出每层 hidden state</strong>（<code>server/text_generation_server/layers/attention/__init__.py</code> L26-L35，tier: KV cache / attention）</p>
+<pre><code class="language-python">from .kv_cache import KVCache, get_kv_scales
+
+__all__ = [
+    &quot;attention&quot;,
+    &quot;get_kv_scales&quot;,
+    &quot;paged_attention&quot;,
+    ...
+]
+</code></pre>
+<p>解释：<code>paged_attention</code> 用 block table 找到历史 KV 页，<code>KVCache</code> 保证当前 K/V 写回；实际 CUDA kernel 在 <code>.cuda</code> 中，抓取片段未展开。</p>
+<p><strong>6. 若模型是 MoE，路由器只把 token 送给 top-k 个专家</strong>（<code>server/text_generation_server/layers/moe/__init__.py</code> L≈160，tier: MoE）</p>
+<pre><code class="language-python">if self.n_expert_group is not None and self.topk_group is not None:
+    topk_weights, topk_ids = grouped_topk(
+        x, gating_output, self.topk, ...
+    )
+else:
+    topk_weights, topk_ids = fused_topk(
+        x, gating_output, self.topk, self.renormalize
+    )
+...
+out += h * weights[:, i].view(-1, 1)
+</code></pre>
+<p>解释：<code>DenseMoELayer</code> 先算所有专家再加权；生产路径更多用 <code>SparseMoELayer.forward</code> 委托 fused kernel，只算被选中的专家，避免浪费。</p>
+<p><strong>7. 量化/线性层把 hidden state 变成词表 logits</strong>（<code>server/text_generation_server/layers/gptq/__init__.py</code> L36-L65，tier: linear/quantization）</p>
+<pre><code class="language-python">def get_linear(self, bias: torch.Tensor):
+    if self.use_awq_kernel:
+        from text_generation_server.layers.awq.quantize import WQLinear
+        return WQLinear(...)
+    elif self.use_exllama:
+        from text_generation_server.layers.gptq import ExllamaQuantLinear
+        return ExllamaQuantLinear(self, bias)
+    else:
+        from .triton import QuantLinear
+        return QuantLinear(...)
+</code></pre>
+<p>解释：GPTQ/AWQ 权重不是普通矩阵，<code>get_linear</code> 选对 kernel；未量化模型走 <code>layers/linear.get_linear</code>；最后 <code>lm_head</code> 产出整个词表的 logits。</p>
+<p><strong>8. 采样出的 token id 被写回下一步输入，最终由 server 编码成 UTF-8 bytes</strong>（<code>server/text_generation_server/models/metadata_kernels.py</code> L95-L119，tier: decode loop）</p>
+<pre><code class="language-python">triton_copy_next_input_ids_inplace[grid](
+    all_input_ids,
+    cache_lengths,
+    input_lengths,
+    prompt_lengths,
+    next_input_ids,
+    cu_accepted_ids,
+    all_input_ids.shape[1],
+    BLOCK_SIZE=16,
+)
+</code></pre>
+<p>解释：<code>next_input_ids</code>（采样到或推测验证后的 token id）被复制进 <code>all_input_ids</code> 继续 decode；遇到 EOS/长度上限后，server 的 tokenizer 再 detokenize 并 <code>.encode(&quot;utf-8&quot;)</code> 返回字节。sampler/tokenizer 源码不在抓取片段中，但库内返回值就是 token id。</p>
+<hr />
+<h3>变体请求</h3>
+<ol>
+<li><strong>普通 dense 模型（如非 MoE 的 Llama/Mistral）</strong><br />
+第 6 步不执行；attention、metadata、KV cache 相同，MLP 改用 <code>TensorParallelColumnLinear</code> / <code>TensorParallelRowLinear</code>。</li>
+<li><strong>GPTQ/AWQ 量化请求</strong><br />
+第 7 步变化最大：<code>GPTQWeightsLoader</code> 先读 <code>qweight</code>、<code>qzeros</code>、<code>scales</code>，<code>GPTQWeight.get_linear</code> 再选 <code>WQLinear</code>、<code>ExllamaQuantLinear</code> 或 Triton <code>QuantLinear</code>；CUDA 上还可能走 <code>can_use_gptq_marlin</code> 重打包到 Marlin。</li>
+<li><strong>长上下文或连续批处理 decode</strong><br />
+第 4 步的 <code>block_tables_to_ragged</code>、<code>prepare_position_slot_ids</code>、<code>slots_filtering</code> 更突出；第 5 步 paged attention 要跨更多 block 读历史 KV。</li>
+<li><strong>推测解码（speculative decoding）</strong><br />
+<code>layers/__init__.py</code> 暴露 <code>SpeculativeHead</code>；第 8 步的 <code>cu_accepted_ids</code> 会一次写回多个被接受的 draft token，而不是只写一个采样 token。</li>
+<li><strong>Gaudi/HPU 后端请求</strong><br />
+第 3 步不走 <code>.cuda</code>，而走 <code>backends/gaudi/server/text_generation_server/layers/attention/hpu.py</code>；第 7 步 AWQ 走 <code>layers/awq/quantize/hpu.py</code>，并且 Gaudi 的 <code>layers/__init__.py</code> 还暴露 <code>Fp8Linear</code>。</li>
+</ol>
+
+</body>
+</html>

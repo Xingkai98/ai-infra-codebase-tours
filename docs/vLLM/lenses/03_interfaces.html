@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>接口 — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>接口 — vLLM</h1>
+<p><strong>vLLM</strong> —— 在熟悉的 OpenAI 兼容 API 之下，是一个完整的引擎与集群控制平面，而 <code>--api-key</code> 仅保护其中一部分。</p>
+<p>vLLM 是一个 OpenAI 兼容的推理服务器，其 API 实际上是一个双层接口面：熟悉的 <code>/v1</code> 风格模型 API 位于用于调度、模型生命周期和弹性工作节点扩缩容的引擎与集群控制平面之上。代码库揭示了 14 个功能组和不均衡的认证：<code>--api-key</code> 仅保护接口面的一部分，而诸如 <code>POST /scale_elastic_ep</code> 的管理操作则位于单独的信任边界上。</p>
+<h2>功能菜单</h2>
+<h3>引擎生命周期与维护（15 个端点）</h3>
+<p>运维人员用于内存、检查点、弹性和故障恢复的控制台。</p>
+<ul>
+<li>POST /sleep — 使引擎休眠（管理员）</li>
+<li>POST /release_kv_cache_memory — 释放 KV 缓存内存（管理员）</li>
+<li>POST /wake_up — 唤醒引擎（管理员）</li>
+<li>GET /is_sleeping — 检查休眠状态（管理员）</li>
+<li>POST /reset_prefix_cache — 重置前缀缓存（管理员）</li>
+<li>POST /reset_mm_cache — 重置多模态缓存（管理员）</li>
+<li>POST /reset_encoder_cache — 重置编码器缓存（管理员）</li>
+<li>POST /checkpoint/prepare — 准备检查点（管理员）</li>
+<li>POST /checkpoint/restore — 从检查点恢复（管理员）</li>
+<li>GET /checkpoint/status — 轮询检查点状态（管理员）</li>
+<li>POST /scale_elastic_ep — 扩缩弹性 EP（管理员）</li>
+<li>POST /is_scaling_elastic_ep — 检查弹性扩缩状态（管理员）</li>
+<li>POST /v1/fault_tolerance/apply — 应用容错指令（管理员）</li>
+<li>GET /v1/fault_tolerance/status — 读取容错状态（管理员）</li>
+<li>POST /collective_rpc — 运行集合 RPC（管理员）</li>
+</ul>
+<h3>运行时权重更新与生成控制（14 个端点）</h3>
+<p>训练循环握手：暂停服务、交换权重、验证校验和并恢复。</p>
+<ul>
+<li>POST /pause — 暂停生成（管理员）</li>
+<li>POST /resume — 恢复生成（管理员）</li>
+<li>POST /abort_requests — 中止进行中的请求以进行 RL 控制（管理员）</li>
+<li>GET /is_paused — 检查暂停状态（管理员）</li>
+<li>POST /init_weight_transfer_engine — 初始化权重传输（管理员）</li>
+<li>POST /shutdown_weight_transfer_engine — 关闭权重传输（管理员）</li>
+<li>POST /start_weight_update — 开始权重更新（管理员）</li>
+<li>POST /start_draft_weight_update — 开始草稿权重更新（管理员）</li>
+<li>POST /update_weights — 更新权重（管理员）</li>
+<li>POST /finish_weight_update — 完成权重更新（管理员）</li>
+<li>POST /update_weight_version — 设置权重版本（管理员）</li>
+<li>GET /weight_info — 获取权重版本（管理员）</li>
+<li>POST /weight_checker — 校验和/重置/比较权重（管理员）</li>
+<li>GET /get_world_size — 获取 world size（管理员）</li>
+</ul>
+<h3>OpenAI 兼容聊天、补全与响应（6 个端点）</h3>
+<p>面向期望 OpenAI 风格生成端点的应用所熟悉的入口。</p>
+<ul>
+<li>POST /v1/chat/completions — 聊天补全（用户）</li>
+<li>POST /v1/chat/completions/batch — 批量聊天补全（用户）</li>
+<li>POST /v1/completions — 文本补全（用户）</li>
+<li>POST /v1/responses — 创建响应（用户）</li>
+<li>GET /v1/responses/{response_id} — 检索响应（用户）</li>
+<li>POST /v1/responses/{response_id}/cancel — 取消响应（用户）</li>
+</ul>
+<h3>横向扩展渲染/反渲染（6 个端点）</h3>
+<p>将廉价的提示词/token 转换与昂贵的 GPU 生成分离。</p>
+<ul>
+<li>POST /v1/chat/completions/render — 将聊天渲染为 token（用户）</li>
+<li>POST /v1/messages/render — 将 Anthropic 消息渲染为 token（用户）</li>
+<li>POST /v1/completions/render — 将补全渲染为 token（用户）</li>
+<li>POST /v1/responses/render — 将 Responses 请求渲染为 token（用户）</li>
+<li>POST /v1/chat/completions/derender — 反渲染聊天 token（用户）</li>
+<li>POST /v1/completions/derender — 反渲染补全 token（用户）</li>
+</ul>
+<h3>评分、重排序与分类（5 个端点）</h3>
+<p>用于搜索、排序和审核风格模型的文档评分与分类。</p>
+<ul>
+<li>POST /classify — 对文本进行分类（公开）</li>
+<li>POST /score — 对提示词对进行评分（公开）</li>
+<li>POST /v1/score — 旧版评分别名（用户）</li>
+<li>POST /rerank — 对文档进行重排序（公开）</li>
+<li>POST /v1/rerank — 旧版重排序别名（用户）</li>
+</ul>
+<h3>健康与就绪（4 个端点）</h3>
+<p>用于探测预加载权重缓存守护进程和多端口 DP 监督器。</p>
+<ul>
+<li>GET /health — 预加载守护进程健康（公开）</li>
+<li>GET /health — DP 监督器健康（公开）</li>
+<li>GET /ready — DP 监督器就绪状态（公开）</li>
+<li>GET /readyz — DP 监督器就绪状态别名（公开）</li>
+</ul>
+<h3>可观测性与诊断（4 个端点）</h3>
+<p>供运维人员了解服务器运行状态和配置情况的读数。</p>
+<ul>
+<li>GET /load — 服务器负载指标（公开）</li>
+<li>GET /version — 服务器版本（公开）</li>
+<li>GET /kv_event_sources — 每个 DP rank 的 KV 事件源（公开）</li>
+<li>GET /server_info — 完整的服务器/配置快照（管理员）</li>
+</ul>
+<h3>Cohere 与 v2 兼容性（4 个端点）</h3>
+<p>面向 Cohere 的聊天以及嵌入/重排序兼容性；聊天路由通过环境变量/SDK 选择性启用。</p>
+<ul>
+<li>POST /cohere/v2/chat — Cohere v2 聊天（用户）</li>
+<li>POST /cohere/v2/chat/render — 将 Cohere 聊天渲染为 token（用户）</li>
+<li>POST /v2/embed — Cohere 风格嵌入（用户）</li>
+<li>POST /v2/rerank — v2 重排序（用户）</li>
+</ul>
+<h3>嵌入与池化（3 个端点）</h3>
+<p>用于搜索、聚类和模型内部机制的原始向量表示。</p>
+<ul>
+<li>POST /v1/embeddings — 池化嵌入（用户）</li>
+<li>POST /v1/embeddings — token 级嵌入变体（用户）</li>
+<li>POST /pooling — 原始池化（公开）</li>
+</ul>
+<h3>横向扩展 token 推理（3 个端点）</h3>
+<p>用于分离式服务的 token 输入/token 输出生成，以及中止控制。</p>
+<ul>
+<li>POST /inference/v1/generate — token 输入/token 输出生成（用户）</li>
+<li>POST /inference/v1/abort_requests — 中止 token 请求（用户）</li>
+<li>POST /abort_requests — 旧版 token 中止别名（公开）</li>
+</ul>
+<h3>Anthropic Messages API（2 个端点）</h3>
+<p>可直接替换的 Anthropic 风格 Messages 接口，包括 token 计数。</p>
+<ul>
+<li>POST /v1/messages — Anthropic Messages 创建（用户）</li>
+<li>POST /v1/messages/count_tokens — Anthropic token 计数（用户）</li>
+</ul>
+<h3>决策 API（2 个端点）</h3>
+<p>面向在选项之间进行选择而不是聊天的模型的结构化决策端点。</p>
+<ul>
+<li>POST /v1/decisions — 结构化决策（用户）</li>
+<li>POST /v1/systemone — 结构化决策，“system one”风格（用户）</li>
+</ul>
+<h3>模型目录（1 个端点）</h3>
+<p>让 OpenAI 兼容客户端发现正在提供的模型。</p>
+<ul>
+<li>GET /v1/models — 列出所服务的模型（用户）</li>
+</ul>
+<h3>生成式评分（1 个端点）</h3>
+<p>对生成的候选项进行评分，而不是提供聊天对话。</p>
+<ul>
+<li>POST /generative_scoring — 生成式评分（公开）</li>
+</ul>
+<h2>导览</h2>
+<h3>第 1 步 — 熟悉的正门</h3>
+<p>新开发者首先看到的是一个标准 OpenAI 形态的菜单：chat、completions、responses 以及模型目录。你无需了解 vLLM 的内部机制就能构建应用；该服务器正努力成为一个即插即用的推理端点。</p>
+<h3>第 2 步 — 惊喜：集群控制室</h3>
+<p>但在这扇熟悉的大门背后，是一个大得多的运维面：sleep/wake、缓存重置、检查点、弹性伸缩、容错以及集合 RPC。这意味着 vLLM 不仅是在回答提示词；它还在管理 GPU 内存和集群状态，而其中许多控制项并不由 <code>--api-key</code> 覆盖，因此它们需要网络层面的保护。</p>
+<h3>第 3 步 — 热切换模型</h3>
+<p>当模型本身发生变化时，RL/权重更新组会接管：暂停生成、启动权重传输、更新权重、完成，并比较校验和。这就是训练循环中的握手，使运行中的服务器无需完全重启即可获取新权重。</p>
+<h3>第 4 步 — 将渲染与生成拆分</h3>
+<p>对于横向扩展的部署，vLLM 将廉价的文本/token 工作与昂贵的 GPU 解码分开：render 端点将 chat/completion/response 请求转换为 token ID，derender 端点将 token 转换回 API 响应，而 <code>/inference/v1/generate</code> 运行 tokens-in/tokens-out 循环。这就是装配线，让不同机器分别执行预处理、生成和后处理。</p>
+<h3>第 5 步 — 多种方言，多种模型形态</h3>
+<p>最后，服务器还学会了其他方言和非聊天任务：Anthropic Messages、Cohere/v2、embeddings、pooling、classification、scoring、reranking、decisions 以及 generative scoring。这个产品不再那么像“一个聊天端点”，而更像“一个服务基座，能够承载多种厂商兼容的 API 形态并运行多种模型。”</p>
+<h2>操作流程</h2>
+<h3>打开模型选择器</h3>
+<p><strong>流程：</strong> 打开模型选择器<br />
+<strong>标题：</strong> 客户端检查服务器是否存活，然后加载用户可选择的模型列表。<br />
+<strong>副标题：</strong> 3 个通道，4 个端点事件，用户等待 Models。</p>
+<pre class="mermaid">flowchart LR
+  Health --> Models
+  Models -.-> Diagnostics
+</pre>
+<p><strong>通道 1 · Health。</strong> 该操作从一个低成本存活检查开始。<code>GET /health</code> 询问健康与就绪组服务器是否正在接受工作。该通道只读且非常快。它阻塞加载指示器的时间刚好足以避免显示空的模型选择器。</p>
+<p><strong>通道 2 · Models。</strong> 选择器现在向模型目录询问它能提供什么。<code>GET /v1/models</code> 返回所服务的模型名称和元数据。这是用户等待的通道；当它返回时，选择器填充。它仍然是只读的，因此服务器上没有任何更改。</p>
+<p><strong>通道 3 · Diagnostics。</strong> 在选择器响应返回后，UI 可以从可观测性与诊断组悄悄获取 <code>GET /version</code> 和 <code>GET /load</code>。这些填充版本文本和服务器负载徽章，而不会阻塞用户。该通道在响应返回后运行，因此它获得一条虚线箭头。</p>
+<p>下一个操作是写入而不是读取：用户发送聊天消息，并等待答案被渲染、生成并转换回聊天形式。</p>
+<h3>通过横向扩展发送聊天消息</h3>
+<p><strong>流程：</strong> 通过横向扩展发送聊天消息<br />
+<strong>标题：</strong> 用户提交一条聊天消息；网关渲染它，运行生成，并对回复执行反渲染。<br />
+<strong>副标题：</strong> 3 个通道，3 个端点事件，在 Generate 完成繁重工作后，用户等待 Derender。</p>
+<pre class="mermaid">flowchart LR
+  Render --> Generate --> Derender
+</pre>
+<p><strong>通道 1 · Render。</strong> 聊天消息首先到达横向扩展的 Render 组。<code>POST /v1/chat/completions/render</code> 应用聊天模板，对消息进行分词，并构建引擎能够理解的 token 级请求。该通道还不生成文本；它准备工作。它阻塞加载指示器，直到请求准备就绪。</p>
+<p><strong>通道 2 · Generate。</strong> 准备好的请求进入横向扩展的 token 推理组。<code>POST /inference/v1/generate</code> 将 token ID 和采样参数发送给引擎，并等待模型产生输出。这是繁重的通道，GPU 工作和 KV 缓存读取在此发生。它在模型解码时阻塞加载指示器。用户尚未看到聊天形式的答案。</p>
+<p><strong>通道 3 · Derender。</strong> 生成的 token 由横向扩展的 Derender 组转换回聊天形式。<code>POST /v1/chat/completions/derender</code> 将引擎输出转换为带有普通消息文本和完成详情的 <code>ChatCompletionResponse</code>。这是用户等待的最后一个通道；当它返回时，答案出现。在此流程中，响应之后没有通道运行。</p>
+<p>现在离开用户视角：一个定时任务在无人值守时醒来，并要求引擎保存可重启的检查点。</p>
+<h3>捕获定时检查点</h3>
+<p><strong>流程：</strong> 捕获定时检查点<br />
+<strong>标题：</strong> 夜间编排器排空引擎，等待安全的检查点状态，对存储做快照，并恢复服务。<br />
+<strong>副标题：</strong> 3 个通道，3 个端点事件外加重复的 Status 轮询，定时任务等待 Status。</p>
+<pre class="mermaid">flowchart LR
+  Prepare -.-> Status
+  Status --> Restore
+</pre>
+<p><strong>通道 1 · Prepare。</strong> 定时任务从引擎生命周期与维护组开始。<code>POST /checkpoint/prepare</code> 要求引擎排空请求并释放不应在检查点中捕获的状态。它在进程启动后即返回，而不一定在引擎完全准备好后返回。这是第一个事件，任务不会把它当作终点线。</p>
+<p><strong>通道 2 · Status。</strong> 由于 prepare 提前返回，任务轮询 <code>GET /checkpoint/status</code>，直到引擎报告 <code>PREPARED</code>。<code>503</code> 表示“仍在工作”，<code>200</code> 表示“可以安全捕获”，<code>500</code> 表示失败。这是定时任务等待的通道；没有人工加载指示器，只有在 prepare 响应后运行的轮询循环。它属于同一个引擎生命周期与维护组。</p>
+<p><strong>通道 3 · Restore。</strong> 在编排器于 API 之外对存储做快照后，它调用 <code>POST /checkpoint/restore</code> 来恢复缓存并恢复服务。该端点可以安全地重复投递，因此已在进行的恢复仍可返回成功。这是最后一个通道；当它完成时，普通流量可以再次流动。</p>
+<p>最后，一条仅限操作员的路径：管理员在流量仍在流动时交换模型权重，然后验证并恢复。</p>
+<h3>在不中断流量情况下热交换权重</h3>
+<p><strong>流程：</strong> 在不中断流量情况下热交换权重<br />
+<strong>标题：</strong> 操作员暂停准入，加载新的权重版本，验证它，并恢复生成。<br />
+<strong>副标题：</strong> 4 个通道，6 个端点事件，管理员等待 Transfer。</p>
+<pre class="mermaid">flowchart LR
+  Pause --> Transfer --> Verify --> Resume
+</pre>
+<p><strong>通道 1 · Pause。</strong> 操作员首先使用运行时权重更新与生成控制组。<code>POST /pause?mode=wait</code> 停止接受新的生成工作，并等待引擎到达安全点。这在权重即将变化时保护进行中的请求。它阻塞管理员，直到引擎准备好进行维护。</p>
+<p><strong>通道 2 · Transfer。</strong> 繁重通道以 <code>POST /start_weight_update</code> 开始更新，用 <code>POST /update_weights</code> 发送新张量，并用 <code>POST /finish_weight_update</code> 提交。finish 调用还可以与基线进行比较。这是管理员的主要等待：新权重实际上在此处移入引擎。所有这些端点仅限管理员；普通用户从不调用它们。</p>
+<p><strong>通道 3 · Verify。</strong> 在让流量重新进入之前，管理员使用 <code>action=checksum</code> 或 <code>action=compare</code> 通过 <code>POST /weight_checker</code> 检查结果。匹配的基线确认新权重已正确落地。该通道在恢复之前阻塞管理员。如果失败，操作员可以在打开门之前修复更新。</p>
+<p><strong>通道 4 · Resume。</strong> 最后一次调用是 <code>POST /resume</code>，它让引擎再次接受生成流量。在该调用返回后，用户可以在新权重上正常聊天。此路径中没有响应后通道；管理员的最终响应就是 resume 结果。</p>
+<h2>端点序列</h2>
+<p><strong>端点：</strong> <code>POST /scale_elastic_ep</code>
+<strong>标题：</strong> 客户端请求 vLLM 调整其数据并行引擎池的大小。
+<strong>副标题：</strong> 7 个参与者，18 条消息。</p>
+<pre class="mermaid">sequenceDiagram
+  participant CL as Client
+  participant MW as Scaling Middleware
+  participant API as API Server
+  participant EC as Engine Client
+  participant CO as Elastic EP Coordinator
+  participant ST as Coordination Store
+  participant EN as EngineCore Ranks
+
+  CL->>MW: POST /scale_elastic_ep
+  MW->>API: allow when not scaling or retired
+  API->>API: validate JSON request
+  API->>API: read new_data_parallel_size and drain_timeout
+  API->>EC: scale_elastic_ep size and timeout
+  EC->>CO: prepare scale operation
+  CO->>ST: create epoch and bootstrap
+  CO->>ST: publish PREPARING and current_epoch
+  CO->>EN: start handshake for new ranks
+  EN-->>CO: new ranks ready
+  CO->>ST: wait for commit_ready from old ranks
+  CO->>EN: pause scheduler and commit prepared elastic EP
+  EN-->>CO: local reconfiguration finished
+  CO->>ST: mark COMPLETED
+  CO->>EN: resume scheduler and update DP size
+  CO-->>EC: scaling finished
+  EC-->>API: success
+  API-->>CL: JSON scaled to N engines
+  Note over CL,EN: no async fan-out after response
+</pre>
+<h3>消息</h3>
+<ol>
+<li><strong>Client -&gt; Scaling Middleware</strong>：POST /scale_elastic_ep (elastic_ep/middleware.py:45)</li>
+<li><strong>Scaling Middleware -&gt; API Server</strong>：在未扩缩容或未退役时允许 (elastic_ep/middleware.py:51)</li>
+<li><strong>API Server -&gt; API Server</strong>：校验 JSON 请求 (elastic_ep/api_router.py:30)</li>
+<li><strong>API Server -&gt; API Server</strong>：读取 new_data_parallel_size 和 drain_timeout (elastic_ep/api_router.py:44)</li>
+<li><strong>API Server -&gt; Engine Client</strong>：scale_elastic_ep 大小和超时 (elastic_ep/api_router.py:65)</li>
+<li><strong>Engine Client -&gt; Elastic EP Coordinator</strong>：准备扩缩容操作 (external_elastic_ep.py:651)</li>
+<li><strong>Elastic EP Coordinator -&gt; Coordination Store</strong>：创建 epoch 并引导 (external_elastic_ep.py:404)</li>
+<li><strong>Elastic EP Coordinator -&gt; Coordination Store</strong>：发布 PREPARING 和 current_epoch (external_elastic_ep.py:423)</li>
+<li><strong>Elastic EP Coordinator -&gt; EngineCore Ranks</strong>：为新 rank 启动握手 (external_elastic_ep.py:431)</li>
+<li><strong>EngineCore Ranks -&gt; Elastic EP Coordinator</strong>：新 rank 已就绪 (external_elastic_ep.py:460)</li>
+<li><strong>Elastic EP Coordinator -&gt; Coordination Store</strong>：等待来自旧 rank 的 commit_ready (external_elastic_ep.py:627)</li>
+<li><strong>Elastic EP Coordinator -&gt; EngineCore Ranks</strong>：暂停调度器并提交已准备好的 elastic EP (external_elastic_ep.py:797)</li>
+<li><strong>EngineCore Ranks -&gt; Elastic EP Coordinator</strong>：本地重配置完成 (external_elastic_ep.py:500)</li>
+<li><strong>Elastic EP Coordinator -&gt; Coordination Store</strong>：标记为 COMPLETED (external_elastic_ep.py:822)</li>
+<li><strong>Elastic EP Coordinator -&gt; EngineCore Ranks</strong>：恢复调度器并更新 DP 大小 (external_elastic_ep.py:830)</li>
+<li><strong>Elastic EP Coordinator -&gt; Engine Client</strong>：扩缩容完成 (external_elastic_ep.py:782)</li>
+<li><strong>Engine Client -&gt; API Server</strong>：成功 (elastic_ep/api_router.py:65)</li>
+<li><strong>API Server -&gt; Client</strong>：JSON 已扩缩容至 N 个引擎 (elastic_ep/api_router.py:66)</li>
+</ol>
+<h3>描述</h3>
+<p>此端点完全同步：客户端等待，期间 API 服务器校验请求，引擎客户端准备并提交调整大小，协调存储与 EngineCore ranks 就新拓扑达成一致。响应后没有异步扇出，因此错误输入、drain 超时或意外失败会以 400、408 或 500 返回，而不是在后台静默重试。</p>
+<h3>关键要点</h3>
+<p>仅在新拓扑提交后响应；代价是缓慢或失败的扩缩容会阻塞调用方，并且没有尽力而为的响应后重试来掩盖这一点。</p>
+
+</body>
+</html>

@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — Triton Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — Triton Server</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（qa/L0_cmdline_trace/test.sh, qa/L0_trace/opentelemetry_unittest.py, qa/L0_trace/test.sh, qa/L0_trace/trace_endpoint_test.py, python/openai/tests/conftest.py, src/tracer.cc, src/tracer.h, python/openai/requirements-test.txt…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<pre><code class="language-json">{
+  &quot;runner&quot;: &quot;Bash 的 `qa/L0_*/test.sh` 是顶层运行器（runner）：每个 `L0_*` 目录就是一个真实场景，脚本负责启动 `tritonserver`、调用客户端、汇总结果。Python 用例再由 `unittest` 或 `pytest` 执行；`python/openai/tests` 明确使用 `pytest 8.1.1`、`pytest-asyncio 0.23.8`，并用 `fastapi.testclient.TestClient` 测 FastAPI。选 Bash 是因为这套测试本质是部署级集成测试，直接复用启动服务、curl/gRPC 脚本最贴近真实运行方式。&quot;,
+  &quot;test_data&quot;: &quot;没有统一的数据工厂；`qa/L0_*/test.sh` 用 `cp` 从 `/data/inferenceserver/${REPO_VERSION}/qa_model_repository` 复制模型，再用 `sed` 改写 `config.pbtxt` 和模型目录来造场景数据；Python 测试用 `numpy` 数组和 `tritonclient` 的 `InferInput` 在用例内就地构造输入。&quot;,
+  &quot;network_stubbing&quot;: &quot;无——这是端到端集成测试，测试自己启动本地 `tritonserver`（`qa/common/util.sh` 的 `run_server`）或 `OpenAIServer`/FastAPI `TestClient`，然后用真实 HTTP/gRPC 调本地服务，不伪造外部网络。&quot;,
+  &quot;assertion_helpers&quot;: &quot;Bash 侧用 `RET` 标记、`assert_curl_success`/`assert_curl_failure`、`assert_server_startup_failed` 和日志 `grep`；Python 侧用 `unittest.TestCase`、`np.testing.assert_*`，并继承 `qa/common/test_util.py` 的 `TestResultCollector`；部分共享内存测试用 `shm_util.ShmLeakDetector`。&quot;,
+  &quot;lifecycle&quot;: [
+    &quot;读取环境变量（如 `NVIDIA_TRITON_SERVER_VERSION`、`CUDA_VISIBLE_DEVICES`）和命令行版本参数&quot;,
+    &quot;`source ../common/util.sh`，清理旧日志、模型目录和测试产物&quot;,
+    &quot;复制/改写模型仓库与 `config.pbtxt`，准备本次场景的模型和输入数据&quot;,
+    &quot;`run_server` 启动本地 `tritonserver`；若 `SERVER_PID` 为 0，则打印服务日志并失败退出&quot;,
+    &quot;运行客户端：`python3` 的 `unittest`/`pytest` 用例，或 `tritonclient`、`curl`、C++ client 发 HTTP/gRPC 请求&quot;,
+    &quot;做断言：检查返回码、服务日志、`trace_summary.py` 汇总、curl 响应、推理统计指标、共享内存泄漏等&quot;,
+    &quot;`kill $SERVER_PID` 并 `wait`，关闭 `setUp`/fixture 启动的子进程，汇总 `RET`&quot;,
+    &quot;打印 `Test Passed` 或 `Test FAILED`，用 `exit $RET` 输出最终报告/退出码&quot;
+  ],
+  &quot;shared_setup&quot;: &quot;`qa/common/util.sh` 提供 `run_server`、`kill_server` 等，几乎每个 `qa/L0_*/test.sh` 都会 source 它；`qa/common/test_util.py` 提供 `TestResultCollector` 供 Python 测试继承；`python/openai/tests/conftest.py` 提供 pytest 的共享夹具（fixtures）：`tool_call_parser`、`backend`、`model`、`model_repository`、`tokenizer_model`、`server`、`fastapi_client_class_scope` 等，并用 `pytest_collection_modifyitems` 把 openai 测试排在 FastAPI 测试前，避免 GPU 内存冲突。&quot;
+}
+</code></pre>
+<h2>2. Map what's tested, and what isn't</h2>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;src/tracer&quot;,
+      &quot;test&quot;: &quot;qa/L0_cmdline_trace&quot;,
+      &quot;count&quot;: 8,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;src/tracer&quot;,
+      &quot;test&quot;: &quot;qa/L0_trace&quot;,
+      &quot;count&quot;: 8,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;qa/L0_additional_dependency_dirs&quot;,
+      &quot;tests&quot;: &quot;Windows 上 TensorRT 模型依赖目录的解析和优先级，共 11 个场景&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_async_work_queue&quot;,
+      &quot;tests&quot;: &quot;异步工作队列的 C++ 单元测试，1 个可执行测试&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_bls&quot;,
+      &quot;tests&quot;: &quot;BLS（模型内部调用模型）示例后端的端到端冒烟测试，1 个客户端用例&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_config&quot;,
+      &quot;tests&quot;: &quot;后端配置解析、默认 default-max-batch-size、ONNX Runtime 批处理开关和配置不被覆盖，约 12 个场景&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_fastertransformer&quot;,
+      &quot;tests&quot;: &quot;FasterTransformer T5 模型单请求推理冒烟测试，1 个请求用例&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_identity&quot;,
+      &quot;tests&quot;: &quot;identity 后端的回显正确性：多种 dtype/形状、动态批处理、统计和 Prometheus 指标，约 10 个场景&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_onnxruntime&quot;,
+      &quot;tests&quot;: &quot;ONNX Runtime 后端的 BF16 推理与 io_pooling（输入输出池化）行为，覆盖 CPU/GPU、开/关/默认配置和无内存池回退；可见 8 个 test 方法&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_output_detail&quot;,
+      &quot;tests&quot;: &quot;后端输出细节的 C++ 单元测试，1 个可执行测试&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_python&quot;,
+      &quot;tests&quot;: &quot;Python 后端的共享内存泄漏、GPU/DLPack 张量错误、异步推理、非正常退出、多文件模型和环境变量传播；可见 5 个 test 方法，shell 还覆盖多个模型场景&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_release&quot;,
+      &quot;tests&quot;: &quot;动态批处理和序列批处理调度器在延迟释放后端时仍能正确完成请求，4 个场景&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;qa/L0_backend_tutorial&quot;,
+      &quot;tests&quot;: &quot;minimal/recommended 后端教程示例的输出与批处理日志，2 个示例&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;python/openai/tests&quot;,
+      &quot;tests&quot;: &quot;OpenAI 兼容服务的 pytest 夹具和环境选择（vLLM/TensorRT-LLM、模型库、tokenizer）；抓取内容只有 conftest，没有可计数用例&quot;
+    }
+  ],
+  &quot;untested&quot;: []
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<pre><code class="language-json">{
+  &quot;idioms&quot;: [
+    {
+      &quot;idiom&quot;: &quot;unit&quot;,
+      &quot;location&quot;: &quot;qa/L0_async_work_queue/test.sh:30&quot;,
+      &quot;code&quot;: &quot;set +e\n$ASYNC_WORK_QUEUE_TEST &gt;&gt;$TEST_LOG 2&gt;&amp;1\nif [ $? -ne 0 ]; then\n    echo -e \&quot;\\n***\\n*** Test Failed\\n***\&quot;\n    RET=1\nfi\nset -e\n\nif [ $RET -eq 0 ]; then\n    echo -e \&quot;\\n***\\n*** Test Passed\\n***\&quot;\nelse\n    cat $TEST_LOG\n    echo -e \&quot;\\n***\\n*** Test FAILED\\n***\&quot;\nfi\n\nexit $RET&quot;,
+      &quot;orientation&quot;: &quot;这是 C++ 单元测试的 shell 包装：把单元测试二进制的输出写进日志，只看退出码决定成功失败。它安排日志与返回码，执行 async_work_queue_test，断言进程返回 0。&quot;
+    },
+    {
+      &quot;idiom&quot;: &quot;integration&quot;,
+      &quot;location&quot;: &quot;qa/L0_trace/trace_endpoint_test.py:75&quot;,
+      &quot;code&quot;: &quot;def test_http_get_settings(self):\n    # Model trace settings will be the same as global trace settings since\n    # no update has been made.\n    initial_settings = {\n        \&quot;trace_file\&quot;: \&quot;global_unittest.log\&quot;,\n        \&quot;trace_level\&quot;: [\&quot;TIMESTAMPS\&quot;],\n        \&quot;trace_rate\&quot;: \&quot;1\&quot;,\n        \&quot;trace_count\&quot;: \&quot;-1\&quot;,\n        \&quot;log_frequency\&quot;: \&quot;0\&quot;,\n        \&quot;trace_mode\&quot;: \&quot;triton\&quot;,\n    }\n    triton_client = httpclient.InferenceServerClient(\&quot;localhost:8000\&quot;)\n    self.assertEqual(\n        initial_settings,\n        triton_client.get_trace_settings(model_name=\&quot;simple\&quot;),\n        \&quot;Unexpected initial model trace settings\&quot;,\n    )\n    self.assertEqual(\n        initial_settings,\n        triton_client.get_trace_settings(),\n        \&quot;Unexpected initial global settings\&quot;,\n    )\n    try:\n        triton_client.get_trace_settings(model_name=\&quot;does-not-exist\&quot;)\n    except Exception as ex:\n        self.assertIn(\n            \&quot;Request for unknown model : does-not-exist\&quot;,\n            ex.message(),\n        )&quot;,
+      &quot;orientation&quot;: &quot;直接通过 HTTP 客户端访问真实 Triton 的 trace 设置 API，先读取初始全局和模型设置，再请求不存在的模型并断言错误信息。它验证 API 合约，而不是内部函数。&quot;
+    },
+    {
+      &quot;idiom&quot;: &quot;end-to-end&quot;,
+      &quot;location&quot;: &quot;qa/L0_backend_bls/test.sh:72&quot;,
+      &quot;code&quot;: &quot;# Run the server with all the required models.\nrun_server\nif [ \&quot;$SERVER_PID\&quot; == \&quot;0\&quot; ]; then\n    echo -e \&quot;\\n***\\n*** Failed to start $SERVER\\n***\&quot;\n    cat $SERVER_LOG\n    exit 1\nfi\n\nset +e\nbackend/examples/clients/bls_client &gt;&gt; $CLIENT_LOG 2&gt;&amp;1\nif [ $? -ne 0 ]; then\n    echo \&quot;Failed: Client test had a non-zero return code.\&quot;\n    RET=1\nfi\n\ngrep \&quot;PASS\&quot; $CLIENT_LOG\nif [ $? -ne 0 ]; then\n    echo -e \&quot;\\n***\\n*** bls_test.py FAILED. \\n***\&quot;\n    cat $CLIENT_LOG\n    cat $SERVER_LOG\n    RET=1\nfi\nset -e\n\nkill $SERVER_PID\nwait $SERVER_PID&quot;,
+      &quot;orientation&quot;: &quot;构建并启动带 BLS 后端的 Triton 服务，运行真实客户端请求模型，grep 客户端日志里的 PASS，最后关闭服务。它从服务启动到客户端输出走完整链路。&quot;
+    },
+    {
+      &quot;idiom&quot;: &quot;factory&quot;,
+      &quot;location&quot;: &quot;qa/L0_trace/opentelemetry_unittest.py:52&quot;,
+      &quot;code&quot;: &quot;def prepare_data(client, is_binary=True):\n    inputs = []\n    dim = 16\n    input_data = np.arange(dim, dtype=np.int32)\n    inputs.append(client.InferInput(\&quot;INPUT0\&quot;, [1, dim], \&quot;INT32\&quot;))\n    inputs.append(client.InferInput(\&quot;INPUT1\&quot;, [1, dim], \&quot;INT32\&quot;))\n\n    # Initialize the data\n    input_data = np.expand_dims(input_data, axis=0)\n\n    if is_binary:\n        inputs[0].set_data_from_numpy(input_data)\n        inputs[1].set_data_from_numpy(input_data)\n    else:\n        inputs[0].set_data_from_numpy(input_data, binary_data=is_binary)\n        inputs[1].set_data_from_numpy(input_data, binary_data=is_binary)\n\n    return inputs&quot;,
+      &quot;orientation&quot;: &quot;prepare_data 是测试数据工厂：按固定 16 维 int32 数组创建两个 Triton 输入对象，并可选择 binary 模式。多个测试复用同一份输入构造逻辑。&quot;
+    },
+    {
+      &quot;idiom&quot;: &quot;shared-setup&quot;,
+      &quot;location&quot;: &quot;qa/L0_backend_onnxruntime/io_pooling_test.py:58&quot;,
+      &quot;code&quot;: &quot;    def setUp(self):\n        self.client_ = grpcclient.InferenceServerClient(\&quot;localhost:8001\&quot;)\n        self.rs_ = np.random.RandomState(0)&quot;,
+      &quot;orientation&quot;: &quot;setUp 在每组测试前创建 gRPC 客户端和固定随机数生成器，让后续测试共享同一套初始对象，避免重复样板代码。&quot;
+    },
+    {
+      &quot;idiom&quot;: &quot;plugin&quot;,
+      &quot;location&quot;: &quot;qa/L0_backend_python/test_infer_shm_leak.py:55&quot;,
+      &quot;code&quot;: &quot;    def test_shm_leak(self):\n        self._shm_leak_detector = shm_util.ShmLeakDetector()\n        model_name = os.environ.get(\&quot;MODEL_NAME\&quot;, \&quot;default_model\&quot;)\n\n        try:\n            with self._shm_leak_detector.Probe() as shm_probe:\n                self._run_unittest(model_name)\n        except AssertionError as e:\n            if \&quot;Known shared memory leak of 480 bytes detected\&quot; in str(e):\n                pytest.exit(str(e), returncode=ALLOWED_FAILURE_EXIT_CODE)\n            else:\n                raise e&quot;,
+      &quot;orientation&quot;: &quot;这是 Python backend 插件的测试：用 gRPC 调用模型，让模型内部跑测试，并用 ShmLeakDetector 检查共享内存是否泄漏；已知 480 字节泄漏被显式标记为允许失败。&quot;
+    }
+  ]
+}
+</code></pre>
+
+</body>
+</html>

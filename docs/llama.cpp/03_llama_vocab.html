@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama_vocab</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: llama_vocab</h1>
+<p>你在终端里敲下“今天天气怎么样”，模型回了一句“看起来要下雨了”。可模型从没见过“天”这个字——它的输入层是一张 4096 × 152064 的 float 矩阵，只认识整数下标。中间那层把“天”变成 <code>12345</code>、把 <code>12345</code> 变回“天”的东西，就是本章的主角 <strong><code>llama_vocab</code></strong>。</p>
+<p>第 2 章《<a href="02_llama_model_loader.html">llama_model_loader</a>》讲完了 4GB 权重怎么从磁盘搬进内存，但那些都是数字。一个只会做矩阵乘法的模型，必须先把文字换成 token id。<code>llama_vocab</code> 就是这本字典 + 这位翻译官：输入文字，输出 token；输入 token，输出文字；顺带告诉你哪个 token 是“句号”、哪个是“结束符”、哪个应该被禁止生成。</p>
+<h2>3.1 它在流水线上的位置</h2>
+<p>回到 <code>llama_model_load</code>（<code>src/llama.cpp</code>）。前两章的主角依次出场：<code>llama_model_loader</code> 打开文件，解析出 GGUF 元数据，然后 <code>llama_model</code> 依次做三件事：</p>
+<pre><code class="language-cpp">model-&gt;load_hparams(ml);
+model-&gt;load_vocab(ml);
+model-&gt;load_stats(ml);
+</code></pre>
+<p><code>load_vocab</code> 这一行之后，<code>llama_model</code> 里就多了一个 <code>llama_vocab</code> 对象，此后整个生命周期只加载一次、只读共享。它在整条链路里的位置可以这么理解：</p>
+<ul>
+<li><strong>前</strong>：吃 <code>llama_model_loader</code> 从 GGUF 元数据里取出的 KV 对（<code>tokenizer.ggml.model</code>、<code>tokenizer.ggml.tokens</code>、<code>tokenizer.ggml.merges</code> 等）。</li>
+<li><strong>后</strong>：给用户 API 提供 <code>llama_tokenize</code> / <code>llama_detokenize</code>，给采样器提供 <code>llama_vocab_is_eog</code>，给第 5 章《<a href="05_llama_batch.html">llama_batch</a>》提供 token id 数组，给第 4 章《<a href="04_llama_model.html">llama_model</a>》提供 <code>n_vocab</code>（输出矩阵宽度）。</li>
+</ul>
+<p>它的公开接口几乎是纯查询，唯一的“写”操作就是构造时的 <code>load()</code>：</p>
+<pre><code class="language-cpp">void load(llama_model_loader &amp; ml, const LLM_KV &amp; kv);
+</code></pre>
+<p>这一行来自 <code>src/llama-vocab.h:109</code>（行号待核）。<code>LLM_KV</code> 是 llama-arch.h 里的一个 key 命名器，把“tokenizer 的 pre 类型”翻译成 GGUF 里的实际字符串键。</p>
+<h2>3.2 它到底存了什么：一本带索引的字典</h2>
+<p><code>llama_vocab</code> 对外是个结构体，对内是个 <strong><code>pimpl</code></strong>：</p>
+<pre><code class="language-cpp">struct llama_vocab {
+    struct impl;
+    std::unique_ptr&lt;impl&gt; pimpl;
+};
+</code></pre>
+<p>（<code>src/llama-vocab.h:249</code> 附近，具体行号待核。）为什么用 pimpl？因为 <code>llama.h</code> 是 C 头文件，要被无数第三方绑定（Python、Rust、Go）包含。把 <code>std::string</code>、<code>std::vector</code>、<code>unordered_map</code> 这些 C++ 容器藏进 <code>impl</code>，头文件里就只剩一个裸指针，ABI 稳定、编译快。代价是每次访问都要多一次指针跳转——对于一个每次生成都要调用几万次的对象，这点开销可以忽略。</p>
+<p><code>impl</code> 里大致有这么几样东西：</p>
+<ol>
+<li><strong><code>std::vector&lt;token_data&gt; id_to_token</code></strong>——下标是 token id，值是文本、分数、属性。</li>
+<li><strong><code>std::unordered_map&lt;std::string, llama_token&gt; token_to_id</code></strong>——反向索引，<code>text_to_token</code> 用它。</li>
+<li><strong><code>std::map&lt;std::pair&lt;..&gt;, int&gt; bpe_ranks</code></strong>——BPE 模型的合并优先级表。</li>
+<li><strong>一堆特殊 token 的 id</strong>：<code>special_bos_id</code>、<code>special_eos_id</code>、<code>special_unk_id</code>……</li>
+<li><strong><code>std::vector&lt;llama_token&gt; cache_special_tokens</code></strong> 和 piece 缓存。</li>
+<li><strong><code>std::vector&lt;char&gt; precompiled_charsmap</code></strong>——SentencePiece 的规范化表。</li>
+</ol>
+<p><code>token_data</code> 是这本字典的“词条”：</p>
+<pre><code class="language-cpp">struct token_data {
+    std::string      text;
+    float            score;
+    llama_token_attr attr;
+};
+</code></pre>
+<p>三个字段分别回答三个问题：<strong>这个 id 长什么样</strong>、<strong>这个 id 有多“常见”（Unigram 模型用分数选词）</strong>、<strong>这个 id 属于哪一类</strong>。</p>
+<p><code>attr</code> 是位标志，通常在 <code>llama.h</code> 里定义：<code>LLAMA_TOKEN_ATTR_NORMAL</code> / <code>UNKNOWN</code> / <code>CONTROL</code> / <code>USER_DEFINED</code> / <code>UNUSED</code> / <code>BYTE</code>。它是 <code>llama_vocab::is_control()</code>、<code>is_byte()</code> 这些便捷函数的底层依据。</p>
+<h2>3.3 三个正交的概念：类型、预分词、属性</h2>
+<p>新手最容易把这三件事混在一起，其实它们互不隶属：</p>
+<table>
+<thead>
+<tr>
+<th>概念</th>
+<th>是什么</th>
+<th>谁决定</th>
+<th>典型值</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>vocab_type</strong></td>
+<td>词汇表用什么算法组织</td>
+<td>GGUF 里的 <code>tokenizer.ggml.model</code></td>
+<td><code>BPE</code>、<code>SPM</code>、<code>WPM</code>、<code>UGM</code>、<code>RWKV</code>、<code>PLAMO2</code></td>
+</tr>
+<tr>
+<td><strong>pre_type</strong></td>
+<td>在 BPE 之前怎么切分原始文本</td>
+<td>GGUF 里的 <code>tokenizer.ggml.pre</code></td>
+<td><code>llama3</code>、<code>gpt2</code>、<code>qwen2</code>、<code>deepseek-llm</code>……</td>
+</tr>
+<tr>
+<td><strong>token_attr</strong></td>
+<td>单个 token 的语义标签</td>
+<td><code>tokenizer.ggml.token_type</code> 数组</td>
+<td>control、byte、user-defined</td>
+</tr>
+</tbody>
+</table>
+<p><code>vocab_type</code> 决定<strong>算法</strong>：BPE 按合并规则自底向上合，SPM 按 Unigram 概率切词，WPM 按词表最长匹配。</p>
+<p><code>pre_type</code> 决定<strong>切分策略</strong>。它被定义成一个巨大的枚举，目前有 60 多种：</p>
+<pre><code class="language-cpp">enum llama_vocab_pre_type {
+    LLAMA_VOCAB_PRE_TYPE_DEFAULT        = 0,
+    LLAMA_VOCAB_PRE_TYPE_LLAMA3         = 1,
+    LLAMA_VOCAB_PRE_TYPE_GPT2           = 7,
+    LLAMA_VOCAB_PRE_TYPE_QWEN2          = 11,
+    // ... 几十种模型各自的正则节奏
+    LLAMA_VOCAB_PRE_TYPE_RAON           = 68,
+};
+</code></pre>
+<p>为什么要枚举而不是直接存一个正则字符串？因为嵌入式设备、WebAssembly 上没有 <code>std::regex</code> 的高性能实现，而且正则表达式的行为在 libstdc++ / libc++ / MSVC 之间并不完全一致。用枚举 + 手写扫描器，可以让 <code>llama.cpp</code> 在没有正则库的情况下仍然保证分词结果逐字节可复现。</p>
+<p>这三个概念只要有一个对不上，输出就是灾难：文本能跑通、不报错，但生成的句子会明显跑调。这是 GGUF 转换脚本最常见的 bug 来源。</p>
+<h2>3.4 双向翻译：tokenize 与 detokenize</h2>
+<p>对外最常用的两个方法，签名如下（<code>src/llama-vocab.h:163</code> 附近，待核）：</p>
+<pre><code class="language-cpp">std::vector&lt;llama_token&gt; tokenize(
+        const std::string &amp; raw_text,
+                     bool   add_special,
+                     bool   parse_special = false) const;
+</code></pre>
+<p>三个参数的语义很重要：</p>
+<ul>
+<li><code>add_special = true</code>：在结果头尾插入 BOS / EOS。<strong>prompt 的首轮</strong>通常为 true，后续轮次为 false，否则会插出一堆重复的 BOS 干扰注意力。</li>
+<li><code>parse_special = true</code>：把文本里出现的 <code>&lt;|im_start|&gt;</code> 之类字符串识别为特殊的 control token，而不是拆成多个普通字符 token。聊天模板拼出来的 prompt 必须开这个开关。</li>
+<li>两者是独立的。<code>add_special=true, parse_special=false</code> 是“普通文本对话”；<code>false, true</code> 是“我已经把模板渲染完了，别再动它”。</li>
+</ul>
+<p>反向的 <code>detokenize</code> 多一个 <code>remove_special</code> 参数，作用对称：把 control token 从输出流里剔掉，而不是打印成 <code>&lt;|im_end|&gt;</code> 这样的字面量。</p>
+<p>单 token 翻译走另一条更细的通道：</p>
+<pre><code class="language-cpp">int32_t token_to_piece(
+      llama_token token, char * buf, int32_t length,
+      int32_t lstrip, bool special) const;
+</code></pre>
+<p><code>lstrip</code> 是个容易忽略的参数：BPE 模型里有的 token 前面带一个空格（<code>&quot; world&quot;</code>），流式输出时如果直接拼接，会得到 <code>&quot;helloworld&quot;</code>。<code>lstrip</code> 告诉函数“把前导空格砍掉”，由上层控制何时砍。第 5 章《<a href="05_llama_batch.html">llama_batch</a>》之后，流式界面能正确显示 <code>Hello world</code> 而不是 <code>Helloworld</code>，靠的就是这个参数。</p>
+<p>因为 <code>token_to_piece</code> 被调用得极其频繁，还有一个返回 <code>const std::string&amp;</code> 的缓存版本：</p>
+<pre><code class="language-cpp">const std::string &amp; token_to_piece(llama_token token) const;
+</code></pre>
+<p>它首次调用时把结果存进 <code>impl</code> 里的 piece 缓存，后续直接返回引用，零分配。</p>
+<h2>3.5 特殊 token：给每个符号起个名字</h2>
+<p>模型内部并不区分“逗号”和“句末”，所有 token 一视同仁。但<strong>上层逻辑</strong>需要区分：采样器要知道哪个 token 表示“停止”，模板渲染要知道哪个是 <code>pad</code>，FIM（fill-in-the-middle）功能要知道哪个是“中间填充开始”。</p>
+<p><code>llama_vocab</code> 把这些查询封装成一组成员函数：</p>
+<pre><code class="language-cpp">llama_token token_bos() const;   // begin of sentence
+llama_token token_eos() const;   // end of sentence
+llama_token token_eot() const;   // end of turn（对话轮次）
+llama_token token_eom() const;   // end of message
+llama_token token_unk() const;   // unknown
+</code></pre>
+<p>（<code>src/llama-vocab.h:140</code> 附近，待核。）这套 API 的关键设计是：<strong>如果模型没有定义某个特殊 token，返回 <code>LLAMA_TOKEN_NULL</code>（通常是 -1），调用方自己判断</strong>。而不是抛异常，也不是返回 0——因为 0 在很多词表里是一个合法的普通 token。</p>
+<p>最常被外部使用的是 <code>is_eog</code>（End of Generation）：</p>
+<pre><code class="language-cpp">if (b.bias == -INFINITY &amp;&amp; llama_vocab_is_eog(vocab, b.token)) {
+    throw std::invalid_argument(&quot;EOG tokens cannot be banned ...&quot;);
+}
+</code></pre>
+<p>这段来自 <code>common/sampling.cpp</code>，是采样器初始化时的安全检查：用户用 logit bias 禁止某个 token 时，如果那个 token 是 EOG 之一，直接报错——因为把 EOG 全禁了，模型会永远停不下来。<code>is_eog</code> 内部会一次性检查 eos、eot、eom 三个 id，因为不同模型的“停止符”语义不一样。</p>
+<p>另一个有用的 getter 是 <code>get_suppress_tokens()</code>，返回一个不该被采样的 token id 列表（例如某些控制 token）。同样在 <code>common/sampling.cpp</code> 里，这些 token 会被自动加上 <code>-INFINITY</code> 的 logit bias。</p>
+<h2>3.6 一次 tokenize 的完整旅程</h2>
+<p>把上面的部件串起来，调用 <code>tokenize(&quot;Hello, 世界!&quot;, add_special=true, parse_special=false)</code> 时，内部大致经过这几站：</p>
+<pre class="mermaid">sequenceDiagram
+    participant A as Caller
+    participant V as Vocab
+    participant P as PreTokenizer
+    participant B as BPEMerger
+    participant M as Model
+
+    A->>V: tokenize raw text with add special flag
+    V->>V: normalize and select pre type
+    V->>P: split text into chunks
+    P-->>V: chunk list
+    V->>B: merge pair with lowest rank
+    B-->>V: merged tokens
+    V->>V: append BOS if configured
+    V-->>A: token id list
+    A->>M: forward token ids as batch
+</pre>
+<p>逐步拆开：</p>
+<ol>
+<li><strong>规范化</strong>。SentencePiece 模型会先查 <code>precompiled_charsmap</code>，做 Unicode NFC 归一化、去重音、小写化。<code>normalizer_options</code> 结构体（<code>src/llama-vocab.h:99</code> 附近，待核）就是这些开关的容器：</li>
+</ol>
+<pre><code class="language-cpp">struct normalizer_options {
+    bool nfc           = false;
+    bool lowercase     = true;
+    bool strip_accents = true;
+};
+</code></pre>
+<ol start="2">
+<li>
+<p><strong>预分词</strong>。根据 <code>pre_type</code> 走不同的扫描器。<code>LLAMA3</code> 用 GPT-4 风格的正则节奏，<code>QWEN2</code> 有自己的中文处理，<code>WHITESPACE</code> 直接按空白切。切出来的是“候选词块”而不是 token。</p>
+</li>
+<li>
+<p><strong>BPE 合并</strong>（如果 <code>vocab_type == BPE</code>）。对所有相邻词块对，查 <code>bpe_ranks</code>，反复合并 rank 最小的那一对，直到没有可合并的。这就是 <code>find_bpe_rank</code> 的用武之地：</p>
+</li>
+</ol>
+<pre><code class="language-cpp">int find_bpe_rank(std::string_view left, std::string_view right) const;
+</code></pre>
+<p>它返回 <code>(left, right)</code> 这对合并的优先级，越小越先合。SPM 模型跳过这一步，改用 Unigram 概率 Viterbi 搜索。</p>
+<ol start="4">
+<li>
+<p><strong>加特殊 token</strong>。<code>add_special = true</code> 时，按 <code>get_add_bos()</code> / <code>get_add_eos()</code> 的配置在前面或后面塞 BOS/EOS。这两个开关同样来自 GGUF 元数据。</p>
+</li>
+<li>
+<p><strong>返回</strong>。此时的 <code>std::vector&lt;llama_token&gt;</code> 会被上层塞进 <code>llama_batch</code>，交给第 4 章《<a href="04_llama_model.html">llama_model</a>》的 embedding 查表。</p>
+</li>
+</ol>
+<p><strong>注意第 4 步的位置</strong>：BOS 是<strong>最后</strong>才加的，不参与 BPE 合并。这个顺序看起来很自然，但它是有代价的——见后面的设计取舍。</p>
+<h2>3.7 几个容易被忽略的字段</h2>
+<p>在 <code>llama_vocab</code> 的 getter 里，有一大批 <code>get_*</code> 开关，它们决定了 tokenizer 在边缘情况下的行为。挑几个最关键的：</p>
+<ul>
+<li><code>get_add_space_prefix()</code>：某些 SentencePiece 模型在句首隐式加一个空格（因为训练语料里每个词前面都有空格）。</li>
+<li><code>get_treat_whitespace_as_suffix()</code>：反过来的模型，把空格当成前一个词的尾巴。</li>
+<li><code>get_metaspace_prepend_scheme()</code>：HuggingFace 的 <code>▁</code> 前缀策略，有 <code>NEVER</code> / <code>FIRST</code> / <code>ALWAYS</code> 三档。</li>
+<li><code>get_clean_spaces()</code> / <code>get_remove_extra_whitespaces()</code>：训练时是否合并连续空白。</li>
+<li><code>get_ignore_merges()</code>：快速分词时的捷径，牺牲一点点准确率换速度。</li>
+</ul>
+<p><code>max_token_len()</code> 则是一个纯粹的性能参数：告诉上层“最长 token 有多少字节”，让流式输出预先分配缓冲区，避免频繁 realloc。</p>
+<p>这些字段的正确性直接影响输出，但它们在 GGUF 里全是可选 key——缺失时用默认值。这也是为什么不同转换工具产出的 GGUF 有时表现略有差异：不一定是 token 表错了，可能是某个开关的默认值不一样。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用枚举而不是正则表达式来描述 pre_type？</strong>
+<code>llama_vocab_pre_type</code> 有 60 多个值，每个值对应一种手写扫描器。如果用 <code>std::regex</code>，代码会短得多，但在嵌入式、WebAssembly、以及 MSVC 的 <code>std::regex</code> 实现上会遭遇三重问题：性能不可预测、Unicode 语义不一致、编译体积暴涨。枚举的代价是 <code>llama-vocab.cpp</code> 里堆了大量分支代码，好处是<strong>分词结果在不同平台上逐字节可复现</strong>——对一个要求“同一份 GGUF 在任何机器上生成同样结果”的项目，这是不可让渡的。</p>
+<p><strong>为什么 BOS/EOS 在 BPE 之后才加？</strong>
+这是“简单优先”的选择。BOS 是特殊 token，本来就不该参与合并，先合并再追加，逻辑最直白。代价是：如果某个模型的 BOS 会参与预分词（比如它本身就是一个可合并的前缀 token），这种顺序就会产生偏差。真实世界里没人这么设计，所以社区接受了这个约定，代价就是它成了一个<strong>隐式契约</strong>——任何新模型如果违反，就得在 <code>pre_type</code> 里单独打补丁。</p>
+<p><strong>pimpl 的成本</strong>
+每个公开方法都要过一次 <code>pimpl-&gt;</code> 指针跳转，且无法内联。对一个每次生成要调用上万次的 <code>token_to_piece</code> 来说，这是个固定开销。项目用两个手段抵消：<code>token_to_piece(token)</code> 的 <code>const std::string&amp;</code> 重载缓存了结果，<code>find_bpe_rank</code> 用 <code>string_view</code> 避免构造临时 <code>std::string</code>。但对热路径（真正跑分词的那部分）依然有可见开销——这也是为什么社区里偶尔有人提议“把 impl 摊平”，但每次都因为 ABI 兼容性被否决。</p>
+<p><strong>负载下的表现</strong>
+<code>llama_vocab</code> 是只读的，构造之后无锁。所以它天然对多线程友好：一百个并发请求同时 <code>tokenize</code> 不会有任何竞争。唯一的成本是内存：15 万词的 SPM 词表在内存里要占 30-50 MB。对于同时加载多个模型的场景，这是笔不小的开销；但相比 4GB 的权重，它是零头。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>llama_tokenize</code> 里的 <code>add_special</code> 和 <code>parse_special</code> 有什么区别？各自什么时候开？</strong></p>
+<p>答：<code>add_special</code> 控制首尾是否插入 BOS/EOS，<code>parse_special</code> 控制文本里出现的 <code>&lt;|im_start|&gt;</code> 之类的字面量是否被识别为特殊 token 而非普通字符。首轮 prompt 通常两个都开；渲染好模板后二次拼接时，<code>add_special</code> 要关，否则会重复插 BOS。常见错误答案是“<code>add_special</code> 就是加特殊 token”——这个回答混淆了“插入”和“识别”，而后者是完全不同的代码路径。</p>
+<p><strong>Q2：为什么 <code>token_bos()</code> 返回 <code>LLAMA_TOKEN_NULL</code> 而不是 0？</strong></p>
+<p>答：因为 0 在很多词表里是合法的普通 token（有些是 <code>&lt;unk&gt;</code>，有些是句号）。如果统一返回 0，调用方就无法区分“模型没定义 BOS”和“BOS 的 id 恰好是 0”。返回 -1 让上层显式处理缺失情况，代价是每个调用点都要判断一次。常见错误答案是“返回 0 兼容旧版本”——这属于凭直觉编造的理由。</p>
+<p><strong>Q3：<code>pre_type</code> 和 <code>vocab_type</code> 各自决定什么？为什么 GGUF 里要分开存？</strong></p>
+<p>答：<code>vocab_type</code> 决定算法（BPE / SPM / WPM / Unigram），<code>pre_type</code> 决定切分正则的“风味”。同一个 BPE 算法，Llama 3 和 GPT-2 的预分词节奏完全不同，所以必须分开描述。分开存的好处是转换工具可以独立配置这两层，坏处是任意一个配错都会静默产生错误输出。常见弯路是认为“BPE 就是 GPT-2”，忽略 pre_type 的存在。</p>
+<p><strong>Q4：<code>llama_vocab</code> 是线程安全的吗？为什么？</strong></p>
+<p>答：构造后完全只读，所以对多线程并发调用是安全的，不需要加锁。这里的前提是构造期已经完成了所有 <code>unordered_map</code> / <code>vector</code> 的构建，运行期零写入。唯一需要注意的地方是 <code>token_to_piece</code> 的缓存，这也是只写一次的懒初始化——正确实现下它是 racily-init-safe 的，但这条实现细节通常被面试官拿来当加分项。常见错误答案是“凡是 <code>pimpl</code> 就要加锁”——pimpl 和线程安全完全无关。</p>
+<p><strong>Q5：为什么 <code>detokenize</code> 要区分 <code>remove_special</code> 和 <code>unparse_special</code>？两者不是重复吗？</strong></p>
+<p>答：不重复。<code>remove_special</code> 是把特殊 token 从输出里<strong>剔除</strong>（流式界面常用，因为用户不想看到 <code>&lt;|im_end|&gt;</code>），<code>unparse_special</code> 是把它<strong>还原成字面文本</strong>（调试或日志场景，你想看到它们）。两个都不开时，特殊 token 被当作普通 token 处理。这三个组合覆盖了三种真实用户需求，缺一会逼着上层自己在字符串上做二次处理——既慢又容易出错。</p>
+<hr />
+<p>你现在知道了文字怎么变成 token id 数组。但那些 id 怎么变成 4096 维的向量？模型怎么知道第 12345 号 token 对应哪个 embedding 行？答案在下一章：《<a href="04_llama_model.html">llama_model</a>》——它拿着 <code>llama_vocab</code> 给的 <code>n_vocab</code> 去查 <code>tok_embd</code> 这张巨大的表。</p>
+<nav class="bottom"><span><a href="02_llama_model_loader.html">← llama_model_loader</a></span><span><a href="04_llama_model.html">llama_model →</a></span></nav>
+</body>
+</html>

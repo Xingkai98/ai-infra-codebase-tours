@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — Ollama</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（mlxrunner/model/score.go, types/model/config.go, app/ui/app/src/lib/claudeDesktopModelStatus.ts, app/ui/app/src/lib/config.ts, app/ui/app/src/lib/desktopModels.test.ts, app/ui/app/src/lib/desktopModels.ts, mlxrunner/model/autotrustdecision/config.go, mlxrunner/model/autotrustdecision/config_test.go…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<blockquote>
+<p>生成失败：No text block in response (thinking-only response)</p>
+</blockquote>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p>下面按“先看请求主控制流，再把支撑模块收进最后一张卡”的顺序走。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/autotrustdecision/score.go</code>：AutoTrust 决策请求的入口</strong></h2>
+<p>这是 AutoTrust 决策模型回答“是/否、0–5 分、选择题”时背后的调度文件；用户看到的一次决策，实际上会被拆成最多 64 行问题，每行分别准备 token 和候选 verbalizer。它押注的数据结构是 <code>model.PreparedRequest</code> 加上 head 里的 <code>VerbalizerIDs</code>/<code>Bias</code>：前者是交给 backbone 的 token 行，后者是最后读分时要加偏置的候选 token。<code>Score</code> 先检查行数和上下文，再逐行调用 <code>prepareRow</code>，把准备好的行交给 <code>ScoreForward</code>，并在回调里用 <code>finishScore</code> 只取最后一个 hidden position 的候选 logits。它还把缓存命中数和输入 token 数累计回 <code>llm.ScoreResponse</code>。</p>
+<pre><code class="language-go">// mlxrunner/model/autotrustdecision/score.go:142-166
+142 func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+143 	var result llm.ScoreResponse
+144 	cached := 0
+145 	result.CachedTokens = &amp;cached
+146 	badRequest := func(err error) (llm.ScoreResponse, error) {
+147 		return result, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
+148 	}
+149 	if len(input.Rows) &lt; 1 || len(input.Rows) &gt; 64 || input.MaxTokens &lt; 1 || input.MaxTokens &gt; m.MaxContextLength() {
+150 		return badRequest(fmt.Errorf(&quot;invalid AutoTrust decision question count or context limit&quot;))
+151 	}
+152 	for i, row := range input.Rows {
+153 		if err := ctx.Err(); err != nil {
+154 			return result, err
+155 		}
+156 		prepared, segments, ids, bias, err := m.prepareRow(input, row.Question)
+157 		if err != nil {
+158 			return badRequest(fmt.Errorf(&quot;question %d: %w&quot;, i, err))
+159 		}
+160 		if len(prepared.Tokens) &gt; input.MaxTokens {
+161 			return badRequest(fmt.Errorf(&quot;question %d needs %d tokens; limit is %d&quot;, i, len(prepared.Tokens), input.MaxTokens))
+162 		}
+163 		restored, err := forward(ctx, prepared, segments, func(hidden *mlx.Array) error {
+164 			result.Logits = append(result.Logits, m.finishScore(hidden, len(prepared.Tokens), ids, bias, row.Question.Type))
+165 			return nil
+166 		})
+</code></pre>
+<p>这一小段就是主循环：准备一行、forward、在回调里读分；重点看 <code>mlxrunner/model/autotrustdecision/score.go</code> 和 <code>mlxrunner/model/autotrustdecision/config.go</code>。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/clef/score.go</code>：一个 schema 当成一整行来评分</strong></h2>
+<p>上一张卡按单问题逐行读 AutoTrust；这张卡换到 Clef，新的职责是把一个 schema 当成一整行，因为联合 head 会让 schema 里的多个字段/问题互相影响。用户看到一次结构化评分返回多个字段时，入口是 <code>Model.Score</code>；它押注的数据结构是 <code>ScorePlan</code>，其中 <code>Tokens</code>、<code>prepared</code>、<code>segments</code>、<code>questions</code> 一起描述“这一整行 schema”。<code>PrepareScore</code> 在 CPU 上先拼 token 并编码 schema，<code>forward</code> 只跑一次 backbone，<code>FinishScore</code> 再调用 <code>m.Head.forward</code> 得到每个问题的 logits。最后 <code>Score</code> 检查返回数量是否和输入 schema 的字段数一致。</p>
+<pre><code class="language-go">// mlxrunner/model/clef/score.go:81-101
+81 func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+82 	var result llm.ScoreResponse
+83 	cached := 0
+84 	result.CachedTokens = &amp;cached
+85 	plan, err := m.PrepareScore(ctx, input)
+86 	if err != nil {
+87 		return result, err
+88 	}
+89 	cached, err = forward(ctx, plan.prepared, plan.segments, func(hidden *mlx.Array) error {
+90 		result.Logits = m.FinishScore(plan, hidden)
+91 		return nil
+92 	})
+93 	if err != nil {
+94 		return result, err
+95 	}
+96 	if len(result.Logits) != len(input.Fields) {
+97 		return result, fmt.Errorf(&quot;Clef returned an incomplete schema&quot;)
+98 	}
+99 	result.InputTokens = len(plan.Tokens)
+100 	return result, ctx.Err()
+101 }
+</code></pre>
+<p>这一小段就是 Clef 的完整调用链：<code>PrepareScore</code>、一次 <code>forward</code>、<code>FinishScore</code>；重点看 <code>mlxrunner/model/clef/score.go</code> 和 <code>mlxrunner/model/score.go</code>。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/d1/score.go</code>：把 state 和多个问题打包成一行</strong></h2>
+<p>Clef 把 schema 当一整行；d1 的新职责是把 state 和最多 <code>SetSize</code> 个问题打包成一行，并用局部注意力遮罩让每个问题只读 state 和自己。用户看到 d1 的 System One 决策请求时，背后是 <code>Model.Score</code>；它押注的数据结构是 <code>row</code>：<code>stateLen</code> 标记 state 到哪结束，<code>group</code> 给每个 token 标问题编号，<code>slots</code> 记录每个问题答案落在哪。<code>Score</code> 解析 native questions、渲染 body/suffix，按 set 循环建 row，再 <code>forward</code> 到 <code>answerRow</code> 里 gather 答案位置。<code>answerRow</code> 一次性取出所有答案槽位的 logits，再按问题类型返回 <code>noul</code>、<code>choice</code> 或 <code>score</code> 的 JSON。</p>
+<pre><code class="language-go">// mlxrunner/model/d1/score.go:77-96
+77 	answers := make([]json.RawMessage, len(qs))
+78 	setSize := m.config.SetSize
+79 	for start := 0; start &lt; len(qs); start += setSize {
+80 		if err := ctx.Err(); err != nil {
+81 			return result, err
+82 		}
+83 		end := min(start+setSize, len(qs))
+84 		r, err := m.buildRow(body, segments, qs, suffixes, slots, start, end)
+85 		if err != nil {
+86 			return result, badRequest(&quot;%v&quot;, err)
+87 		}
+88 		if len(r.prepared.Tokens) &gt; input.MaxTokens {
+89 			return result, badRequest(&quot;decision input needs %d tokens; the context limit is %d&quot;, len(r.prepared.Tokens), input.MaxTokens)
+90 		}
+91 		result.InputTokens += len(r.prepared.Tokens)
+92 		var rowAnswers []json.RawMessage
+93 		_, err = forward(ctx, r.prepared, r.segments, func(hidden *mlx.Array) error {
+94 			rowAnswers, err = m.answerRow(r, qs, slots, hidden)
+95 			return err
+96 		})
+</code></pre>
+<p>这一小段就是 d1 的批量循环：按 set 切问题、建 row、forward、在回调里 <code>answerRow</code>；重点看 <code>mlxrunner/model/d1/score.go</code> 和 <code>mlxrunner/model/score.go</code>。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/d3/score.go</code>：固定 decision prompt，只读最后一个 token</strong></h2>
+<p>d1 把多问题塞进一行；d3 反过来，每个问题单独渲染成 publisher 固定的 decision prompt，只读最后一个 token 的 readout。用户看到 d3 的选择题/决策结果时，入口是 <code>Model.Score</code>；它押注的数据结构是固定的 <code>systemPrompt</code> 加上 <code>model.PreparedRequest</code>，而 <code>config.Codes</code> 决定每个选项用哪个 code。<code>scorePrompt</code> 用 <code>renderers.RenderWithRenderer</code> 拼出 chat prompt，<code>prepareRow</code> 再把图片拆成 image segments。<code>Score</code> 逐行 forward，并在 <code>scoreLogits</code> 里只取最后位置、除以温度、截取前 <code>optionCount</code> 个分数。</p>
+<pre><code class="language-go">// mlxrunner/model/d3/score.go:94-116
+94 	for i, row := range input.Rows {
+95 		if err := ctx.Err(); err != nil {
+96 			return result, err
+97 		}
+98 		prepared, segments, err := m.prepareRow(input, row.Question)
+99 		if err != nil {
+100 			return badRequest(fmt.Errorf(&quot;question %d: %w&quot;, i, err))
+101 		}
+102 		if err := ctx.Err(); err != nil {
+103 			return result, err
+104 		}
+105 		if len(prepared.Tokens) &gt; input.MaxTokens {
+106 			return badRequest(fmt.Errorf(&quot;question %d needs %d tokens; limit is %d&quot;, i, len(prepared.Tokens), input.MaxTokens))
+107 		}
+108 		_, err = forward(ctx, prepared, segments, func(hidden *mlx.Array) error {
+109 			result.Logits = append(result.Logits, m.scoreLogits(hidden, len(prepared.Tokens)-1, len(row.Question.Options)))
+110 			return nil
+111 		})
+112 		if err != nil {
+113 			return result, err
+114 		}
+115 		result.InputTokens += len(prepared.Tokens)
+116 	}
+</code></pre>
+<p>这一小段就是 d3 的逐行决策循环：渲染 prompt、forward、读最后 token；重点看 <code>mlxrunner/model/d3/score.go</code> 和 <code>mlxrunner/model/score.go</code>。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/kev/score.go</code>：用控制 token 围出字段，再按 pointer 读分</strong></h2>
+<p>d3 用固定 chat prompt 和最后 token；Kev 的新职责是用控制 token 围出 state、instructions 和每个 option，并在每个 option 的结束分隔符位置打 pointer。用户看到 Kev 的 <code>noul</code>、<code>choice</code>、<code>score</code> 结果时，入口是 <code>Model.Score</code>；它押注的数据结构是 <code>ScoreRow</code>，其中 <code>Tokens</code> 是整行 token，<code>Pointers</code> 是每个选项结束位置，<code>StateTokens</code> 是可复用的 state 前缀长度。<code>PrepareScore</code> 先把用户可能伪造的 control token 替换掉，再逐行拼 marker 和选项。<code>FinishScore</code> 用 <code>TakeAxis</code> 取出 pointer 位置的 hidden，再用 query 和 options 做 pointer readout；<code>Score</code> 只负责逐行 forward 和累计 token。</p>
+<pre><code class="language-go">// mlxrunner/model/kev/score.go:92-112
+92 func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+93 	var result llm.ScoreResponse
+94 	cached := 0
+95 	result.CachedTokens = &amp;cached
+96 	rows, err := m.PrepareScore(ctx, input)
+97 	if err != nil {
+98 		return result, err
+99 	}
+100 	for _, row := range rows {
+101 		restored, err := forward(ctx, &amp;model.PreparedRequest{Tokens: row.Tokens, ScorePrefix: row.StateTokens}, nil, func(hidden *mlx.Array) error {
+102 			result.Logits = append(result.Logits, m.FinishScore(row, hidden))
+103 			return nil
+104 		})
+105 		cached += restored
+106 		if err != nil {
+107 			return result, err
+108 		}
+109 		result.InputTokens += len(row.Tokens)
+110 	}
+111 	return result, ctx.Err()
+112 }
+</code></pre>
+<p>这一小段就是 Kev 的控制流：先 <code>PrepareScore</code> 生成 <code>ScoreRow</code>，再逐行 forward 并用 <code>FinishScore</code> 读 pointer；重点看 <code>mlxrunner/model/kev/score.go</code> 和 <code>mlxrunner/model/score.go</code>。</p>
+<hr />
+<h2><strong><code>mlxrunner/model/laya/score.go</code>：双向编码器不能复用因果前缀</strong></h2>
+<p>Kev 是因果/指针读分；Laya 换成了 ModernBERT 风格的双向编码器，新的职责是承认“改一个选项会改整行 hidden”，所以不能复用因果前缀缓存。用户看到 Laya 的决策结果时，入口是 <code>Model.Score</code>；它押注的数据结构是 <code>ScoreRow</code>，其中 <code>Tokens</code> 是完整双向输入，<code>Markers</code> 是每个 option 前 <code>[MASK]</code> 的位置，<code>Type</code> 标记问题类型。<code>sequence</code> 会检查 option 数量和 token 预算，并把过长的 state 从开头截断到上下文内。<code>Score</code> 对每行都完整 forward，<code>FinishScore</code> 只取 marker 位置的 hidden，除以按问题类型和选项数选出的温度。</p>
+<pre><code class="language-go">// mlxrunner/model/laya/score.go:142-169
+142 func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+143 	var result llm.ScoreResponse
+144 	// Bidirectional attention makes every hidden position depend on the suffix.
+145 	// Causal prefix state cannot be reused across these rows or requests.
+146 	cached := 0
+147 	result.CachedTokens = &amp;cached
+148 	if err := ctx.Err(); err != nil {
+149 		return result, err
+150 	}
+151 	rows, err := m.PrepareScore(ctx, input)
+152 	if err != nil {
+153 		return result, err
+154 	}
+155 	for _, row := range rows {
+156 		if err := ctx.Err(); err != nil {
+157 			return result, err
+158 		}
+159 		_, err := forward(ctx, &amp;model.PreparedRequest{Tokens: row.Tokens, Layout: row.Type}, nil, func(hidden *mlx.Array) error {
+160 			result.Logits = append(result.Logits, m.FinishScore(row, hidden))
+161 			return nil
+162 		})
+163 		if err != nil {
+164 			return result, err
+165 		}
+166 		result.InputTokens += len(row.Tokens)
+167 	}
+168 	return result, ctx.Err()
+169 }
+</code></pre>
+<p>这一小段就是 Laya 的主循环：每行完整 forward、不读缓存、按 marker 读分；重点看 <code>mlxrunner/model/laya/score.go</code> 和 <code>mlxrunner/model/laya/config.go</code>。</p>
+<hr />
+<h2><strong><code>app/ui/app/src/lib/desktopModels.ts</code>：桌面模型清单的共享缓存</strong></h2>
+<p>前面都是 MLX 模型评分；这张卡切到前端库存缓存，新的职责是让同一个集成/账号的桌面模型清单共享 pending 和最近结果，并在动作后取消和删除旧缓存。用户看到桌面端模型选择器时，背后是 <code>desktopModels</code>；它押注的数据结构是 React Query 的 key <code>[&quot;desktopModels&quot;, ...key]</code> 和全局 <code>queryClient</code>。<code>desktopModels</code> 用 <code>fetchQuery</code> 调 loader 并把手上的 <code>AbortSignal</code> 传下去，<code>cachedDesktopModels</code>/<code>cacheDesktopModels</code> 直接读写信封，<code>invalidateDesktopModels</code> 则按 integration 前缀 <code>cancelQueries</code> 再 <code>removeQueries</code>。测试文件确认了两件事：同账号共享 pending/最近结果，动作失效后不会恢复旧库存。</p>
+<pre><code class="language-ts">// app/ui/app/src/lib/desktopModels.ts:11-35
+11 export function desktopModels&lt;T&gt;(
+12   key: readonly unknown[],
+13   load: (signal: AbortSignal) =&gt; Promise&lt;T&gt;,
+14 ): Promise&lt;T&gt; {
+15   return queryClient.fetchQuery({
+16     queryKey: [&quot;desktopModels&quot;, ...key],
+17     queryFn: ({ signal }) =&gt; load(signal),
+18   });
+19 }
+20
+21 export function cachedDesktopModels&lt;T&gt;(key: readonly unknown[]): T | undefined {
+22   return queryClient.getQueryData&lt;T&gt;([&quot;desktopModels&quot;, ...key]);
+23 }
+24
+25 export function cacheDesktopModels&lt;T&gt;(key: readonly unknown[], models: T) {
+26   queryClient.setQueryData([&quot;desktopModels&quot;, ...key], models);
+27 }
+28
+29 export async function invalidateDesktopModels(integration?: string) {
+30   const queryKey = integration
+31     ? [&quot;desktopModels&quot;, integration]
+32     : [&quot;desktopModels&quot;];
+33   await queryClient.cancelQueries({ queryKey });
+34   queryClient.removeQueries({ queryKey });
+35 }
+</code></pre>
+<p>这一小段就是库存缓存的全部入口：fetch、读缓存、写缓存、失效；重点看 <code>app/ui/app/src/lib/desktopModels.ts</code> 和 <code>app/ui/app/src/lib/desktopModels.test.ts</code>。</p>
+<hr />
+<h2><strong>剩余模块：类型、配置、测试和纯映射</strong></h2>
+<p>剩下的模块不掌握请求或调用的主控制流，它们是“配件”：<code>mlxrunner/model/score.go</code> 只声明 <code>Scorer</code>/<code>ScoreForward</code> 接口；<code>types/model/config.go</code> 只描述模型配置和 <code>AddCapabilities</code>；<code>autotrustdecision/config.go</code>、<code>inkling2/config.go</code>、<code>laya/config.go</code>、<code>lfm3/lfm3audio/config.go</code> 负责解析/校验配置和生成纯数据结构（例如 <code>inkling2</code> 的 <code>executionPlan</code> 只是算 decoder 访问计划，不决定一次 Score 何时 forward）；<code>claudeDesktopModelStatus.ts</code> 是状态到文案的纯映射，<code>config.ts</code> 是 URL 常量；各 <code>*_test.go</code> 验证行为但不接生产调用链。它们会被上面的控制流模块读取或用于测试，但不会自己接管“准备请求 → forward → 读分”的流程。</p>
+<h2>3. Trace one real request through the modules</h2>
+<h2>选中的请求</h2>
+<p>我选 <strong>AutoTrust Decision 的一条纯文本 <code>choice</code> 评分请求</strong>：一个 <code>state</code>、一个问题、三个选项，无图片。<br />
+原因是它最接近这类库每天要服务的核心工作：把“状态 + 问题 + 选项”准备成一次 backbone 前向，再用 readout head 读出候选答案的分数。</p>
+<p>入口不是 HTTP handler，而是 runner 调用的 <code>model.Scorer</code> 接口；给定源码的终点是 <code>llm.ScoreResponse</code> 值。HTTP/JSON 字节编码在 runner/API 层，未包含在这些文件里。</p>
+<hr />
+<p><strong>1. runner 通过 <code>Scorer</code> 接口把请求交给模型</strong></p>
+<pre><code class="language-go">type ScoreForward func(context.Context, *PreparedRequest, []Segment, func(*mlx.Array) error) (int, error)
+
+type Scorer interface {
+	Score(context.Context, llm.ScoreRequest, ScoreForward) (llm.ScoreResponse, error)
+}
+</code></pre>
+<p><code>mlxrunner/model/score.go</code> L13-L19 · 模块/层级：<code>model</code> 契约层，runner → scorer<br />
+一句话解释：runner 拥有前向执行、缓存和准入；模型只负责准备输入与读取结果，<code>ScoreForward</code> 就是 runner 交给模型的“帮我跑一次 backbone”的回调。</p>
+<hr />
+<p>跨过接口边界，请求进入具体模型实现。<strong>2. 请求进入 AutoTrust 实现，先建立响应壳和错误出口</strong></p>
+<pre><code class="language-go">func (m *Model) Score(ctx context.Context, input llm.ScoreRequest, forward model.ScoreForward) (llm.ScoreResponse, error) {
+	var result llm.ScoreResponse
+	cached := 0
+	result.CachedTokens = &amp;cached
+	badRequest := func(err error) (llm.ScoreResponse, error) {
+		return result, api.StatusError{StatusCode: http.StatusBadRequest, ErrorMessage: err.Error()}
+	}
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L142-L148 · 模块/层级：具体 scorer 入口层<br />
+一句话解释：这里把响应对象、缓存 token 计数和 400 错误包装先准备好，后面所有失败都从这里统一返回。</p>
+<hr />
+<p>跨过实现入口，输入先被快速校验。<strong>3. 请求先被检查，坏输入在碰 MLX/GPU 前返回 400</strong></p>
+<pre><code class="language-go">if len(input.Rows) &lt; 1 || len(input.Rows) &gt; 64 || input.MaxTokens &lt; 1 || input.MaxTokens &gt; m.MaxContextLength() {
+	return badRequest(fmt.Errorf(&quot;invalid AutoTrust decision question count or context limit&quot;))
+}
+for i, row := range input.Rows {
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L149-L154 · 模块/层级：校验与行循环层<br />
+一句话解释：最多 64 个问题、上下文不能超过模型上限；取消信号也会在每行开始前被检查。</p>
+<hr />
+<p>跨过校验边界，问题开始被拼成模型训练时认识的文本格式。<strong>4. 问题被拼成发布方固定的裸提示词</strong></p>
+<pre><code class="language-go">prefix := fmt.Sprintf(&quot;[kind] %s\n[state] &quot;, q.Type)
+if len(input.Images) &gt; 0 {
+	prefix += strings.Repeat(imageMarker, len(input.Images))
+}
+prefix += input.State + &quot;\n[question] &quot;
+full := prefix + q.Instructions + &quot;\n[options]\n&quot; + strings.Join(options, &quot;\n&quot;) + &quot;\n[decision]:&quot;
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L91-L96 · 模块/层级：prompt 模板层<br />
+一句话解释：<code>choice</code> 分支在 L76-L87 把选项变成 <code>A) ...</code>、<code>B) ...</code>，并选出对应 verbalizer token ID 和 bias；这里把 state、问题、选项拼成最终字符串。</p>
+<hr />
+<p>跨过文本到 token 的边界，字符串变成模型真正读的 token ID。<strong>5. 文本被 tokenizer 编码，并准备成 <code>PreparedRequest</code></strong></p>
+<pre><code class="language-go">tok := m.Tokenizer()
+if len(input.Images) == 0 {
+	prepared, err := m.PrepareMedia([]model.Segment{{Tokens: tok.Encode(full, false)}})
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	want := tok.Encode(prefix, false)
+	for prepared.ScorePrefix &lt; len(want) &amp;&amp; prepared.ScorePrefix &lt; len(prepared.Tokens) &amp;&amp; want[prepared.ScorePrefix] == prepared.Tokens[prepared.ScorePrefix] {
+		prepared.ScorePrefix++
+	}
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L105-L113 · 模块/层级：tokenizer / 请求准备层<br />
+一句话解释：纯文本路径只产生一个 text segment；<code>ScorePrefix</code> 标记可以复用的因果前缀边界，方便 runner 命中 KV cache。</p>
+<hr />
+<p>跨过模型准备到执行引擎的边界，模型不再自己跑 backbone。<strong>6. runner 接管前向执行，模型只交出 readout 回调</strong></p>
+<pre><code class="language-go">restored, err := forward(ctx, prepared, segments, func(hidden *mlx.Array) error {
+	result.Logits = append(result.Logits, m.finishScore(hidden, len(prepared.Tokens), ids, bias, row.Question.Type))
+	return nil
+})
+cached += restored
+if err != nil {
+	return result, err
+}
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L163-L169 · 模块/层级：runner / MLX 执行边界<br />
+一句话解释：<code>forward</code> 由 runner 实现，负责调度 backbone、复用缓存并把隐藏状态 <code>hidden</code> 交给回调；模型不拥有 GPU 线程和缓存生命周期。</p>
+<hr />
+<p>跨过 backbone 到输出头的边界，隐藏状态变成候选答案分数。<strong>7. readout 只取最后一行隐藏状态，投影到候选 token 并加 bias</strong></p>
+<pre><code class="language-go">last := hidden.Slice(mlx.Slice(), mlx.Slice(n-1, n), mlx.Slice())
+selected := m.Model.UnembedCandidates(last, mlx.FromValues(ids, len(ids)))
+logits := mlx.DivScalar(mlx.Add(selected, mlx.FromValues(bias, len(bias))), m.temperature[kind])
+mlx.Eval(logits)
+return logits.Floats()
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L134-L139 · 模块/层级：模型 readout head 层<br />
+一句话解释：只取最后一个 token 的隐藏行，映射到候选答案 token，加上每个选项的 bias，除以 temperature，再 <code>Eval</code> 并拷回 CPU float 数组；这就是最终分数值。</p>
+<hr />
+<p>跨过模型到调用方的边界，结果被装回响应对象。<strong>8. 响应值返回 runner；真正的 JSON 字节在下一层生成</strong></p>
+<pre><code class="language-go">cached += restored
+if err != nil {
+	return result, err
+}
+result.InputTokens += len(prepared.Tokens)
+}
+return result, ctx.Err()
+</code></pre>
+<p><code>mlxrunner/model/autotrustdecision/score.go</code> L167-L174 · 模块/层级：响应组装层<br />
+一句话解释：每个问题的 logits 被追加到 <code>result.Logits</code>，输入 token 和缓存命中 token 被累计；最终返回 <code>llm.ScoreResponse</code>。给定源码到“值”为止，API 层再把它编码成 HTTP/JSON 字节。</p>
+<hr />
+<h2>变体请求</h2>
+<ol>
+<li>
+<p><strong>带图片的 <code>choice</code> 请求</strong></p>
+<ul>
+<li>Step 4 的 prompt 会在 state 前插入多个 <code>imageMarker</code>，见 L91-L94。</li>
+<li>Step 5 不再走纯文本分支，而是走 L117-L131：把输入拆成 <code>text / image / text</code> 多个 segment。</li>
+<li>Step 6 的 <code>forward</code> 收到的 <code>segments</code> 含图片，runner 需要先跑视觉编码并展开 image token。</li>
+<li>因为多模态 token 展开会改变前缀边界，这条路径不设置纯文本的 <code>ScorePrefix</code>。</li>
+</ul>
+</li>
+<li>
+<p><strong><code>score</code> 或 <code>noul</code> 问题</strong></p>
+<ul>
+<li>Step 4 的 <code>switch q.Type</code> 走不同分支：<code>noul</code> 必须正好 2 个选项，<code>score</code> 必须正好 6 个等级，见 L62-L75。</li>
+<li>Step 7 仍然读最后隐藏行，但 <code>ids</code> 和 <code>bias</code> 改成对应 verbalizer 切片。</li>
+<li>如果选项数不对，会在 Step 4 直接返回 400，不会进入 Step 6 的前向执行。</li>
+</ul>
+</li>
+<li>
+<p><strong>缓存前缀命中</strong></p>
+<ul>
+<li>Step 5 计算 <code>ScorePrefix</code>，Step 6 的 <code>forward</code> 返回 <code>restored</code> 命中数量。</li>
+<li>Step 8 把 <code>restored</code> 累加到 <code>CachedTokens</code>。</li>
+<li>runner 可以跳过已缓存前缀的 backbone 计算，但 readout 仍然要在最后一个隐藏行上执行。</li>
+</ul>
+</li>
+<li>
+<p><strong>换成另一个 scorer 后端，例如 Laya 或 D1</strong></p>
+<ul>
+<li>Laya 是双向编码器，Step 5 之后不会复用因果前缀，<code>CachedTokens</code> 保持 0；Step 7 读的是每个 option marker 位置，而不是最后一行。</li>
+<li>D1 会把最多 <code>SetSize</code> 个问题打包进同一行，Step 3 的行循环和 Step 7 的 readout 都按“行内多问题”布局处理。</li>
+<li>Clef 把完整 schema 当成一个 backbone row，Step 7 的 joint head 一次读多个字段。</li>
+<li>共同骨架仍是 Step 1/2/6/8：runner 调 <code>Score</code>，模型准备输入，runner 跑前向，模型/runner 把结果装回 <code>llm.ScoreResponse</code>。</li>
+</ul>
+</li>
+</ol>
+
+</body>
+</html>

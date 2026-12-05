@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — LMDeploy</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — LMDeploy</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（autotest/conftest.py, autotest/pytest.ini, autotest/benchmark/test_apiserver_performance.py, autotest/benchmark/test_longtext_performance.py, autotest/benchmark/test_mllm_apiserver_performance.py, autotest/benchmark/test_prefixcache_performance.py, autotest/benchmark/test_throughput_performance.py, autotest/utils/benchmark_utils.py…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<pre><code class="language-json">{
+  &quot;runner&quot;: &quot;pytest —— 一套 runner 同时收集 `tests/` 单测和 `autotest/` 集成/benchmark；`autotest/pytest.ini` 统一文件、类、函数命名规则，也兼容标准库 `unittest.TestCase`。&quot;,
+  &quot;test_data&quot;: &quot;pytest fixtures + `pytest.mark.parametrize` + YAML 用例文件；`autotest/utils/pytest_layout_utils.py` 按并行布局批量生成 `pytest.param`，`autotest/chat_prompt_case.yml` / `prompt_case.yml` 提供提示词数据，单测则多用 inline literal 和局部 fixture。&quot;,
+  &quot;browser_driver&quot;: &quot;无 —— 这不是浏览器 E2E 套件；端到端覆盖走真实 OpenAI/RESTful 服务或本地 HTTP server，不启 Playwright/Selenium。&quot;,
+  &quot;network_stubbing&quot;: &quot;`unittest.mock.patch`（标准库）和 pytest `monkeypatch`；单测用它隔离 OTel/外部调用，OTLP 测试另用本地 `http.server` 收包，benchmark 集成测试则故意连真实服务。&quot;,
+  &quot;assertion_helpers&quot;: &quot;Python `assert`、`unittest` 断言和 `torch.testing.assert_close`；工具调用/推理测试把通用断言集中在 `autotest/utils/tool_reasoning_definitions.py`。&quot;,
+  &quot;parallel_runner&quot;: &quot;pytest-xdist —— 测试函数里的 `worker_id` 来自它，用来给并发 worker 分配端口或 GPU 前缀。&quot;,
+  &quot;rerun&quot;: &quot;pytest-rerunfailures —— `autotest/pytest.ini` 默认 `reruns = 2`、`reruns_delay = 1`，并用 `@pytest.mark.flaky(reruns=0)` 对不适合重跑的 benchmark 关掉重试。&quot;,
+  &quot;ordering&quot;: &quot;pytest-order —— `@pytest.mark.order(8/9)` 固定工具调用/推理接口测试的相对顺序。&quot;,
+  &quot;reporting&quot;: &quot;Allure pytest —— `allure.attach.file` 把 benchmark 日志挂到报告，便于失败时回看命令行输出。&quot;,
+  &quot;lifecycle&quot;: [
+    &quot;启动：pytest 读取 `autotest/pytest.ini` 和各级 `conftest.py`。&quot;,
+    &quot;配置：`autotest/conftest.py::pytest_configure` 注册 layout 标记和 `distributed` 标记。&quot;,
+    &quot;收集：`pytest.mark.parametrize` 调用 `build_*_params` / `get_func_config_list`，把 YAML 和配置展开成一条条带 mark 和 id 的用例。&quot;,
+    &quot;会话级 setup：`config` 读取 YAML 并设置 `DEVICE`；`cli_case_config` 读提示词；分布式用例按需启动 `shared_ray_manager` 或 `shared_proxy_manager`。&quot;,
+    &quot;类/函数级 setup：`common_case_config` autouse 读公共提示词；工具/推理测试的 `_setup_logging` 建日志与客户端；Ascend 硬件目录的 `ascend_runtime` 初始化 NPU。&quot;,
+    &quot;执行：注入 fixture 和 `run_config`，测试启动 API server、子进程 benchmark 或调用解析器/kernel，执行断言。&quot;,
+    &quot;清理：`finally` 中 `terminate_restful_api`、`manager.cleanup`；`release_cuda_graph_cycles` 做 `gc.collect()`；会话结束再由 manager 做最终清理。&quot;,
+    &quot;报告：pytest 汇总 pass/fail；Allure 附加日志；失败用例按 flaky 配置最多重跑 2 次，benchmark 常显式禁用重跑。&quot;
+  ],
+  &quot;shared_setup&quot;: &quot;`autotest/conftest.py` 是全局共享入口：`config`、`cli_case_config`、autouse 的 `common_case_config`，以及 session 级的 `shared_ray_manager` / `shared_proxy_manager`；`autotest/pytest.ini` 负责发现规则和默认重跑。单测侧由各级 `conftest.py` 追加局部 fixture，例如 `tests/test_lmdeploy/conftest.py` 的 `hf_media_template`、`tests/pytorch/engine/conftest.py` 的 `release_cuda_graph_cycles`、`tests/pytorch/ascend/conftest.py` 的硬件测试开关。&quot;
+}
+</code></pre>
+<h2>2. Map what's tested, and what isn't</h2>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;lmdeploy/serve/observability&quot;,
+      &quot;test&quot;: &quot;tests/observability&quot;,
+      &quot;count&quot;: 8,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;lmdeploy/pytorch/kernels&quot;,
+      &quot;test&quot;: &quot;tests/pytorch/kernel&quot;,
+      &quot;count&quot;: 4,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;lmdeploy/pytorch/spec_decode&quot;,
+      &quot;test&quot;: &quot;tests/pytorch/spec_decode&quot;,
+      &quot;count&quot;: 62,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;autotest/benchmark&quot;,
+      &quot;tests&quot;: &quot;端到端性能与基准：API server、长文本、MLLM、prefix cache、吞吐量；跨 serving/engine/models，不对应单一源码目录；可见 test 函数 10 个&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;autotest/utils&quot;,
+      &quot;tests&quot;: &quot;基准命令与并行 layout 标记辅助函数，不是测试用例&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;tests/test_lmdeploy&quot;,
+      &quot;tests&quot;: &quot;仅提供 HFChatTemplate 的共享 conftest fixture；片段中无 test 函数&quot;
+    }
+  ],
+  &quot;untested&quot;: [
+    &quot;lmdeploy/pytorch/paging&quot;,
+    &quot;lmdeploy/pytorch/engine&quot;,
+    &quot;lmdeploy/pytorch/backends/ascend&quot;,
+    &quot;lmdeploy/serve/parsers/reasoning_parser&quot;,
+    &quot;lmdeploy/serve/parsers/tool_parser&quot;
+  ]
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<p>下面用 6 个真实片段，覆盖这套 pytest 套件里新读者最该认出的写法：单元测试、集成测试、端到端性能测试、测试数据工厂、共享 fixture、conftest 插件钩子。</p>
+<h2>1. 单元测试：先验证一个策略类的最小行为</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;unit test&quot;,
+  &quot;location&quot;: &quot;tests/pytorch/spec_decode/test_cudagraph_strategy.py:6&quot;,
+  &quot;code&quot;: &quot;def test_arspec_cudagraph_uses_single_token_graph_for_all_methods():\n    strategy = ARSpecCudagraphStrategy(num_spec_tokens=4, method='qwen3_5_mtp')\n\n    assert strategy.get_max_tokens(batch_size=8, origin_batch_size=8, num_tokens=8) == 8&quot;,
+  &quot;orientation&quot;: &quot;这条用例保护的是：换不同投机解码方法时，CUDA Graph（把一串 GPU 调用录成可重放的图）的最大 token 预算不会被意外改错，用户侧表现为推理吞吐和显存行为稳定。它先构造一个策略对象，再直接调用 get_max_tokens 并断言返回值是 8。&quot;
+}
+</code></pre>
+<p>从单点函数切到跨组件链路时，验证重点从返回值变成真实 SDK、ASGI 中间件和隐私数据流。</p>
+<h2>2. 集成测试：真实 SDK + ASGI 中间件</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;integration test（真实 SDK + ASGI 中间件）&quot;,
+  &quot;location&quot;: &quot;tests/observability/test_otlp_trace.py:117&quot;,
+  &quot;code&quot;: &quot;    def test_first_correlation_header_wins(self):\n        for first, expected in [(b'req_gateway_first', 'req_gateway_first'), (b'bad', None)]:\n            with self.subTest(first=first):\n                self.exporter.clear()\n                self.request([(b'X-Request-ID', first), (b'x-request-id', b'req_gateway_later'),\n                              (b'x-session-id', b'session.first'), (b'X-Session-ID', b'session.later')], count=0)\n                root, = self.exporter.get_finished_spans()\n                self.assertEqual(root.attributes.get('request.id'), expected)\n                self.assertEqual(root.attributes['session.id'], 'session.first')&quot;,
+  &quot;orientation&quot;: &quot;这条用例保护的是：网关重复传 correlation header 时，用户请求仍能关联到正确会话，日志里的 request/session 标识不会串。它用真实 OpenTelemetry SDK 和 ASGI 中间件（请求进出应用时经过的一层代码）跑一次请求，再断言第一组 header 获胜且 session 取第一个值。&quot;
+}
+</code></pre>
+<p>再往上走一层，用例不再自己拼 ASGI app，而是让整套 RESTful 服务启动后接受真实压测客户端访问。</p>
+<h2>3. 端到端性能测试：启动整套 RESTful 服务再压测</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;end-to-end RESTful performance test&quot;,
+  &quot;location&quot;: &quot;autotest/benchmark/test_apiserver_performance.py:80&quot;,
+  &quot;code&quot;: &quot;@pytest.mark.parametrize('run_config', _APISERVER_PARAMS)\ndef test_apiserver_performance(config, run_config, worker_id):\n    result, msg = restful_test(config, run_config, worker_id=worker_id)\n    assert result, msg&quot;,
+  &quot;orientation&quot;: &quot;这条用例保护的是：用户通过 OpenAI 兼容 REST API 访问模型时，整套服务能启动、跑压测并产出结果。它用 parametrize（pytest 的表格驱动参数化）注入不同模型、后端和并行布局配置，调用 restful_test 启动服务并跑基准，最后断言成功或打印失败消息。&quot;
+}
+</code></pre>
+<p>跑这些服务级用例之前，先看它们共用的测试数据怎么造：一个可覆盖默认值的配置工厂。</p>
+<h2>4. 测试数据工厂：用默认值造配置，再按需覆盖</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;test-data factory&quot;,
+  &quot;location&quot;: &quot;tests/pytorch/spec_decode/test_dflash_utils.py:34&quot;,
+  &quot;code&quot;: &quot;def _draft_config(**kwargs):\n    values = dict(\n        architectures=['DFlashDraftModel'],\n        bos_token_id=1,\n        eos_token_id=2,\n        hidden_size=128,\n        model_type='qwen3',\n        num_attention_heads=4,\n        num_hidden_layers=4,\n        num_target_layers=16,\n        num_key_value_heads=2,\n        vocab_size=32000,\n        dflash_config=dict(\n            block_size=4,\n            mask_token_id=32001,\n            target_layer_ids=[1, 5, 9, 13],\n        ),\n        layer_types=['full_attention'] * 4,\n        use_sliding_window=False,\n    )\n    values.update(kwargs)\n    return SimpleNamespace(**values)&quot;,
+  &quot;orientation&quot;: &quot;这条 helper 保护的是：DFlash 配置测试不必下载真实模型权重，也能反复造出结构完整的 draft 模型配置。它用默认字典造一个 SimpleNamespace，并允许调用方用 kwargs 覆盖字段，后续测试就能只改自己关心的值。&quot;
+}
+</code></pre>
+<p>工厂造出单个对象后，fixture 再把多个对象串成可复用的调度器环境。</p>
+<h2>5. 共享准备：fixture 组合出可注入的 Scheduler</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;shared-setup fixture&quot;,
+  &quot;location&quot;: &quot;tests/pytorch/paging/test_block_trie/conftest.py:52&quot;,
+  &quot;code&quot;: &quot;@pytest.fixture\ndef scheduler(cache_config, scheduler_config, seq_meta):\n    return Scheduler(scheduler_config=scheduler_config,\n                     cache_config=cache_config,\n                     seq_meta=seq_meta)&quot;,
+  &quot;orientation&quot;: &quot;这条 fixture 保护的是：分页调度器的测试共享同一套缓存、调度和序列元数据配置，避免每个用例重复拼装。fixture 是 pytest 的共享准备函数，它把三个更小的 fixture 组合成一个可直接注入测试函数的 Scheduler 对象。&quot;
+}
+</code></pre>
+<p>最后，连测试收集阶段也有插件钩子，决定哪些硬件用例默认不进入普通单元测试。</p>
+<h2>6. 插件钩子：在 conftest 里注册自定义标记</h2>
+<pre><code class="language-json">{
+  &quot;idiom&quot;: &quot;pytest plugin hook&quot;,
+  &quot;location&quot;: &quot;autotest/conftest.py:13&quot;,
+  &quot;code&quot;: &quot;def pytest_configure(config):\n    for name in sorted(all_layout_mark_names()):\n        config.addinivalue_line(\n            'markers',\n            f'{name}: autotest parallel layout ({name})',\n        )\n    config.addinivalue_line(\n        'markers',\n        'distributed: multi-node runner (ray or proxy), not single-machine layout',\n    )&quot;,
+  &quot;orientation&quot;: &quot;这条钩子保护的是：测试作者写 @pytest.mark.tp2、@pytest.mark.distributed 时，pytest 不会把标记当成未知拼写错误。它在收集测试前把动态布局标记和多机标记注册进 pytest 配置，让按标记筛选和报警告都可靠。&quot;
+}
+</code></pre>
+
+</body>
+</html>

@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — LMDeploy</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — LMDeploy</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（lmdeploy/pytorch/engine/model_agent/<strong>init</strong>.py, lmdeploy/hf_configs/<strong>init</strong>.py, lmdeploy/lite/apis/<strong>init</strong>.py, lmdeploy/lite/apis/calibrate.py, lmdeploy/lite/model/<strong>init</strong>.py, lmdeploy/lite/modeling/<strong>init</strong>.py, lmdeploy/pytorch/backends/ascend/model_config.py, lmdeploy/pytorch/configurations/<strong>init</strong>.py…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<h2>依赖图：从 import 开始</h2>
+<p>先看样本内真正的文件级依赖。<strong>唯一直接指向另一个输入文件的 import 是</strong>：</p>
+<pre><code class="language-text">lmdeploy/pytorch/engine/executor/base_worker.py
+└── imports lmdeploy.pytorch.engine.model_agent
+    └── lmdeploy/pytorch/engine/model_agent/__init__.py
+        └── imports .agent（未在输入中展开）
+</code></pre>
+<p>其余输入文件大多依赖<strong>未在样本中展开的 LMDeploy 内部模块</strong>或第三方库，例如：</p>
+<pre><code class="language-text">engine/__init__.py            -&gt; .engine, .engine_instance
+cache_engine/__init__.py      -&gt; .engine, .schema, .state
+mp_engine/__init__.py         -&gt; 懒加载 .zmq_engine, .ray_engine
+configurations/__init__.py    -&gt; .builder + 动态导入 configuration 子模块
+kernels/__init__.py           -&gt; .w8a8_triton_kernels
+kernels/ascend/__init__.py    -&gt; 懒加载 ..default, .apply_rotary_pos_emb, .fused_moe 等
+lite/model/__init__.py        -&gt; .mixtral, .qwen, .base
+lite/apis/calibrate.py        -&gt; lmdeploy.archs, lite.quantization, lite.utils, vl.model.builder
+config_builder.py             -&gt; lmdeploy.messages, pytorch.config, pytorch.transformers
+executor/__init__.py          -&gt; lmdeploy.messages, pytorch.config, .base, 懒加载具体 executor
+executor/base_worker.py       -&gt; model_agent, distributed, devices, disagg 协议
+mp_engine/base_worker.py      -&gt; messages, disagg 协议, 懒加载 engine_instance
+</code></pre>
+<p>一句话概括：<strong>这个库的入口很薄，真正的复杂度集中在“配置构造、worker 包装、model agent、执行器选择”这一圈；再往下是分布式的数据协议和纯计算函数。</strong></p>
+<hr />
+<h2>Tier 1 — 用户或上层首先碰到的公共入口与门面：先让人能构造、导入和调用。</h2>
+<p>这一层不是算法核心，而是把稳定名字暴露出来：<code>Engine</code>、<code>build_mp_engine</code>、<code>config_from_pretrained</code>、<code>calibrate</code>、内核公开函数。设计上普遍很薄，重要实现藏在同包的其他文件里。</p>
+<p><code>lmdeploy/pytorch/engine/__init__.py</code>（5 LOC）是 PyTorch 引擎的公共门面，只重新导出 <code>Engine</code> 和 <code>EngineInstance</code>。用户写 <code>from lmdeploy.pytorch.engine import Engine</code> 时看到的就是它；设计选择是“瘦 <code>__init__</code>”，避免一导入包就把引擎循环、worker 和重依赖全部拉起来。</p>
+<p><code>lmdeploy/pytorch/engine/mp_engine/__init__.py</code>（14 LOC）提供 <code>build_mp_engine()</code>，按 <code>backend</code> 字符串懒加载 <code>ZMQMPEngine</code> 或 <code>RayMPEngine</code>。它相当于“多进程/分布式引擎的选择开关”；设计选择是延迟 import，让一个后端的依赖不会拖累另一个后端。</p>
+<p><code>lmdeploy/hf_configs/__init__.py</code>（43 LOC）负责“先让 Transformers 正常读配置，失败再注册 LMDeploy 自带配置”的兜底路径。对用户来说，某些没有 <code>auto_map</code> 或 Transformers 原生不认识的模型也能加载；关键设计是 <code>config_from_pretrained()</code> 先走 <code>AutoConfig</code>，失败后读取 <code>model_type</code>、调用 <code>register_config()</code>，最后再退回 <code>PretrainedConfig</code>。</p>
+<p><code>lmdeploy/lite/apis/__init__.py</code>（1 LOC）只是 Lite API 包的命名边界，没有运行逻辑。设计选择是保持空 <code>__init__</code>，让具体 API 由调用方显式导入，减少 import 副作用。</p>
+<p><code>lmdeploy/lite/apis/calibrate.py</code>（输入截断，可见约 310 LOC）是量化和校准工作流的高层入口：它把模型架构名映射到 decoder layer、norm、head 名称，判断 LLM/VLM，加载 tokenizer 和模型，并把待校准层与 head 放到 CPU、其余层放到设备。用户角度，它服务于“给模型做校准/量化”的操作；关键设计是把大量模型家族差异放进 <code>LAYER_TYPE_MAP</code>、<code>NORM_TYPE_MAP</code>、<code>HEAD_NAME_MAP</code> 这类声明式表里，而不是散落在流程代码中。</p>
+<p><code>lmdeploy/lite/model/__init__.py</code>（9 LOC）导出 Lite 的 <code>MODELS</code> 注册表，并通过导入 <code>mixtral</code>、<code>qwen</code> 触发注册副作用。用户拿到的是一个统一模型注册入口；设计选择是“导入即注册”，因此这些子模块的 import 顺序和存在性会影响注册结果。</p>
+<p><code>lmdeploy/pytorch/kernels/__init__.py</code>（15 LOC）把 <code>w8a8_triton_kernels</code> 里的量化矩阵乘、per-channel/per-token 量化、RMSNorm 动态量化函数暴露成扁平 API。对模型算子来说，它是一组可直接 import 的优化内核名字；设计选择是用一个公开门面隐藏具体 Triton 实现文件。</p>
+<p>列出这一层：<code>ls lmdeploy/pytorch/engine/__init__.py lmdeploy/pytorch/engine/mp_engine/__init__.py lmdeploy/hf_configs/__init__.py lmdeploy/lite/apis/__init__.py lmdeploy/lite/apis/calibrate.py lmdeploy/lite/model/__init__.py lmdeploy/pytorch/kernels/__init__.py</code></p>
+<hr />
+<h2>Tier 2 — 运行时编排与构造：把用户请求接到正确的进程、worker、输入队列和缓存配置上。</h2>
+<p>上一层的门面背后不是数学模型，而是“谁来执行、在哪个进程执行、配置怎么派生、worker 怎么启动”。这一层是请求真正进入系统时的胶水。</p>
+<p><code>lmdeploy/pytorch/engine/cache_engine/__init__.py</code>（12 LOC）导出 <code>CacheDesc</code>、<code>CacheEngine</code>、<code>StateCacheEngine</code>，是 KV cache 分配和生命周期管理的包门面。对用户来说它代表缓存能力入口；设计选择是把描述、状态、引擎拆到 <code>.schema</code>、<code>.state</code>、<code>.engine</code>，但保持稳定的导入路径。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/__init__.py</code>（54 LOC）定义 <code>build_model_agent()</code>，把模型路径、<code>ModelConfig</code>、<code>CacheConfig</code>、<code>BackendConfig</code>、<code>MiscConfig</code>、设备上下文和分布式上下文组装成 <code>BaseModelAgent</code>。它是 worker 侧模型执行对象的构造入口；设计选择是显式注入 <code>device_ctx</code> 和 <code>dist_ctx</code>，调用方没传时才从全局 manager 取当前上下文。</p>
+<p><code>lmdeploy/pytorch/engine/config_builder.py</code>（输入截断，可见约 258 LOC）里的 <code>ConfigBuilder</code> 把 <code>PytorchEngineConfig</code> 派生为 scheduler、cache、backend、dist、misc、MemDecode、SpecDecode 等配置。用户看到的是引擎配置，背后是大量默认值和约束；关键设计是把派生逻辑集中在一个 builder 里，并在需要时懒加载 <code>dflash_utils</code> 等特定路径。</p>
+<p><code>lmdeploy/pytorch/engine/executor/__init__.py</code>（约 280 LOC）是执行器总装配点：<code>build_executor()</code> 先校验 ReplaySSM、稀疏 MLA cache policy、DCP 量化限制，构造 <code>ModelConfig</code>，再根据 <code>uni</code>、<code>mp</code>、<code>ray</code> 选择具体 executor。对用户来说，它决定“这次请求在哪种执行后端里跑”；设计选择是先把不合法组合挡在模型和缓存分配之前，再延迟导入具体 executor。</p>
+<p><code>lmdeploy/pytorch/engine/executor/base_worker.py</code>（约 215 LOC）里的 <code>WorkerWrapperBase</code> 是 worker 侧生命周期包装：初始化进程组、构建 model agent、构建 cache/graph runner、转发 forward、收集输出、sleep/wakeup、处理 KV connector 和 PD disaggregation API。用户感知到的是“worker 能启动、能算、能停”；关键设计是它几乎不包含算法，只把调用委托给 <code>model_agent</code>，从而把 worker RPC 和模型执行分开。</p>
+<p><code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code>（约 270 LOC）是 MP/Ray 传输层基类：<code>StreamMailbox</code> 用单槽 mailbox 合并流式输出，<code>EngineInstancePool</code> 复用 <code>EngineInstance</code>，<code>EngineWorkerBase</code> 把 engine 方法暴露给远端 worker。用户角度，它支撑跨进程流式推理；设计选择是用原子 <code>drain()</code> 和可序列化的 <code>StreamError</code> 处理并发输出与错误传播。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/inputs_maker.py</code>（约 160 LOC）提供 <code>DefaultForwardInputsMaker</code> 和 <code>DPForwardInputsMaker</code>：前者直接从输入队列取数据，后者在没有真实请求时制造 dummy 输入，并在 sleep、预处理队列、attention-TP 集合通信之间做协调。用户角度，它保证 DP 场景下某个 rank 没请求也不会让其他 rank 卡住；关键设计是“真实输入优先、必要时 dummy 兜底”，同时通过 TP/DP collective 对齐状态。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/kv_connector.py</code>（47 LOC）是 model agent 和 KV connector 之间的薄钩子：开始 load、开始 save、结束并收集 <code>KVConnectorOutput</code>。用户看到的是 KV cache 连接器的接入点；设计选择是只传 <code>connector_step</code> 布尔值，把连接器协议细节留在 <code>lmdeploy.pytorch.kv_connector</code>。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/profiler.py</code>（95 LOC）里的 <code>AgentProfiler</code> 负责在 worker 上按延迟/持续时间启动 torch profiler，并导出 Chrome trace；Ascend 设备会走专门的 <code>_build_npu_profiler</code>。用户角度，它用于定位性能问题；关键设计是懒加载设备后端 profiler，并在 DP 且 <code>duration &lt;= 0</code> 时直接禁用 profiler，避免不确定行为。</p>
+<p><code>lmdeploy/pytorch/configurations/__init__.py</code>（15 LOC）用 <code>pkgutil.walk_packages()</code> 自动导入所有 configuration 子模块，并导出 <code>AutoModelConfigBuilder</code>。用户角度看，它让模型配置 builder 自动注册；设计选择是“自动发现”而不是维护显式列表，因此新增子模块会通过 import 副作用进入注册表。</p>
+<p>列出这一层：<code>ls lmdeploy/pytorch/engine/cache_engine/__init__.py lmdeploy/pytorch/engine/model_agent/__init__.py lmdeploy/pytorch/engine/config_builder.py lmdeploy/pytorch/engine/executor/__init__.py lmdeploy/pytorch/engine/executor/base_worker.py lmdeploy/pytorch/engine/mp_engine/base_worker.py lmdeploy/pytorch/engine/model_agent/inputs_maker.py lmdeploy/pytorch/engine/model_agent/kv_connector.py lmdeploy/pytorch/engine/model_agent/profiler.py lmdeploy/pytorch/configurations/__init__.py</code></p>
+<hr />
+<h2>Tier 3 — 可复用的核心原语与设备后端：尽量不依赖 engine/worker，也能被别的 runtime 或后端复用。</h2>
+<p>再往下剥，剩下的是“没有请求循环也能成立”的东西：纯 loss 计算、DP 元数据协议、Ascend 配置数学、内核懒加载表。它们越少 import 上层，越容易被 fork、测试或替换后端。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/scoring.py</code>（70 LOC）里的 <code>compute_input_ce_loss()</code> 计算每条序列的交叉熵和，用于 <code>Pipeline.get_ppl</code> 语义的评分，并支持 chunked prefill 通过 <code>prev_last_logit</code> 补算跨 chunk 边界。用户角度，它给出困惑度/评分所需的 loss；关键设计是纯 <code>torch</code> 函数，不 import engine，并且只保留标量归约，不把完整 <code>[num_tokens, vocab]</code> logits 搬下设备。</p>
+<p><code>lmdeploy/pytorch/engine/model_agent/dp_utils.py</code>（142 LOC）提供 <code>DistGatherScalar</code>、<code>DPForwardMeta</code>、<code>GatheredDPForwardMeta</code>，把 DP forward 的 <code>is_decoding</code>、<code>num_tokens</code>、<code>batch_size</code> 等元数据序列化并 all-gather。用户角度，它支撑数据并行时的步调协调；关键设计是用 dataclass 和按 spec/microbatch 开关选择字段，而不是传松散 dict。</p>
+<p><code>lmdeploy/pytorch/backends/ascend/model_config.py</code>（36 LOC）提供 Ascend 侧配置适配：<code>load_modelslim_config()</code> 读取 <code>quant_model_description.json</code> 并写入 <code>hf_config.quantization_config</code>，<code>configure_qwen3_5_states()</code> 计算 Qwen3.5 线性注意力需要的 state cache shape。用户角度，它让 Ascend 量化模型和特定模型结构能被共享 builder 正确配置；设计选择是由共享 builder 显式调用，而不是反向 import 上层，避免循环依赖。</p>
+<p><code>lmdeploy/pytorch/kernels/ascend/__init__.py</code>（34 LOC）是一张 Ascend 内核懒加载表：<code>apply_rotary_pos_emb</code>、<code>fused_moe</code>、<code>paged_attention_fwd</code>、<code>rms_norm</code> 等名字通过 <code>__getattr__</code> 在第一次访问时 import 具体实现。用户角度，它让 Ascend 内核可以按名字使用而不必一次性加载所有原生库；关键设计是 <code>_EXPORTS</code> 映射 + 懒加载，缺失的内核只在实际用到时报错。</p>
+<p><code>lmdeploy/lite/modeling/__init__.py</code>（1 LOC）只是 Lite modeling 的命名空间占位，没有运行逻辑。设计选择是保持空包，避免 import 时引入副作用，把具体 modeling 实现留给子模块。</p>
+<p>列出这一层：<code>ls lmdeploy/pytorch/engine/model_agent/scoring.py lmdeploy/pytorch/engine/model_agent/dp_utils.py lmdeploy/pytorch/backends/ascend/model_config.py lmdeploy/pytorch/kernels/ascend/__init__.py lmdeploy/lite/modeling/__init__.py</code></p>
+<hr />
+<h2>Tier 4 — 外部依赖边界：LMDeploy 把脏活交给谁。</h2>
+<p>这一层不是 LMDeploy 自己的模块，而是它依赖的外部世界。<code>torch</code> 提供张量、CUDA 流和 <code>torch.distributed</code> 集合通信；<code>transformers</code> 提供 <code>AutoConfig</code>、<code>AutoTokenizer</code>、<code>PretrainedConfig</code>；Python 标准库的 <code>asyncio</code>、<code>json</code>、<code>pathlib</code>、<code>importlib</code>、<code>pkgutil</code>、<code>gc</code> 负责异步队列、文件读取、懒加载和垃圾回收调参。另一个容易混淆的边界是 <code>lmdeploy.utils</code>、<code>lmdeploy.messages</code>、<code>lmdeploy.archs</code>、<code>lmdeploy.pytorch.config</code> 等：它们不是 Tier 4 的外部库，而是<strong>样本未展开的 LMDeploy 内部模块</strong>。查看外部 import 边界可运行：<code>rg '^(from|import) (torch|transformers|asyncio|json|pathlib|importlib|pkgutil|gc|copy|os|functools)' lmdeploy</code></p>
+<hr />
+<h2>Engine call-out：真正“接到请求后干活”的模块</h2>
+<p>一个是 <code>lmdeploy/pytorch/engine/executor/__init__.py</code>。它的 <code>build_executor()</code> 决定请求最终进入 <code>uni</code>、<code>mp</code> 还是 <code>ray</code> 执行器，并在构造 <code>ModelConfig</code>、校验缓存策略之后才创建 executor。也就是说，<strong>请求从配置世界进入执行世界的第一道真实分派发生在这里</strong>。</p>
+<p>另一个是 <code>lmdeploy/pytorch/engine/model_agent/__init__.py</code>。它的 <code>build_model_agent()</code> 构造 <code>BaseModelAgent</code>，而 <code>executor/base_worker.py</code> 的 <code>WorkerWrapperBase.build_model()</code> 正是调用它来建立 worker 侧模型执行对象。真正的 forward 算法在未展开的 <code>.agent</code> 里，但从样本可见的边界看，<strong>model agent 是 worker 上承载模型执行的入口</strong>。</p>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p>下面按启动链路走：<strong>配置翻译 → 执行器选择 → worker 生命周期 → DP 输入控制 → 多进程流式输出</strong>。每张完整卡都点出它押注的数据结构。</p>
+<hr />
+<h2><strong><code>engine/config_builder.py</code>：把用户配置翻译成引擎内部配置</strong></h2>
+<p>用户通常在 <code>PytorchEngineConfig</code> 里写 <code>max_batch_size</code>、缓存比例、投机解码方法等，这个文件负责把它们变成调度器、KV cache、后端、分布式和投机解码各自认识的配置对象。它不是单纯赋值：会按 <code>dp/tp/ep</code>、<code>dllm_block_length</code>、<code>cudagraph_capture_batch_sizes</code> 和 <code>speculative_config.method</code> 做分支，避免非法组合进入执行器。它押注的数据结构是 <code>PytorchEngineConfig</code>，所有内部配置都从这一份用户意图推导出来。</p>
+<pre><code class="language-python"># lmdeploy/pytorch/engine/config_builder.py:226-252
+        def _build_draft_dist_ctx(dist_config, draft_arch):
+            if speculative_config.method in ('deepseek_mtp', 'qwen3_5_mtp', 'hy3_mtp'):
+                draft_dist_config = dist_config
+            elif speculative_config.method == 'dflash':
+                from lmdeploy.pytorch.spec_decode.dflash_utils import (
+                    validate_dflash_dist_config,
+                    validate_dflash_runtime_config,
+                )
+                validate_dflash_dist_config(dist_config)
+                validate_dflash_runtime_config(cache_config=cache_config, backend_config=engine_config)
+                draft_dist_config = copy.deepcopy(dist_config)
+            elif speculative_config.method == 'eagle3' and draft_arch == _EAGLE3_DEEPSEEK_ARCH:
+                draft_dist_config = dist_config
+            else:
+                draft_dist_config = DistConfig()
+            return draft_dist_config
+
+        specdecode_config = None
+        if speculative_config is not None:
+            draft_model = speculative_config.model
+            if draft_model and not os.path.exists(speculative_config.model):
+                draft_model = get_model(draft_model, engine_config.download_dir, engine_config.revision)
+</code></pre>
+<p>一句话：投机解码不是简单开关，而是按 <code>method</code> 选择并校验 draft 模型的并行上下文。重点看：<code>config_builder.py</code>、<code>config.py</code>、<code>messages.py</code>。</p>
+<hr />
+<p>执行器之前还有一层配置翻译，配置定好后，启动阶段要决定“用哪种执行器跑模型”。</p>
+<h2><strong><code>engine/executor/__init__.py</code>：启动时决定用哪种执行器跑模型</strong></h2>
+<p>这是你创建 <code>Engine</code> 后，启动阶段真正把模型路径、并行配置和缓存配置变成执行器的地方。它先检查一些只支持特定硬件/模型的组合，再把零散参数整理成 <code>ModelConfig</code>，最后按 <code>uni</code> / <code>mp</code> / <code>ray</code> 选择单卡、多进程或 Ray 执行器。对用户来说，单卡还是分布式、是否启用 ReplaySSM 等启动行为，都是在这里被钉死的；它押注的数据结构是 <code>ModelConfig</code> 和 <code>CacheConfig</code> 这对启动契约。</p>
+<pre><code class="language-python"># lmdeploy/pytorch/engine/executor/__init__.py:109-145
+    model_config = ModelConfig.from_pretrained(
+        model_path,
+        trust_remote_code=trust_remote_code,
+        dtype=dtype,
+        hf_overrides=misc_config.hf_overrides,
+        dist_config=dist_config,
+        is_draft_model=False,
+        spec_method=None if specdecode_config is None else specdecode_config.method,
+        num_spec_tokens=0 if specdecode_config is None else specdecode_config.num_speculative_tokens,
+        model_format=misc_config.model_format,
+        device_type=device_type,
+        block_size=cache_config.block_size,
+        enable_replayssm=cache_config.enable_replayssm,
+        replayssm_buffer_len=cache_config.replayssm_buffer_len,
+    )
+    if distributed_executor_backend == 'uni':
+        from .uni_executor import UniExecutor
+        return UniExecutor(
+            model_path=model_path,
+            model_config=model_config,
+            cache_config=cache_config,
+            backend_config=backend_config,
+</code></pre>
+<p>一句话：这段代码只做两件事——把参数压成 <code>ModelConfig</code>，按 backend 返回具体 <code>Executor</code>。重点看：<code>executor/__init__.py</code>、<code>config_builder.py</code>、<code>executor/base.py</code>。</p>
+<hr />
+<p>配置和执行器定好后，真正在每个进程里干活的是 worker 包装器。</p>
+<h2><strong><code>engine/executor/base_worker.py</code>：worker 的生命周期总开关</strong></h2>
+<p>每个执行器进程启动后，真正把模型跑起来的是 worker 包装器；<code>WorkerWrapperBase</code> 是它的实现。它负责初始化进程组、构建模型、构建 cache、构建计算图、启动循环，以及转发 forward 请求。它自己不实现模型细节，而是把大部分请求交给一个 <code>model_agent</code>；因此排查 worker 行为时，先看它把哪些调用委托出去。它押注的数据结构是 <code>self.model_agent</code>，这个对象把模型、缓存和输入输出串成单一线程/协程的控制面。</p>
+<pre><code class="language-python"># lmdeploy/pytorch/engine/executor/base_worker.py:78-110
+    def build_model(self):
+        &quot;&quot;&quot;Build model.&quot;&quot;&quot;
+        self.device_ctx = DeviceContext(device_type=self.device_type)
+
+        self.model_agent = build_model_agent(
+            model_path=self.model_path,
+            model_config=self.model_config,
+            cache_config=self.cache_config,
+            backend_config=self.backend_config,
+            misc_config=self.misc_config,
+            device_ctx=self.device_ctx,
+            dist_ctx=self.dist_ctx,
+            adapters=self.adapters,
+            specdecode_config=self.specdecode_config,
+            trust_remote_code=self.trust_remote_code
+        )
+        self.model_agent.build_model()
+
+    def get_free_mem(self):
+        return self.model_agent.get_free_mem()
+
+    async def forward_async(self, inputs):
+        &quot;&quot;&quot;Start forward.&quot;&quot;&quot;
+        self.model_agent.set_forward_inputs(inputs)
+
+    async def get_output_async(self):
+        ret = await self.model_agent.get_output_async()
+        ret = self.pack_output(ret)
+        return ret
+</code></pre>
+<p>一句话：worker 的 <code>build_model</code> 只是创建 <code>model_agent</code> 并让它 <code>build_model()</code>；后续 forward/cache/stop 也全是委托。重点看：<code>executor/base_worker.py</code>、<code>model_agent/__init__.py</code>、<code>model_agent/agent.py</code>。</p>
+<hr />
+<p>worker 收到请求后，最先要解决的是“这一步有没有输入、没输入时怎么不拖住其他 DP rank”。</p>
+<h2><strong><code>model_agent/inputs_maker.py</code>：DP 场景下决定这一步喂真输入还是假输入</strong></h2>
+<p>在多数据并行（DP）时，每个 rank 必须一起进入 forward，即使本地没有请求；否则集合通信会有人等不到。这个文件用两个队列区分“还在 CPU 预处理”和“已经 CUDA-ready”的输入，并用 CUDA event 标记上一轮 forward 是否完成；如果没有真输入，就生成 dummy 输入占位。它押注的数据结构是 <code>_pre_in_que</code> 和 <code>_in_que</code> 两个 <code>asyncio.Queue</code>，以及 <code>DPForwardMeta</code> 这类跨 rank 元数据。</p>
+<pre><code class="language-python"># lmdeploy/pytorch/engine/model_agent/inputs_maker.py:61-91
+    def _make_dummy_forward_inputs(self):
+        &quot;&quot;&quot;Make dummy forward inputs.&quot;&quot;&quot;
+        is_decoding = self.cache_config.role != EngineRole.Prefill
+        dist_config = self.dist_ctx.dist_config
+        batch_size = 2 if dist_config.enable_microbatch else 1
+        batch_size = min(self.cache_config.max_batches, batch_size)
+        meta = self.model_agent.make_dummy_meta
+        model_inputs = self.inputs_strategy.make_dummy(batch_size,
+                                                       is_decoding,
+                                                       device=self.device,
+                                                       vocab_size=self.model_config.vocab_size,
+                                                       meta=meta)
+        extra_inputs = self.inputs_strategy.make_dummy_extra_inputs(model_inputs, meta=meta)
+        return_logits = self.model_agent.spec_agent.is_enabled()
+        forward_inputs = dict(inputs=model_inputs, extra_inputs=extra_inputs, return_logits=return_logits)
+        return forward_inputs
+
+    def _has_pending_real_inputs(self):
+        if self._is_sleeping():
+            return False
+        return self._in_que.qsize() &gt; 0 or self._pre_in_que.qsize() &gt; 0
+</code></pre>
+<p>一句话：dummy 输入不是空转，它让所有 DP rank 保持同一节奏；两个队列的 backlog 决定是否还值得等真输入。重点看：<code>inputs_maker.py</code>、<code>dp_utils.py</code>、<code>agent.py</code>。</p>
+<hr />
+<p>到了多进程/Ray 这一层，worker 还要把“流式 token”安全地跨进程送到调用方。</p>
+<h2><strong><code>engine/mp_engine/base_worker.py</code>：流式输出和实例池的交通规则</strong></h2>
+<p>多进程/Ray 调用方看到的结束、取消和流式推理，最终落到 <code>EngineWorkerBase</code> 这组接口。内部用 <code>EngineInstancePool</code> 限制同时跑多少个引擎实例，避免取消请求排不上队。流式输出没有为每个 token 建队列，而是用一个单槽 <code>StreamMailbox</code> 合并待发送输出，再用 <code>asyncio.Event</code> 叫醒等待者；这样进程间只搬运最新快照，而不是无限堆积。它押注的数据结构是 <code>StreamMailbox</code> 和有界 <code>asyncio.Queue</code>，前者管输出合并，后者管实例复用。</p>
+<pre><code class="language-python"># lmdeploy/pytorch/engine/mp_engine/base_worker.py:37-76
+@dataclass
+class StreamMailbox:
+    &quot;&quot;&quot;Single-slot coalescing mailbox shared by MP stream backends.&quot;&quot;&quot;
+    event: asyncio.Event = field(default_factory=asyncio.Event)
+    output: Any = None
+    pending: bool = False
+    done: bool = False
+    error: StreamError | None = None
+
+    def publish(self, output: Any):
+        if self.done:
+            raise RuntimeError('Cannot publish output after stream completion.')
+        self.output = output
+        self.pending = True
+        self.event.set()
+
+    def finish(self):
+        self.done = True
+        self.event.set()
+
+    def fail(self, error: BaseException):
+        self.error = StreamError.from_exception(error)
+        self.done = True
+        self.event.set()
+
+    def drain(self):
+        poll_result = StreamPollResult(
+            output=self.output if self.pending else None,
+            has_output=self.pending,
+            done=self.done,
+            error=self.error,
+        )
+        self.output = None
+        self.pending = False
+        self.error = None
+        self.event.clear()
+        return poll_result
+</code></pre>
+<p>一句话：<code>publish/finish/fail</code> 只改一个槽位并 set event，<code>drain</code> 原子取走，所以慢消费者不会堆出无界内存。重点看：<code>mp_engine/base_worker.py</code>、<code>mp_engine/zmq_engine.py</code>、<code>mp_engine/ray_engine.py</code>。</p>
+<hr />
+<h2><strong>其余模块：注册表、导出、辅助数据结构和离线工具</strong></h2>
+<p>这些模块不接管在线 <code>Engine</code> 的请求调度、worker 转发或流式状态机；它们要么是导出/注册，要么是辅助数据结构，要么是平台适配和纯计算：</p>
+<ul>
+<li><strong>入口与导出</strong>：<code>pytorch/engine/__init__.py</code>、<code>engine/cache_engine/__init__.py</code>、<code>configurations/__init__.py</code>、<code>lite/apis/__init__.py</code>、<code>lite/modeling/__init__.py</code>、<code>kernels/__init__.py</code>、<code>kernels/ascend/__init__.py</code>、<code>mp_engine/__init__.py</code>。它们主要把类或函数暴露给上层，或者按包名自动导入。</li>
+<li><strong>简单工厂与注册</strong>：<code>model_agent/__init__.py</code> 的 <code>build_model_agent</code> 只是补默认 context 后构造 <code>BaseModelAgent</code>；<code>hf_configs/__init__.py</code> 负责 <code>AutoConfig</code> 失败时手动注册本地 config；<code>lite/model/__init__.py</code> 汇总模型补丁模块。</li>
+<li><strong>辅助数据结构与通信元数据</strong>：<code>model_agent/dp_utils.py</code> 用 <code>DPForwardMeta</code>、<code>GatheredDPForwardMeta</code>、<code>DistGatherScalar</code> 收集 DP rank 的状态；<code>kv_connector.py</code> 是 KV connector 的薄钩子；<code>profiler.py</code> 管理 profiling 的启动和导出。</li>
+<li><strong>平台适配与纯计算</strong>：<code>backends/ascend/model_config.py</code> 把 Ascend 的量化描述和状态缓存形状写进 config；<code>model_agent/scoring.py</code> 只做交叉熵打分；<code>lite/apis/calibrate.py</code> 是离线校准工具，不在在线推理主链路上。</li>
+</ul>
+<p>一句话：把它们放在一起看，核心在线控制流只有前面几张卡；其余模块是在提供配置、数据结构、导出和离线能力。</p>
+<h2>3. Trace one real request through the modules</h2>
+<p>我选的核心路径是：<strong>一次普通流式文本生成请求</strong>，即用户让模型“接着写”，库边生成边把 <code>EngineOutput</code> 片段返回。它最接近 LMDeploy 每天反复处理的中心工作；模型加载、executor 选择属于启动期，不是每请求主路径。</p>
+<p>入口从导入可见：<code>lmdeploy.pytorch.engine</code> 暴露 <code>Engine</code> / <code>EngineInstance</code>（<code>lmdeploy/pytorch/engine/__init__.py</code> L2-5）。下面从真正进入请求的流式入口开始。</p>
+<p>Tier 说明：Tier 1 传输/引擎池，Tier 2 worker/executor，Tier 3 model agent/输入装配，Tier 4 模型/缓存，Tier 5 输出/传输。</p>
+<hr />
+<p><strong>1. 请求从流式入口进入引擎池</strong><br />
+用户发起“流式生成”后，请求先进入一个实例池：池子借出一个 <code>EngineInstance</code>，然后把该实例产生的片段逐个 <code>yield</code> 出去。这里 <code>yield</code> 可以理解成“不是等全部生成完再返回，而是一段一段交出去”。</p>
+<pre><code class="language-python">async def async_stream_infer(self, *args, **kwargs):
+    &quot;&quot;&quot;Send stream inference request.&quot;&quot;&quot;
+    async with self.instance() as instance:
+        async for result in instance.async_stream_infer(*args, **kwargs):
+            yield result
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code> L149-153，Tier 1：引擎池/传输<br />
+一句话：实例池负责借还 <code>EngineInstance</code>，真正的流式推理委托给实例。</p>
+<hr />
+<p><strong>2. Worker 把请求转交给 <code>EngineInstance</code></strong><br />
+跨过“池 → 实例”的边界：池子只是门厅，<code>EngineWorkerBase</code> 才是把流式请求接到实例池上的 worker 侧入口。</p>
+<pre><code class="language-python">async def instance_async_stream_infer(self, *args, **kwargs):
+    &quot;&quot;&quot;Send stream inference request.&quot;&quot;&quot;
+    async for result in self.instance_pool.async_stream_infer(*args, **kwargs):
+        yield result
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code> L253-256，Tier 1：worker 入口<br />
+一句话：worker 不自己算模型，它把请求交给 <code>EngineInstancePool</code> 并保持流式转发。</p>
+<hr />
+<p><strong>3. 请求跨进 worker，输入被推给 model agent</strong><br />
+跨过“引擎进程 → worker 执行器”的边界：调度器决定这一小步要跑哪些 token 后，worker 包装器把本步输入交给 model agent。<code>RPC</code>（远程过程调用）在这里像跨进程打电话，把输入送进模型执行侧。</p>
+<pre><code class="language-python">async def stop_async(self):
+    await self.model_agent.stop_async()
+
+async def forward_async(self, inputs):
+    &quot;&quot;&quot;Start forward.&quot;&quot;&quot;
+    self.model_agent.set_forward_inputs(inputs)
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/executor/base_worker.py</code> L189-194，Tier 2：worker/executor<br />
+一句话：<code>forward_async</code> 不做计算，它把输入放进 model agent 的前向队列。</p>
+<hr />
+<p><strong>4. 输入装配器取出真实 prompt，必要时用占位输入</strong><br />
+跨过“worker 队列 → 模型 batch”的边界：输入装配器把排队数据变成可前向的 batch。普通单卡走 <code>DefaultForwardInputsMaker.get()</code>（L29-31）；数据并行 <code>dp &gt; 1</code> 时走 <code>DPForwardInputsMaker</code>，空闲 rank 也要进入前向，所以会准备 dummy inputs（占位输入），像餐厅让空闲厨师也站在工位上参加点名。</p>
+<pre><code class="language-python">async def get(self):
+    &quot;&quot;&quot;get.&quot;&quot;&quot;
+    # # wait until has inputs or prev forward finish
+    while not self._has_pending_real_inputs() and not self._ready_event.query():
+        await asyncio.sleep(_PREPROCESS_POLL_INTERVAL)
+
+    await self._yield_to_forward_rpc()
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/model_agent/inputs_maker.py</code> L164-169，Tier 3：model agent/输入装配<br />
+一句话：它负责等待真实输入、处理预处理队列，并在没有本地请求时决定是否用占位输入。</p>
+<hr />
+<p><strong>5. 如果请求带外部 KV 缓存，模型执行前先预取</strong><br />
+跨过“普通输入 → 外部 KV 缓存”的边界：带 connector metadata 时，KV 连接器先把元数据绑定到 worker，再调用 <code>start_load_kv()</code> 预取缓存；没有元数据就直接返回 <code>False</code>，普通请求在这里是空操作。<code>KV cache</code> 是已算过的上下文键值缓存，像把之前读过的书页折角，避免重复读。</p>
+<pre><code class="language-python">def start_kv_connector_step(
+    connector: KVConnectorBase | None,
+    metadata: KVConnectorMetadata | None,
+) -&gt; bool:
+    &quot;&quot;&quot;Bind and submit connector work before model execution.&quot;&quot;&quot;
+    if metadata is None:
+        return False
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/model_agent/kv_connector.py</code> L12-18，Tier 3/4：model agent/KV 连接器<br />
+一句话：有外部缓存请求时先预取；普通生成请求在此直接跳过。</p>
+<hr />
+<p><strong>6. 模型跑完前向，worker 取回输出</strong><br />
+跨过“输入 → 模型前向 → 输出”的边界：model agent 内部会执行 attention/MLP、写 KV cache、采样下一个 token（这部分 <code>BaseModelAgent</code> 细节未在本批片段展开），worker 只等待结果并打包。</p>
+<pre><code class="language-python">async def get_output_async(self):
+    &quot;&quot;&quot;Get output async.&quot;&quot;&quot;
+    ret = await self.model_agent.get_output_async()
+    ret = self.pack_output(ret)
+    return ret
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/executor/base_worker.py</code> L196-200，Tier 2/4：worker 取回模型输出<br />
+一句话：<code>get_output_async</code> 是模型执行侧回到 worker 的出口，返回本步输出。</p>
+<hr />
+<p><strong>7. 输出合并器把增量片段拼成最终 <code>EngineOutput</code></strong><br />
+跨过“worker 结果 → 流式输出”的边界：流式生成会产生多个小片段，合并器把同一 <code>stream_id</code> 下的 <code>token_ids</code> 和 <code>logprobs</code> 拼起来，避免用户收到碎片化的半成品。<code>logprobs</code> 是模型对候选 token 的对数概率，调试或打分时用。</p>
+<pre><code class="language-python">def pop(self, stream_id, result):
+    if not isinstance(result, EngineOutput):
+        return result
+    output = self._output.pop(stream_id, None)
+    if output is None:
+        return result
+    result.token_ids = output.token_ids or []
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code> L280-286，Tier 5：输出合并<br />
+一句话：<code>EngineOutputGather</code> 把增量输出合并成一次可交付的 <code>EngineOutput</code>。</p>
+<hr />
+<p><strong>8. 传输层吐出最终片段，HTTP 层再序列化成字节</strong><br />
+跨过“库内对象 → 传输值/字节”的边界：传输层根据 poll 结果 <code>yield</code> 输出，或者在错误时返回内部错误 <code>EngineOutput</code>。真正的 JSON/SSE 字节序列化在 HTTP/API 层，不在本批片段里；所以库边界内的最终值是 <code>EngineOutput</code>。</p>
+<pre><code class="language-python">def iter_stream_poll_outputs(poll_result: StreamPollResult, method: str):
+    &quot;&quot;&quot;Apply common Ray/ZMQ output and error delivery semantics.&quot;&quot;&quot;
+    if poll_result.has_output:
+        yield poll_result.output
+    if poll_result.error is not None:
+        if method == 'instance_async_stream_infer':
+            yield EngineOutput(ResponseType.INTERNAL_ENGINE_ERROR, [])
+</code></pre>
+<p><code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code> L98-104，Tier 5：传输/错误语义<br />
+一句话：库内最后吐出 <code>EngineOutput</code> 或错误对象，上层再把它变成用户看到的 JSON/SSE 字节。</p>
+<hr />
+<h2>同一代码自然支持的变体请求</h2>
+<ol>
+<li>
+<p><strong>普通单卡生成（<code>dp=1</code>）</strong><br />
+第 4 步改走 <code>DefaultForwardInputsMaker.get()</code>（L29-31）：它只 <code>await self._in_que.get()</code>，没有 dummy inputs、没有 DP 元数据 all-reduce。第 1-3、6-8 步不变。</p>
+</li>
+<li>
+<p><strong>数据并行生成（<code>dp&gt;1</code>，某个 rank 本地没请求）</strong><br />
+第 4 步重点变成 <code>DPForwardInputsMaker</code>：先等预处理队列，再通过 <code>_gather_input_state()</code>（L123-142）在 attention-TP 组内对齐“有没有真实输入/是否睡眠”；没输入就造 dummy inputs（L177-181）。这样空闲 rank 也参加集合通信，不会让别的 rank 干等。</p>
+</li>
+<li>
+<p><strong>带外部 KV cache / PD 分离 / prefix cache connector 的请求</strong><br />
+第 5 步从空操作变成真正执行：<code>start_kv_connector_step()</code> 绑定元数据并 <code>start_load_kv()</code>；模型执行后还会走 <code>start_kv_connector_save()</code>（L26-34）和 <code>finish_kv_connector_step()</code>（L37-47）提交保存、收集完成状态。第 7-8 步的输出路径不变。</p>
+</li>
+<li>
+<p><strong>PPL / 打分请求，而不是生成请求</strong><br />
+第 6 步拿到的不是“下一个 token 流”，而是 <code>logits</code>（模型原始打分）。随后 <code>compute_input_ce_loss()</code>（<code>lmdeploy/pytorch/engine/model_agent/scoring.py</code> L6 起）只保留标量交叉熵损失，不把整张 <code>[num_tokens, vocab]</code> logits 搬回 CPU；分块 prefill 时用 <code>prev_last_logit</code> 补上跨块边界。最终值是每条序列的 CE loss，不是 <code>EngineOutput</code> token 片段。</p>
+</li>
+<li>
+<p><strong>睡眠/唤醒期间的请求</strong><br />
+第 4 步的 <code>_is_sleeping()</code>、<code>_gather_input_state()</code> 会改变行为：睡眠 rank 不消费陈旧队列，整个 attention-TP 组先对齐睡眠状态，再决定是否走 dummy/sleep 元数据路径。普通请求不会触发这条分支。</p>
+</li>
+</ol>
+<hr />
+<p>补充一句启动期路径：<code>build_executor()</code> 会在服务启动时选择 <code>UniExecutor</code> / <code>MPExecutor</code> / <code>RayExecutor</code>（<code>lmdeploy/pytorch/engine/executor/__init__.py</code>），<code>WorkerWrapperBase.build_model()</code> 再调用 <code>build_model_agent()</code>（<code>executor/base_worker.py</code> L88-100、<code>model_agent/__init__.py</code> L14 起）。这些是“开店准备”，不是每一条生成请求都会重跑的步骤。</p>
+
+</body>
+</html>

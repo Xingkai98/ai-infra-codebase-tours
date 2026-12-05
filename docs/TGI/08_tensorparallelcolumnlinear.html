@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TensorParallelColumnLinear</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: TensorParallelColumnLinear</h1>
+<p>一张 70B 模型的 MLP 里，<code>gate_proj</code> 和 <code>up_proj</code> 的权重可能各有几十亿参数。如果每张 GPU 都完整存一份、完整算一遍，那 8 张卡不仅没帮忙，反而像 8 个人围着同一张桌子各搬一遍——力气花得更多，桌子还没挪动。</p>
+<p>更具体地问：当隐藏维度是 4096、中间维度是 11008、<code>tensor_parallel=2</code> 时，<code>gate_proj</code> 这一层到底该怎样切，才能让两张卡各算一半、显存各省一半，而且最后结果还对？</p>
+<p>这一章讲的就是 TGI 里负责“把线性层按输出维度切开”的 <code>TensorParallelColumnLinear</code>。它和 <code>RowLinear</code>、<code>Embedding</code> 一起，把一个大矩阵计算分片到多张 GPU。你可以把它想成多人协作搬一张大桌子：每人负责桌子的一部分，最后再合并结果。只是在这一层里，合并动作被刻意留给了下一层。</p>
+<h2>先看它在整个系统里的位置</h2>
+<p>前几章已经把请求链路铺完了：Rust 侧的 <a href="01_textgenerationservice.html">TextGenerationService</a> 定义菜单，<a href="02_backend.html">Backend</a> 负责调度，<a href="03_infer.html">Infer</a> 做准入和流式拼装，<a href="04_queue.html">Queue</a> 和 <a href="05_batch.html">Batch</a> 把请求打包成 batch。到了 Python 侧，<a href="06_model.html">Model</a> 是主厨，决定这一批 token 怎么下锅；<a href="07_weightsloader.html">WeightsLoader</a> 是仓库拣货员，把 Safetensors 里的原始张量切成能喂进层的形状。</p>
+<p><code>TensorParallelColumnLinear</code> 不在请求链路上，它在模型内部。它不关心 batch id，也不关心 streaming；它只关心一件事：<strong>这一层的权重已经按输出维度切好了，我如何用它做一次局部矩阵乘法。</strong></p>
+<p>定义在 <code>server/text_generation_server/layers/tensor_parallel.py:118</code>：</p>
+<pre><code class="language-python">class TensorParallelColumnLinear(SuperLayer):
+    @classmethod
+    def load(cls, config, prefix, weights, bias):
+        weight = weights.get_weights_col(prefix)
+        ...
+</code></pre>
+<p>注意它继承的是 <code>SuperLayer</code>。<code>SuperLayer.forward</code> 非常薄，只有一行 <code>return self.linear.forward(x)</code>，位置在 <code>server/text_generation_server/layers/tensor_parallel.py:35</code>。这意味着 <code>TensorParallelColumnLinear</code> 自己<strong>没有</strong>额外的通信逻辑。它不像 <code>RowLinear</code> 那样在 forward 里做 <code>all_reduce</code>。它只是把一个已经切好的本地线性层包起来。</p>
+<p>这就是理解它的第一把钥匙：<strong>切分发生在权重加载阶段，不发生在 forward 阶段。</strong></p>
+<h2>线性层到底切哪一边</h2>
+<p>先复习一下线性层的数学形状。忽略 bias，一个线性层做的是：</p>
+<pre><code class="language-text">Y = X @ W
+</code></pre>
+<p>其中 <code>X</code> 是 <code>[tokens, hidden]</code>，<code>W</code> 在数学上可以看成 <code>[hidden, output]</code>，输出 <code>Y</code> 是 <code>[tokens, output]</code>。</p>
+<p>列切分的意思是：把 <code>W</code> 的<strong>输出维度</strong>切成 <code>tp</code> 份。每张卡只保留 <code>[hidden, output/tp]</code> 这一块权重，于是每张卡算出的 <code>Y_local</code> 是 <code>[tokens, output/tp]</code>。每张卡都拿到了完整的 <code>X</code>，但只产出输出向量的一部分。</p>
+<p>这正好对应“多人搬桌子”的类比：桌子有 8 条腿，每个人只负责自己那两条腿；每个人都知道桌子整体长什么样，但不需要把整张桌子都扛起来。</p>
+<p>不过 PyTorch 的 <code>nn.Linear</code> 把权重存成 <code>[output, input]</code>，而不是数学写法里的 <code>[input, output]</code>。所以“切输出列”在 PyTorch 张量上表现为<strong>沿 dim 0 切</strong>。这也是为什么代码里叫 <code>get_weights_col</code>，但内部实际做的是 <code>get_multi_weights_col([prefix], 0)</code>，见 <code>server/text_generation_server/utils/weights.py:52</code> 和 <code>server/text_generation_server/utils/weights.py:57</code>。</p>
+<p>一个普通线性层的加载路径在 <code>server/text_generation_server/layers/tensor_parallel.py:155</code>：</p>
+<pre><code class="language-python">weight = weights.get_weights_col(prefix)
+if bias:
+    bias = weights.get_sharded(f&quot;{prefix}.bias&quot;, dim=0)
+else:
+    bias = None
+linear = get_linear(weight, bias)
+return cls(linear)
+</code></pre>
+<p>三件事：</p>
+<ol>
+<li><code>get_weights_col(prefix)</code> 让 loader 返回当前 rank 的输出分片。</li>
+<li>bias 也要沿输出维度切，否则每个 rank 加的是完整 bias，形状对不上。</li>
+<li>最后用 <code>get_linear</code> 构造一个普通本地线性层，再包进 <code>TensorParallelColumnLinear</code>。</li>
+</ol>
+<p>所以这一层在 forward 时非常“安静”：没有 <code>torch.distributed</code>，没有 <code>all_reduce</code>，没有 gather。安静是设计目标，不是遗漏。</p>
+<h2>为什么 QKV 不能直接一刀切</h2>
+<p>如果只是普通 <code>q_proj</code>，沿输出维度切一刀没问题。但很多模型把 Q、K、V 融合成一个 <code>qkv_proj</code>，或者把 <code>gate_proj</code> 和 <code>up_proj</code> 融合成 <code>gate_up_proj</code>。这时候权重不是一个均匀矩阵，而是几个块拼在一起的“便当盒”。</p>
+<p>假设 <code>qkv_proj</code> 的输出维度排列是：</p>
+<pre><code class="language-text">[ Q 区 | K 区 | V 区 ]
+</code></pre>
+<p>如果直接对整个张量沿 dim 0 平均切两半，第一张卡可能拿到“Q 的后半段 + K 的前半段”，第二张卡拿到“K 的后半段 + V 的全部”。Attention 的头就被切碎了。</p>
+<p>TGI 的处理方式是：<strong>按块切，而不是按整张量切。</strong> 加载 packed QKV 的入口在 <code>server/text_generation_server/layers/tensor_parallel.py:141</code>：</p>
+<pre><code class="language-python">weight = weights.get_weights_col_packed_qkv(
+    prefix,
+    num_heads=num_heads,
+    num_key_value_heads=num_key_value_heads,
+)
+</code></pre>
+<p><code>get_weights_col_packed_qkv</code> 会把 block sizes 传成 <code>[num_heads, num_key_value_heads, num_key_value_heads]</code>。底层 <code>get_packed_sharded</code> 会先把 Q、K、V 三个区分别切成 <code>tp</code> 份，再把当前 rank 的三份拼起来。这样每张卡拿到的是“本地 Q 头 + 本地 K 头 + 本地 V 头”，而不是跨区的碎片。</p>
+<p><code>load_gate_up</code> 同理，它在 <code>server/text_generation_server/layers/tensor_parallel.py:120</code> 附近，把 gate 和 up 两个块分别切开。可以把它想成切三格便当：不能从中间一刀切，否则一格饭配半格菜；要沿着隔板切，每格都分到均匀的一份。</p>
+<h2><code>load_multi</code>：把分开的 Q、K、V 拼成本地 QKV</h2>
+<p>有些模型没有预融合的 <code>qkv_proj</code>，而是分开的 <code>q_proj</code>、<code>k_proj</code>、<code>v_proj</code>。TGI 仍然希望在本地拼成一个 QKV 线性层，减少 kernel 调用。<code>load_multi</code> 就是干这个的，位置在 <code>server/text_generation_server/layers/tensor_parallel.py:173</code>：</p>
+<pre><code class="language-python">weight = weights.get_multi_weights_col(prefixes, dim=dim)
+if bias:
+    b = [weights.get_sharded(f&quot;{p}.bias&quot;, dim=0) for p in prefixes]
+    bias = torch.cat(b, dim=dim)
+else:
+    bias = None
+linear = get_linear(weight, bias)
+</code></pre>
+<p>它会分别加载 <code>q_proj.weight</code>、<code>k_proj.weight</code>、<code>v_proj.weight</code> 的本地输出分片，然后沿输出维度拼起来。对 Llama 来说，调用点在 <code>server/text_generation_server/models/custom_modeling/flash_llama_modeling.py:106</code>：</p>
+<pre><code class="language-python">base_layer = TensorParallelColumnLinear.load_multi(
+    config,
+    prefixes=[f&quot;{prefix}.q_proj&quot;, f&quot;{prefix}.k_proj&quot;, f&quot;{prefix}.v_proj&quot;],
+    dim=0,
+    weights=weights,
+    bias=bias,
+)
+</code></pre>
+<p>为什么可以拼？因为 Q、K、V 在 attention 里本来就会按头拆分。只要每张卡拿到的是“本地头”的 Q、K、V，拼在一起后做 attention 仍然是正确的。反过来说，如果 <code>num_heads</code> 不能被 <code>tp</code> 整除，就没法均匀分头；这类检查在 attention 模块里会直接报错，而不是悄悄算错。</p>
+<h2>它在模型里怎么和 RowLinear 配合</h2>
+<p>单独看 <code>ColumnLinear</code> 会觉得它“只算了一半还不合并”，这不会丢结果吗？不会，因为下一层通常是 <code>TensorParallelRowLinear</code>。</p>
+<p>一个典型的 MLP 是：</p>
+<pre><code class="language-text">hidden -&gt; gate/up 投影 -&gt; 激活与相乘 -&gt; down 投影 -&gt; hidden
+</code></pre>
+<p><code>gate_proj</code> 和 <code>up_proj</code> 是列并行：每张卡算出本地中间维度的一部分。激活和逐元素相乘也在本地完成。然后 <code>down_proj</code> 是行并行：它沿输入维度切权重，每张卡用自己的本地输入算一个部分和，最后 <code>all_reduce</code> 把部分和加起来。</p>
+<p>对比一下 <code>RowLinear.forward</code>，在 <code>server/text_generation_server/layers/tensor_parallel.py:202</code> 附近：</p>
+<pre><code class="language-python">out = super().forward(input)
+if self.process_group.size() &gt; 1 and reduce:
+    torch.distributed.all_reduce(out, group=self.process_group)
+return out
+</code></pre>
+<p><code>RowLinear</code> 的 forward 里有通信，<code>ColumnLinear</code> 没有。这不是谁更高级，而是分工不同：</p>
+<ul>
+<li><code>ColumnLinear</code>：切输出，产出分片，<strong>不需要立刻合并</strong>。</li>
+<li><code>RowLinear</code>：切输入，产出部分和，<strong>必须合并</strong>。</li>
+</ul>
+<p>两者交替出现，形成一条“本地计算 → 本地计算 → 一次 all_reduce”的流水线。列并行负责把输出维度摊开，行并行负责把输入维度摊开并在最后收口。Embedding 则按词表切分，LM head 有时需要 gather 才能得到完整 logits。</p>
+<p>下面这张图展示一次典型的列并行到行并行过渡：</p>
+<pre class="mermaid">sequenceDiagram
+    participant L as WeightsLoader
+    participant C0 as ColumnLinear0
+    participant C1 as ColumnLinear1
+    participant R0 as RowLinear0
+    participant R1 as RowLinear1
+    L->>C0: load output slice zero
+    L->>C1: load output slice one
+    C0->>C0: compute local output
+    C1->>C1: compute local output
+    C0->>R0: pass local shard zero
+    C1->>R1: pass local shard one
+    R0->>R1: all reduce after row op
+</pre>
+<p>注意图中 <code>ColumnLinear</code> 没有互相通信。它只是把本地分片交给下一层。真正需要跨卡同步的是后面的 <code>RowLinear</code>。</p>
+<h2>一个容易忽略的约束：输出维度必须可切</h2>
+<p><code>TensorParallelColumnLinear</code> 的简单性来自一个前提：输出维度能被 <code>tp</code> 整除。<code>get_sharded</code> 在 <code>server/text_generation_server/utils/weights.py</code> 里会断言 <code>size % world_size == 0</code>。对 QKV 来说，还要求 <code>num_heads</code> 和 <code>num_key_value_heads</code> 能被 TP 大小整除。</p>
+<p>这带来两个工程后果：</p>
+<ol>
+<li><strong>TP 大小不是随便设的。</strong> 7B 模型常见 <code>tp=2</code>、<code>tp=4</code>，但如果某个模型的 head 数很少，或者词表大小不能被整除，就要么换 TP 大小，要么走特殊 fallback。</li>
+<li><strong>packed 权重的块大小必须传对。</strong> <code>load_qkv</code> 和 <code>load_gate_up</code> 看起来只是换了一个 loader 方法，实际上它们把“怎么切”的语义编码进了 block sizes。传错 block sizes，形状可能仍然对，但语义已经错了。</li>
+</ol>
+<p>这也是为什么第 7 章的 <a href="07_weightsloader.html">WeightsLoader</a> 要把 <code>get_weights_col</code>、<code>get_weights_col_packed</code>、<code>get_weights_row</code> 分开：切分不是简单的 <code>torch.chunk</code>，它要知道权重的语义结构。</p>
+<h2>设计取舍</h2>
+<p><code>TensorParallelColumnLinear</code> 的核心取舍是：<strong>把切分逻辑从 layer 的 forward 里挪到权重加载阶段。</strong></p>
+<p>这样做的好处很直接：</p>
+<ul>
+<li>forward 没有通信，延迟低，代码路径短。</li>
+<li>每个 rank 只保存 <code>1/tp</code> 的输出权重，显存按比例下降。</li>
+<li>本地矩阵乘的 <code>output</code> 维度变小，计算量也按比例下降。</li>
+<li>量化、packed QKV、gate/up 融合都可以在 loader 层统一处理，layer 本身不需要知道量化格式。</li>
+</ul>
+<p>代价也很明显：</p>
+<ul>
+<li><strong>正确性依赖 loader。</strong> 如果 loader 切错块，layer 不会报错，它会安静地算出一个错误结果。QKV 切错头是灾难性的，因为 attention 仍然能跑，只是语义完全错乱。</li>
+<li><strong>layer 不能单独使用。</strong> 你必须知道下游期望的是“分片输出”还是“完整输出”。如果把 <code>ColumnLinear</code> 的输出直接喂给一个期望完整 hidden 的模块，就会 shape 或语义不匹配。</li>
+<li><strong>TP 度数受结构约束。</strong> head 数、中间维度、词表大小都可能限制 <code>tp</code>。这不是实现偷懒，而是 tensor parallelism 本身的边界。</li>
+<li><strong>收益不是线性的。</strong> 当 <code>tp</code> 太大时，每张卡上的矩阵变小，GPU 算力吃不满；同时 <code>RowLinear</code> 的 <code>all_reduce</code> 次数不变、消息变小，通信开销占比反而上升。列并行省了计算，但省不掉行并行的同步。</li>
+</ul>
+<p>替代方案当然有：数据并行让每张卡算不同 batch，流水并行把不同层放到不同卡，专家并行把 MoE 专家分开。TGI 选择列并行 + 行并行的组合，是因为它最适合“单模型、低延迟、在线推理”的场景：同一批 token 需要在层内被切开算，算完立刻继续下一层，不需要跨机器搬运整个 batch。</p>
+<h2>面试视角</h2>
+<p><strong>问题 1：<code>TensorParallelColumnLinear</code> 为什么 forward 里没有 <code>all_reduce</code>？</strong></p>
+<p>答题骨架：列并行切的是输出维度，每张卡只用完整输入算本地输出分片，所以本地结果就是最终输出的一部分，不需要立刻求和。真正需要 <code>all_reduce</code> 的是行并行，因为它切的是输入维度，每张卡只算部分和。边界是：列并行的输出必须交给知道“这是分片”的下一层，通常是 <code>RowLinear</code>。常见错误是以为“只要并行就必须 all_reduce”，把列并行和行并行的通信模式混为一谈。</p>
+<p><strong>问题 2：packed QKV 为什么不能直接沿 dim 0 平均切？</strong></p>
+<p>答题骨架：packed QKV 的输出维度由 Q、K、V 三个区拼成，直接平均切会把不同区的列混到同一个 rank 上，破坏 attention 头。正确做法是按 block sizes 分别切 Q、K、V，每个区内部再按 TP 分片。代价是 loader 必须知道 <code>num_heads</code> 和 <code>num_key_value_heads</code>，并且这些数要能被 TP 整除。常见错误是只看形状对不对，不看切出来的列属于哪个语义块。</p>
+<p><strong>问题 3：<code>ColumnLinear</code> 和 <code>RowLinear</code> 的区别是什么？</strong></p>
+<p>答题骨架：<code>ColumnLinear</code> 切输出维度，输入完整，输出分片，forward 不通信；<code>RowLinear</code> 切输入维度，输出是部分和，forward 需要 <code>all_reduce</code>。两者通常交替使用：先列并行把中间维度摊开，再行并行把结果收口。边界是 bias 的处理不同：列并行 bias 沿输出切，行并行 bias 通常只在 rank 0 加。常见错误是认为两者只是“切的方向不同”，忽略了通信模式和下游布局约束。</p>
+<p><strong>问题 4：如果 <code>num_heads</code> 不能被 TP 大小整除会发生什么？</strong></p>
+<p>答题骨架：QKV 无法均匀分头，列并行切出来的本地 Q/K/V 头数不一致，attention 的头映射会错。TGI 在 attention 初始化时会检查并报错，而不是继续算。工程上要么换 TP 大小，要么使用能处理不均匀切分的特殊实现。常见错误是以为“矩阵形状能对上就没事”，但 attention 的正确性依赖头边界，不只是张量维度。</p>
+<p><strong>问题 5：TP 度数越大越好吗？</strong></p>
+<p>答题骨架：TP 越大，单卡权重和计算越小，但每层行并行的 <code>all_reduce</code> 次数不变，消息变小后通信开销占比上升；同时本地矩阵变小，GPU 利用率和 kernel 效率可能下降。边界是模型结构：head 数、中间维度、词表大小都限制可用的 TP 大小。常见错误是把“显存能放下”当成唯一指标，忽略吞吐和延迟的折中。</p>
+<h2>收束</h2>
+<p><code>TensorParallelColumnLinear</code> 是 TGI 张量并行里最“安静”的一块：它不调度请求，不拼流，不做 <code>all_reduce</code>。它只负责把已经切好的输出列拿来做本地矩阵乘，然后把分片交给下一层。真正让这套机制成立的是上游 <a href="07_weightsloader.html">WeightsLoader</a> 对权重语义的理解，以及下游 <code>RowLinear</code> 的收口。</p>
+<p>八章到这里就收束了：从 Rust 侧的 <a href="01_textgenerationservice.html">TextGenerationService</a> 菜单，到 <a href="02_backend.html">Backend</a>、<a href="03_infer.html">Infer</a>、<a href="04_queue.html">Queue</a>、<a href="05_batch.html">Batch</a> 的请求流水线，再到 Python 侧的 <a href="06_model.html">Model</a>、<a href="07_weightsloader.html">WeightsLoader</a> 和本章的列并行线性层。如果你继续读源码，下一步可以顺着 <code>TensorParallelRowLinear</code> 和 <code>TensorParallelEmbedding</code> 把整个 TP 闭环补完——那时你会看到，这张“大桌子”的每一条腿，最终是怎样被多张 GPU 一起搬动的。</p>
+<nav class="bottom"><span><a href="07_weightsloader.html">← WeightsLoader</a></span><span></span></nav>
+</body>
+</html>

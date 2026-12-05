@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sequence</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: Sequence</h1>
+<p>第 2 章我们把 <a href="02_llmengine.html">LLMEngine</a> 当成餐厅经理拆开看过：它决定接几桌、先炒哪桌、后厨有几口锅。但经理手里必须有一张<strong>订单单</strong>——写着&quot;这桌点了什么、已经上了几道菜、还剩几道、有没有加辣&quot;。没有这张单子，经理只是一个会点头的人。</p>
+<p>在 DeepInfer 里，这张订单单的名字叫 <code>Sequence</code>。它把一个生成请求从&quot;用户敲下回车&quot;到&quot;最后一行字打印出来&quot;的全部状态压进一个 C++ 结构体：prompt 的 token、已经生成的 token、KV cache 占了哪几块、采样温度是多少、是不是已经有 EOS 了、要不要再生成。本章我们不聊推理，只聊这张单子长什么样、为什么长成这样。</p>
+<h2>一、32 条 prompt 进来，引擎怎么记住每条走到哪了</h2>
+<p>回到第 1 章的脚本：32 条 prompt 一次性塞进 <a href="01_llm.html">LLM</a> 的 <code>generate</code>。它们的长度从 5 个 token 到 3000 个不等，采样参数有的 greedy 有的 top-p，进度从&quot;刚落座&quot;到&quot;快吃完&quot;都有。在第 2 章我们看到 <code>step()</code> 把它们合并成一批一起跑——合并的前提是，经理手里<strong>每一桌都有独立的进度单</strong>。</p>
+<p><code>Sequence</code> 就是这张单子。它的核心是一个巨型分段结构体，定义在 <code>csrc/engine/sequence.hpp:237</code> 附近，可以类比成一张餐厅点单票据，分成七个小格子：</p>
+<ul>
+<li><strong>基本信息</strong>（<code>SequenceRequest</code>）：<code>seq_id</code>、<code>request_id</code>、<code>user_id</code>、<code>arrival_time</code>——这桌是谁、几点来的。</li>
+<li><strong>输入</strong>（<code>SequenceInput</code>）：prompt 的 token_ids、多模态数据、以及一份压缩后的 token 副本（给 Engram 模型用）。</li>
+<li><strong>生成策略</strong>（<code>GenerationState</code>）：<code>sampling_params</code> + 从它抓出来的标量 <code>SamplingScalars</code>（temperature、top_p、top_k、seed……）+ <code>StoppingCriteria</code>（<code>max_tokens</code>、<code>ignore_eos</code>）。</li>
+<li><strong>KV cache 状态</strong>（<code>KvCacheState</code>）：<code>block_table</code>、<code>num_tokens</code>、<code>state_id</code>——这一桌占了后厨哪几口锅。</li>
+<li><strong>MTP 状态</strong>（<code>MtpState</code>）：投机采样产生的 draft tokens、已接受 tokens、接收率。</li>
+<li><strong>结构化输出状态</strong>（<code>StructuredOutputState</code>）：xgrammar 自动机当前停在哪个状态。</li>
+<li><strong>调度状态</strong>（<code>SequenceScheduleState</code>）：<code>status</code>（等 / 跑 / 停）、<code>schedulable</code>、<code>chunk_checkpoints</code>——经理贴的便利贴。</li>
+</ul>
+<p>下面逐个拆。</p>
+<h2>二、第一格：prompt 和 output 都在同一个 vector 里</h2>
+<p><code>SequenceData</code>（<code>csrc/engine/sequence.hpp:66</code> 附近）是一个很朴素的结构：</p>
+<pre><code class="language-cpp">struct SequenceData {
+    std::vector&lt;int&gt; token_ids;
+    int prompt_len{0};
+    int get_len() const { return token_ids.size(); }
+    int get_output_len() const { return get_len() - prompt_len; }
+};
+</code></pre>
+<p>关键设计只有一条：<strong>prompt 和 output 共用同一个 <code>token_ids</code></strong>。<code>prompt_len</code> 是一个位置标尺，把一段连续内存切成&quot;前 prompt_len 个是输入，后 get_output_len() 个是我生成的&quot;。</p>
+<p>类比：你在一张白纸上写作文，前面已经印好的是题目（prompt），后面是你接着写的正文（output）。你不需要用两张纸——只需要在题目末尾画一条线。这样做的直接好处是：</p>
+<ol>
+<li><strong>KV cache 寻址不用切换</strong>。第 N 个 token 的 KV 就在 <code>block_table[N // block_size]</code> 的第 <code>N % block_size</code> 个槽——不管它在 prompt 段还是 output 段。如果拆成两个 vector，每步都要判断&quot;这个 token 属于哪一段&quot;。</li>
+<li><strong>停止判断很简单</strong>。想知道&quot;是不是该停了&quot;就看 <code>token_ids.back()</code> 是不是 EOS，或者 <code>get_len() - prompt_len &gt;= max_tokens</code>。</li>
+</ol>
+<p><code>reserve_output_tokens()</code>（<code>csrc/engine/sequence.hpp:250</code> 附近）在 <code>add_sequence</code> 时被调用一次：</p>
+<pre><code class="language-cpp">void reserve_output_tokens() {
+    input.tokens.token_ids.reserve(
+        input.tokens.token_ids.size() + generation.stopping.max_tokens);
+    input.compressed_tokens.token_ids.reserve(...);
+}
+</code></pre>
+<p>这是典型的&quot;用空间换稳定&quot;：把 <code>max_tokens</code> 的空间一次预留好，后续 <code>push_back</code> 永远不会因为扩容而抛内存异常，也不会让已经生成的 token 出现两次拷贝。在<strong>离线批推理</strong>（<code>offline_inference=True</code>）里这非常关键，因为一条 4096 token 的请求中途 OOM，会让整批 32 条全部失败。</p>
+<h2>三、第二格：状态是显式枚举，不是布尔标志</h2>
+<p><code>SequenceStatus</code> 定义在 <code>csrc/engine/sequence.hpp:32</code> 附近：</p>
+<pre><code class="language-cpp">enum class SequenceStatus {
+    WAITING,
+    RUNNING,
+    SWAPPED,
+    FINISHED_STOPPED,
+    FINISHED_LENGTH_CAPPED,
+    FINISHED_ABORTED,
+    FINISHED_IGNORED,
+    FINISHED_PREEMPTED,
+    FINISHED_SO_FAILED,
+    FINISHED_VE_FAILED,
+};
+</code></pre>
+<p>八种&quot;结束&quot;状态 + 三种&quot;活着&quot;状态。这是一个<strong>关键的设计选择</strong>：为什么不直接用 <code>bool finished</code>？</p>
+<p>因为 <strong>&quot;为什么结束&quot;本身是输出的一部分</strong>。用户拿到的不是&quot;结束/未结束&quot;，而是 <code>RequestOutput.finish_reason</code> 字符串。<code>get_finished_reason</code>（<code>csrc/engine/sequence.hpp:52</code> 附近）负责翻译：</p>
+<pre><code class="language-cpp">case SequenceStatus::FINISHED_STOPPED:          return &quot;stop&quot;;
+case SequenceStatus::FINISHED_LENGTH_CAPPED:    return &quot;length&quot;;
+case SequenceStatus::FINISHED_ABORTED:          return &quot;abort&quot;;
+case SequenceStatus::FINISHED_IGNORED:          return &quot;prompt_length_exceeded&quot;;
+case SequenceStatus::FINISHED_PREEMPTED:        return &quot;insufficient_system_resource&quot;;
+case SequenceStatus::FINISHED_VE_FAILED:        return &quot;ve_error&quot;;
+</code></pre>
+<p>注意 <code>FINISHED_PREEMPTED</code>：<strong>被抢占</strong>。在第 4 章的 <a href="04_scheduler.html">Scheduler</a> 里你会遇到——当 KV cache 全部满了，经理必须把某些桌请出去腾位置。请出去的原因会被写回 <code>Sequence</code> 里，用户能看到&quot;因为显存不够，你这条请求被中断了&quot;。如果只有一个 <code>finished</code> 布尔，这个信息就丢了。</p>
+<p>再看 <code>is_finished</code>（<code>csrc/engine/sequence.hpp:58</code> 附近）：</p>
+<pre><code class="language-cpp">inline bool is_finished(SequenceStatus status) {
+    return status &gt;= SequenceStatus::FINISHED_STOPPED;
+}
+</code></pre>
+<p>这一行利用了 C++ 枚举的<strong>隐式数值顺序</strong>。<code>FINISHED_STOPPED</code> 及之后所有值都代表&quot;已结束&quot;，前面三个代表&quot;活着&quot;。这是整个文件里最省事、也最脆的一处——如果有人往枚举里插一个新值，插错位置就完了。所以仔细看，<code>FINISHED_STOPPED</code> 之前的三个值（WAITING、RUNNING、SWAPPED）也确实都是&quot;活着&quot;，插值接口必须放在末尾。</p>
+<h2>四、第三格：KV cache 状态有三个&quot;当前值&quot;</h2>
+<p><code>KvCacheState</code>（<code>csrc/engine/sequence.hpp:163</code> 附近）是本章最需要细看的一段：</p>
+<pre><code class="language-cpp">struct KvCacheState {
+    int block_size{0};
+    int previous_num_tokens{0};
+    int num_tokens{0};
+    int hit_tokens{0};
+    int swa_valid_start{0};
+    std::vector&lt;int&gt; block_table;
+    int state_id{-1};
+    int last_copy_state_token_idx{0};
+
+    void set_num_tokens(int value) {
+        num_tokens = value;
+        previous_num_tokens = value;
+    }
+    void advance_optimistically(int token_count) {
+        previous_num_tokens = num_tokens;
+        num_tokens += token_count;
+    }
+    void commit_processed_tokens(int token_count) {
+        num_tokens = previous_num_tokens + token_count;
+    }
+    void reset_for_recompute() {
+        previous_num_tokens = 0;
+        num_tokens = 0;
+        swa_valid_start = 0;
+    }
+};
+</code></pre>
+<p>你可能会问：<strong>为什么一个&quot;当前 token 数&quot;要存三个版本</strong>（<code>previous_num_tokens</code> 和 <code>num_tokens</code>）？</p>
+<p>答案藏在 MTP（multi-token prediction）投机采样里。想象你派了 3 个侦察兵去探路（draft tokens），在侦察兵回来之前，日程表上先&quot;乐观地&quot;记上已走 3 步（<code>advance_optimistically(3)</code>）。侦察兵回来后有 2 个被验证接受、1 个被拒——这时日程表修正为&quot;实际走了 2 步&quot;（<code>commit_processed_tokens(2)</code>）。</p>
+<p><code>num_tokens</code> 是<strong>乐观值</strong>（已写进 KV cache 的槽位），<code>previous_num_tokens</code> 是<strong>修正确认前的基值</strong>，<code>commit_processed_tokens</code> 计算差值。这套机制在 <code>LLMEngine.step()</code> 和 <code>Worker.execute_model_step</code> 的 <code>_correct_seqlens_qk</code> 里被反复调用，你不必现在吃透，只要记住一句：<strong>为了和 GPU 异步执行 overlap，<code>Sequence</code> 的 token 数必须允许&quot;先欠后补&quot;</strong>。</p>
+<p>另一个字段 <code>block_table</code> 是 <code>std::vector&lt;int&gt;</code>，存&quot;这块 KV 在物理 block 池里的编号&quot;。类比就是餐厅后厨的储物柜编号——6 号桌的菜放在 3、7、12 号柜子里，每个柜子装 <code>block_size</code> 个 token 的 KV。这条向量由第 5 章的 <a href="05_blockmanager.html">BlockManager</a> 分配和维护，<code>Sequence</code> 只负责<strong>记下</strong>。</p>
+<h2>五、第四格：调度状态是经理的便利贴</h2>
+<p><code>SequenceScheduleState</code>（<code>csrc/engine/sequence.hpp:196</code> 附近）：</p>
+<pre><code class="language-cpp">struct SequenceScheduleState {
+    SequenceStatus status{SequenceStatus::WAITING};
+    bool schedulable{false};
+    std::string branch_id{&quot;default&quot;};
+    int chunked_rest_len{0};
+    std::deque&lt;int&gt; chunk_checkpoints;
+    int total_inflight_tokens{0};
+    int last_inflight_tokens{0};
+};
+</code></pre>
+<p>逐字段：</p>
+<ul>
+<li><code>status</code>：第 3 节那个枚举，经理贴的第一张便利贴。</li>
+<li><code>schedulable</code>：<strong>能不能被排进这一步</strong>。比如多模态处理失败、prompt 超过 <code>max_model_len</code>、或者这桌在等 fork 的父请求算完——这些情况 <code>status</code> 还是 <code>WAITING</code>，但调度器必须跳过它。</li>
+<li><code>branch_id</code>：为什么叫 &quot;branch&quot;？因为 DeepInfer 支持<strong>草稿分叉</strong>——从同一个 prompt 分叉出多条候选，每条 <code>Sequence</code> 有不同的 <code>branch_id</code>。<code>default</code> 表示没有 fork。</li>
+<li><code>chunk_checkpoints</code>：chunked prefill 时人为切分的边界。第 4 章会讲。</li>
+<li><code>total_inflight_tokens</code> / <code>last_inflight_tokens</code>：ZOS（zero-overhead-scheduling）下正在飞、还没落地的 token 数。<code>get_num_blocks()</code> 直接把 <code>total_inflight_tokens</code> 加进去：</li>
+</ul>
+<pre><code class="language-cpp">int get_num_blocks() const {
+    return (get_len() + schedule.total_inflight_tokens + get_nextn_len()
+            + cache.block_size - 1) / cache.block_size;
+}
+</code></pre>
+<p>这一段是<strong>本章最需要停一下的地方</strong>。&quot;已经生成 L 个 token 的请求需要多少块&quot;这个问题的答案不是 <code>ceil(L / block_size)</code>，而是 <code>ceil((L + inflight + nextn) / block_size)</code>。原因和第 4 节一样：GPU 在跑的时候 CPU 已经要为&quot;下一步可能需要的块&quot;做准备，否则就会在 <code>step()</code> 里卡一个 GPU 同步。</p>
+<h2>六、第五格：MTP 状态——投机采样的账本</h2>
+<p><code>MtpState</code>（<code>csrc/engine/sequence.hpp:107</code> 附近）只对开了 <code>DEEPINFER_USE_NEXTN_DECODE</code> 的部署有意义，但字段值得扫一眼：</p>
+<pre><code class="language-cpp">struct MtpState {
+    std::optional&lt;std::vector&lt;int64_t&gt;&gt; golden_tokens;
+    int last_output_token{-1};
+    std::vector&lt;int&gt; accepted_tokens;
+    std::vector&lt;int&gt; draft_tokens;
+    std::vector&lt;float&gt; accept_rates;
+    std::vector&lt;float&gt; prev_accept_rates;
+    std::vector&lt;float&gt; confidence_raw;
+    std::vector&lt;float&gt; prev_confidence_raw;
+    int info_slot{0};
+    bool has_draft_info{false};
+    int process_cnt{0};
+    int schedule_cnt{0};
+};
+</code></pre>
+<p>这里有 4 个&quot;上一轮/上上轮&quot;字段。原因是<strong>采样的 verification 要跨步进行</strong>：第 N 步模型 forward 出 logits → GPU 上验证第 N-1 步的 draft → 采样出第 N 步 token → 再为第 N+1 步产生下一批 draft。<code>Sequence</code> 必须同时记住<strong>本步</strong>和<strong>上步</strong>的 draft 信息，才能在 <code>total_inflight_tokens</code> 里正确计入下一步开销。</p>
+<p><code>info_slot</code> 是 MTP info pool（<code>get_nextn_pad_token_ids</code> 附近）里的槽号——slot 0 是 padding 占位，真实请求从 1 开始。第 6 章的 <a href="06_worker.html">Worker</a> 会讲这个池怎么在 GPU 上被消费。</p>
+<h2>七、第六格：<code>reset_for_recompute</code>——抢占时的&quot;撤销&quot;</h2>
+<p>把两个 reset 拼起来看：</p>
+<pre><code class="language-cpp">// KvCacheState::reset_for_recompute
+previous_num_tokens = 0;
+num_tokens = 0;
+swa_valid_start = 0;
+
+// MtpState::reset_for_recompute
+draft_tokens.clear();
+accept_rates.clear();
+prev_accept_rates.clear();
+confidence_raw.clear();
+has_draft_info = false;
+process_cnt = 0;
+schedule_cnt = 0;
+</code></pre>
+<p><code>Sequence::reset_for_recompute</code>（<code>csrc/engine/sequence.hpp:265</code> 附近）把它们一起调用。语义是：<strong>&quot;这条请求被抢占过，等会儿重新计算 prefill，所有对过去 KV cache 的乐观假设全撤销&quot;</strong>。</p>
+<p>注意它<strong>没有</strong>清 <code>accepted_tokens</code>。代码注释直白地写：</p>
+<blockquote>
+<p>保留 accepted_tokens（重算后更新 SO matcher 仍要用）</p>
+</blockquote>
+<p>结构化输出的自动机已经吃过这些 token，重算的时候不能让它吃重。这是一个非常具体的 trade-off：<strong>cache 可以被丢弃重算，但外部协议的内部状态不能重放</strong>。类似的坑在 <code>StructuredOutputState</code> 里也有体现——matcher 状态没有 reset，因为下游的 grammar 编译器不能重放。</p>
+<h2>八、<code>SequenceMetadata</code>：每步从 Sequence 剪下来的快照</h2>
+<p><code>Sequence</code> 是一个<strong>长期存在</strong>的对象，从 <code>add_request</code> 到 <code>finish</code> 一直活着。但 GPU 上跑的那一步只需要<strong>当前这一步的输入</strong>。于是 DeepInfer 引入了 <code>SequenceMetadata</code>（<code>csrc/engine/sequence.hpp:332</code> 附近），它是一个<strong>短命对象</strong>：每一步调度时创建，填完 <code>seqlen_q</code>、<code>block_table</code>、<code>sampling</code>、<code>so_matcher</code> 等快照，扔给 <a href="06_worker.html">Worker</a> 执行，执行完归还到 <code>SequenceMetadataPool</code>（对象池）。</p>
+<pre><code class="language-cpp">struct SequenceMetadata : public deepinfer::EnableObjectPool {
+    const std::string &amp;request_id;
+    int64_t seq_id;
+    bool is_prompt;
+    SequenceData *seq_data;
+    const std::vector&lt;int&gt; &amp;block_table;
+    py::object sampling_params;
+    SamplingScalars sampling;
+    int seqlen_q;
+    int seqlen_k;
+    ...
+};
+</code></pre>
+<p>注意两个下划线级的字段修饰：<code>const std::string &amp;</code> 和 <code>SequenceData *</code>。<strong><code>SequenceMetadata</code> 不拥有数据，它只是借</strong>——所以创建和销毁成本接近于零。这也是为什么它能被做成 object pool，避免每步分配 512 字节。</p>
+<p><code>is_prompt</code> 标志着&quot;这一步是 prefill 还是 decode&quot;。同一个 <code>Sequence</code> 在不同步会被创建成两个不同的 <code>SequenceMetadata</code>：第一步 <code>is_prompt=True</code>（全长 prompt 一起算），从第二步开始 <code>is_prompt=False</code>（每次只算 1 + nextn 个新 token）。这个&quot;一变二&quot;是调度器和 worker 之间最核心的契约。</p>
+<h2>九、整条生命周期</h2>
+<p>用一张时序图收束一下：</p>
+<pre class="mermaid">sequenceDiagram
+    participant L as LLM
+    participant E as LLMEngine
+    participant S as Sequence
+    participant C as Scheduler
+    participant W as Worker
+
+    L->>E: Submit prompt and sampling params
+    E->>S: Construct with prompt token ids
+    S->>S: Status becomes WAITING
+    E->>C: Enqueue into waiting queue
+    C->>S: Schedule prefill chunk
+    S->>S: Status becomes RUNNING
+    C->>W: Execute one step with metadata
+    W->>S: Append sampled token
+    W->>S: Commit optimistic token count
+    S->>S: Check stop or length cap
+    alt not finished
+        S->>C: Stay in running queue
+    else finished
+        S->>S: Status becomes FINISHED STOPPED
+        S->>E: Emit final RequestOutput
+        E->>L: Return generated text
+    end
+</pre>
+<p>一条 <code>Sequence</code> 从 <code>WAITING</code> 出生，经历 <code>RUNNING</code> 的多轮推演，可能中途被 <code>SWAPPED</code> / <code>PREEMPTED</code>，最终落在 8 种 <code>FINISHED_*</code> 之一。整张表由 <code>Sequence</code> 一手持有，<code>Scheduler</code> 通过 <code>status</code> 字段做下一步决策，<code>Worker</code> 通过 <code>SequenceMetadata</code> 拿输入，<a href="01_llm.html">LLM</a> 通过 <code>RequestOutput.finish_reason</code> 告知用户。</p>
+<h2>十、和邻居的关系</h2>
+<ul>
+<li><strong>下游</strong>：<a href="04_scheduler.html">Scheduler</a> 用 <code>status</code>、<code>schedulable</code>、<code>get_num_blocks()</code> 决定谁上谁下。第 4 章会讲完整的 prefill/decode 投票机制。</li>
+<li><strong>再下游</strong>：<a href="05_blockmanager.html">BlockManager</a> 真正分配 <code>block_table</code> 里的物理块。<code>Sequence</code> 只记账。</li>
+<li><strong>执行端</strong>：<a href="06_worker.html">Worker</a> 从 <code>SequenceMetadata</code> 拿到 <code>seqlen_q</code>、<code>block_table</code>、<code>sampling</code>，然后调度 kernel。</li>
+<li><strong>输出端</strong>：<code>RequestOutput</code>（<code>build_request_outputs</code>）把 <code>Sequence</code> 里的 token 转成 Python 对象。</li>
+</ul>
+<h2>设计取舍</h2>
+<p><strong>为什么 <code>Sequence</code> 是 C++ 而不是 Python？</strong></p>
+<p><code>Sequence</code> 每步都会被 scheduler 读写几十次，<code>add_request</code> 一进来就要 deep copy <code>sampling_params</code>。纯 Python 实现里，<code>token_ids</code> 是一个 list，append 要 realloc，<code>block_table</code> 是一个 list，scheduler 每次遍历都要 take GIL。C++ 结构体的 <code>std::vector&lt;int&gt;</code> 加 <code>py::object</code> 只给 Python 需要的那几个字段，其余全在 C++ 层——这是<strong>性能与可维护性的直接交换</strong>：所有 KV cache 与调度逻辑在 C++，Python 只负责入口（<a href="01_llm.html">LLM</a>）和 exit（<code>RequestOutput</code>）。代价是新加一个字段（比如后来加的 <code>chunk_checkpoints</code>）需要同时改 <code>sequence.hpp</code>、<code>pybind.cpp</code>、<code>deepinfer/sequence.py</code> 三处。</p>
+<p><strong>为什么 <code>SequenceMetadata</code> 单独存在，而不是&quot;直接用 <code>Sequence</code> + 一步的偏移&quot;？</strong></p>
+<p>早期 vLLM 的做法就是直接在 <code>Sequence</code> 上挂&quot;这一步的 seqlen_q&quot;。但那样会让&quot;同一个 <code>Sequence</code> 在两个线程里跑&quot;变成默认状态——driver 在跑 <code>schedule</code>，worker 在跑 <code>execute</code>，两者对同一份 <code>Sequence</code> 有不同的读需求。DeepInfer 的选择是<strong>复制出只读快照</strong>，<code>SequenceMetadata</code> 全是 <code>const &amp;</code> 或裸指针。代价是每步一次短命分配（被 object pool 摊平），收益是 <code>Sequence</code> 的读写只在 driver 线程里发生，不需要锁。</p>
+<p><strong>为什么 <code>block_table</code> 是 <code>std::vector&lt;int&gt;</code> 而不是固定大小的 <code>std::array</code>？</strong></p>
+<p><code>block_size</code> 是运行时配置（默认 16，可调），<code>max_model_len</code> 也是运行时配置（默认 4096，可调到 32768+）。<code>block_table</code> 的长度 = <code>num_blocks</code>，两者相乘会直接决定 <code>Sequence</code> 大小。如果用固定大小，32K 序列会浪费几十 KB 内存 × 上千并发请求。用 <code>std::vector</code> 允许 scheduler 在 <code>add_sequence</code> 时就 <code>reserve</code> 一个精确容量：</p>
+<pre><code class="language-cpp">// csrc/engine/scheduler.hpp:135 附近
+seq-&gt;cache.block_table.reserve(_block_table_capacity(*seq));
+</code></pre>
+<p><code>_block_table_capacity</code> 是 <code>(len + max_tokens) / block_size + 1</code>，加 1 是给 fork 或 chunked prefill 留的余量。<strong>高并发下这个 reserve 反而是内存热点</strong>：如果你的 <code>max_tokens</code> 是 4096、<code>block_size</code> 是 16，每个请求 reserve 256 个 int = 1KB；1000 并发就是 1MB 的纯块表开销。这是&quot;用一点浪费换掉扩容抛异常&quot;的默认取舍。</p>
+<p><strong><code>num_tokens</code> 三值机制在什么场景下会崩？</strong></p>
+<p><code>advance_optimistically</code> 假设 draft tokens 会被接受，如果连续被拒，<code>commit_processed_tokens</code> 会把 <code>num_tokens</code> 打回一个比 <code>advance_optimistically</code> 之前更小的值——这本身没问题。但如果<strong>在乐观值和修正值之间</strong>发生了抢占（<code>FINISHED_PREEMPTED</code>），<code>reset_for_recompute</code> 会把 <code>num_tokens</code> 和 <code>previous_num_tokens</code> 直接置 0，KV cache 里那部分数据被丢弃。这是正确行为——但有一个隐含代价：<strong>重算 prefill 的成本全部压在剩余批次上</strong>，第 4 章的抢占策略必须把这点算进代价函数。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：一个请求的 <code>Sequence</code> 里最核心的&quot;状态&quot;是哪几个字段？为什么不在 <code>Sequence</code> 里存 prompt 字符串？</strong></p>
+<p>骨架：① 回答 <code>status</code> + <code>cache.num_tokens</code> + <code>cache.block_table</code> 三件套，分别对应&quot;活没活着&quot;、&quot;生成了多少&quot;、&quot;占了哪几块 KV&quot;；② 补一句 <code>GenerationState.sampling</code> 是&quot;怎么做下一步&quot;，<code>SequenceScheduleState.branch_id</code> 是&quot;从哪个 prompt 分叉出来&quot;；③ 解释 prompt 字符串在 <code>add_request</code> 里就被 tokenize 成 <code>np.ndarray[np.int32]</code>，<code>Sequence</code> 只存 <code>token_ids</code>，字符串在 <a href="01_llm.html">LLM</a> 层已经没有存储价值；④ 边界：如果保留原始字符串，<code>reset_for_recompute</code> 时想重新 tokenize 也行，但会破坏&quot;prompt 只解析一次&quot;的隐含约定。</p>
+<p>常见错误：把 <code>Sequence</code> 描述成&quot;一个 list of tokens&quot;。它是个大杂烩，token 只是 <code>input.tokens</code> 的一部分；结构化输出的 matcher、MTP 的 draft、调度器的 <code>chunk_checkpoints</code> 都是它的字段。</p>
+<p><strong>Q2：<code>SequenceMetadata</code> 和 <code>Sequence</code> 是什么关系？为什么不是 1:1？</strong></p>
+<p>骨架：① 一句话——<code>SequenceMetadata</code> 是 <code>Sequence</code> 在&quot;这一步&quot;的只读快照，生命周期以 step 为单位，<code>Sequence</code> 以 request 为单位；② 说清为什么需要：GPU 异步执行时 driver 已经在为下一步调度，worker 还在跑上一步的 metadata，如果共享同一份 <code>Sequence</code>，<code>block_table</code> 会互相踩；③ 说出 object pool 机制：每步 alloc / release，避免频繁 malloc，在 <code>DeferredRelease</code>（<code>deepinfer/engine/llm_engine.py:75</code> 附近）里配合 GPU 事件延迟释放；④ 边界：<code>SequenceMetadata.sampling</code> 是 <code>SamplingScalars</code> 的拷贝，不是引用；<code>so_matcher</code> 是 <code>py::object</code>，必须 <code>py::none()</code> 或引用，不能拷贝；⑤ 数字：一条请求跑 N 步就创建 N 个 metadata，预热后 pool 里稳定只留一个 batch 的容量。</p>
+<p>常见错误：说&quot;<code>SequenceMetadata</code> 拷贝了 <code>Sequence</code> 的 <code>token_ids</code>&quot;。它只持指针（<code>SequenceData *seq_data</code>），<strong>不拷贝</strong>——<code>seq_data</code> 指回 <code>Sequence</code> 的 <code>input.tokens</code>。拷贝的只有标量（<code>seqlen_q</code>、<code>sampling</code> 等）。</p>
+<p><strong>Q3：<code>Sequence</code> 的 <code>status</code> 有 10 个值，为什么要区分 <code>FINISHED_IGNORED</code> 和 <code>FINISHED_ABORTED</code>？</strong></p>
+<p>骨架：① 一句话——reason 字符串是用户可见的，<code>IGNORED</code> 是&quot;请求本身不合法&quot;（prompt 超过 max_model_len，在 <code>add_request</code> 里就会判），<code>ABORTED</code> 是&quot;请求本身合法但被外部取消&quot;（客户端断开、显存不够主动放弃）；② 说清下游用法：<code>RequestOutput.finish_reason</code> 字符串直接给到用户，<code>&quot;prompt_length_exceeded&quot;</code> 和 <code>&quot;abort&quot;</code> 对调试的意义完全不同；③ 补一句 <code>FINISHED_PREEMPTED</code> 是第三种——&quot;合法、没被取消，但被调度器请出去&quot;。三者的用户体感分别是&quot;我的请求太大了&quot;、&quot;我的请求被取消&quot;、&quot;系统资源不够了&quot;；④ 边界：<code>is_finished</code> 用 <code>&gt;=</code> 判断，说明顺序敏感，新值必须加到末尾。</p>
+<p>常见错误：把 <code>FINISHED_PREEMPTED</code> 和 <code>FINISHED_ABORTED</code> 混为一谈。前者是被动的（KV cache 不够），后者是主动的（客户端/上层放弃）。返回的 reason 字符串不同，重试策略也应该不同。</p>
+<p><strong>Q4：MTP 的 <code>previous_num_tokens</code> 和 <code>num_tokens</code> 三值机制，会不会在抢占时留下不一致？</strong></p>
+<p>骨架：① 一句话——在 <code>reset_for_recompute</code> 里两者<strong>同时</strong>被置 0，KV cache 的物理块走 <code>free_seq_nolock</code> 单独释放，所以数字层面一致；② 说清&quot;不一致&quot;只可能出现在 metadata 层：一个正在飞的 step 可能拿着旧的 <code>SequenceMetadata</code>，其中 <code>block_table</code> 已被释放，所以 metadata 生命周期必须被 <code>DeferredRelease</code>（<code>deepinfer/engine/llm_engine.py:75</code>）的 <code>clone_done_evt</code> 保护到 GPU 读完；③ 补一句 <code>swa_valid_start</code> 也一起被清零——SWA 窗口重新从 0 开始算；④ 边界：<code>accepted_tokens</code> 故意不清，留给 SO matcher 复用。</p>
+<p>常见错误：说&quot;抢占时会把 <code>draft_tokens</code> 也清掉所以不用管&quot;。实际上 <code>reset_for_recompute</code> 只是清了 MTP 的<strong>统计字段</strong>，<code>last_output_token</code> 保留着；如果不清，下一步 draft 会基于错误的历史起点预测。</p>
+<nav class="bottom"><span><a href="02_llmengine.html">← LLMEngine</a></span><span><a href="04_scheduler.html">Scheduler →</a></span></nav>
+</body>
+</html>

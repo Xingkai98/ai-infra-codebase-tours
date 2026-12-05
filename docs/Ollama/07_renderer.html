@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Renderer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: Renderer</h1>
+<p>你写了一个聊天界面，<code>POST /api/chat</code> 请求体是这样的：</p>
+<pre><code class="language-json">{&quot;messages&quot;: [
+  {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;你好&quot;},
+  {&quot;role&quot;: &quot;assistant&quot;, &quot;content&quot;: &quot;你好，有什么可以帮你？&quot;},
+  {&quot;role&quot;: &quot;user&quot;, &quot;content&quot;: &quot;刚才我说了几个字？&quot;}
+]}
+</code></pre>
+<p>第一轮它答得很正常。第二轮它答非所问，好像根本没看见前两句。换个模型，同样的请求体，又对了。</p>
+<p>原因通常不在模型，而在<strong>它看到的字符串</strong>。LLM 读不懂 JSON，它读的是一段经过训练的、字节级固定模式：Qwen 系列期望看到 <code>&lt;|im_start|&gt;user\n...&lt;|im_end|&gt;</code> 这样的分节，Llama 3 期望 <code>&lt;|start_header_id|&gt;user&lt;|end_header_id|&gt;</code>，Gemma 又换一种。你发出的 JSON 其实只到达了服务器，从服务器到模型还有一段翻译要走。这一段翻译就是 <code>Renderer</code>。</p>
+<p>这一章讲它怎么把 <code>api.Message</code> 对话、工具清单和 <code>think</code> 设置改写成模型认识的提示词字符串；下一章的 <a href="08_parser.html">Parser</a> 讲反方向。</p>
+<hr />
+<h2>7.1 一端是结构，一端是字面</h2>
+<p>给模型的东西不止是「上一句说了什么」。翻回 <a href="03_chatrequest.html">ChatRequest</a> 会看到，一条 chat 请求至少夹着四类语义：</p>
+<ul>
+<li><code>Messages []Message</code>：历史，包含 <code>Role</code>、<code>Content</code>、<code>Thinking</code>、<code>ToolCalls</code>、<code>Images</code>；</li>
+<li><code>Tools []Tool</code>：这次允许模型调用的函数列表；</li>
+<li>每个 <code>Message</code> 里可能的 <code>ToolCalls</code> 和 <code>ToolCallID</code>：之前的工具调用与返回；</li>
+<li><code>Think *ThinkValue</code>：是否思考、思考多深。</li>
+</ul>
+<p>这些字段在源码里是明确存在的：<code>Messages</code> 在 <code>api/types.go:147</code>，<code>Tools</code> 在 <code>api/types.go:160</code>，<code>Think</code> 在 <code>api/types.go:167</code>；而 <code>Message</code> 本体在 <code>api/types.go:205</code>，其中 <code>Thinking</code> 在 <code>api/types.go:210</code>，<code>ToolCalls</code> 在 <code>api/types.go:212</code>，<code>ToolCallID</code> 在 <code>api/types.go:214</code>。</p>
+<p>这些在 Go 侧都是结构体字段。模型读到的是<strong>字节</strong>。中间就要有人按一套约定把结构体逐字铺开——不是序列化，而是<strong>排版</strong>。排版错了，模型看到的分节不对，就会把历史当成新的系统指令，或者把工具定义当成聊天内容。</p>
+<p><code>Renderer</code> 的接口就三行（<code>model/renderers/renderer.go:10</code>）：</p>
+<pre><code class="language-go">type Renderer interface {
+	Thinking() *model.Thinking
+	Render(messages []api.Message, tools []api.Tool, think *api.ThinkValue) (string, error)
+	LeadingBOS() string
+}
+</code></pre>
+<p>三个方法，各做一件很具体的事：</p>
+<ul>
+<li><strong><code>Render</code></strong>：核心。吃一整段历史、工具清单和 think 设置，吐一串可以直接送进 tokenizer 的字符串（<code>model/renderers/renderer.go:12</code>）。</li>
+<li><strong><code>Thinking()</code></strong>：告诉调用方这个模型家族接受哪些 <code>think</code> 值（<code>model/renderers/renderer.go:11</code>）。比如原文提到 <code>qwen3.8</code> 的档位列表来自 <code>Thinking()</code>，但具体 <code>Values</code> 清单不在给定片段中，标「待核」；可核实的是，<code>server/model_thinking.go:70</code> 会通过 <code>resolveRendererName</code> 找到渲染器，并在 <code>server/model_thinking.go:84</code> 对 <code>qwen3.8</code> 把默认档位调成 <code>&quot;medium&quot;</code>（<code>server/model_thinking.go:85</code>）。有了它，服务器就能在<strong>渲染前</strong>拒绝一个不合法的 <code>think: &quot;turbo&quot;</code>，省下一次无用的模型调用。</li>
+<li><strong><code>LeadingBOS()</code></strong>：返回字符串开头的 BOS token，没有就返回空串（<code>model/renderers/renderer.go:13</code>）。有些模型 tokenizer 会自动加，有些需要渲染器显式写，这里必须给一个统一答案。</li>
+</ul>
+<p>注意 <code>Render</code> 的返回值是 <code>(string, error)</code>——它会拒绝。原文提到 <code>Qwen35Renderer.validateMessages</code> 在 qwen3.8 变体里硬性要求：历史里必须存在一条「不像工具回执」的 user 消息，否则返回错误。<strong>待核：给定源码片段未包含 qwen35.go 这一段实现。</strong> 但这个职责划分是合理的：这不是模型层能做的校验，属于渲染器的职责——只有它最清楚这套排版需要什么前置条件。</p>
+<hr />
+<h2>7.2 名字从哪来</h2>
+<p><code>Server</code> 拿到 chat 请求后，先经过 <a href="06_model.html">Model</a> 把模型名解析成一份配置，里面有 <code>Config.Renderer</code>——一个字符串。这个名字是在 <code>ollama create</code> 时写进配置的：<code>server/create.go:89</code> 会把请求里的 <code>R.Renderer</code> 写入 <code>config.Renderer</code>，<code>server/images.go:687</code> 也会在 <code>Model.String()</code> 里把 <code>m.Config.Renderer</code> 输出成 <code>renderer</code> 指令。原文说它还可能是服务器按模型元数据自动选出来的；自动选择的具体规则不在给定片段中，标「待核」。</p>
+<p>拿到名字后，走同文的 <code>rendererForName</code>（<code>model/renderers/renderer.go:57</code>）：</p>
+<pre><code class="language-go">func rendererForName(name string) Renderer {
+	if constructor, ok := registry.renderers[name]; ok {
+		return constructor()
+	}
+	switch name {
+	case &quot;qwen3.5&quot;, &quot;tev1&quot;:
+		renderer := &amp;Qwen35Renderer{isThinking: true, emitEmptyThinkOnNoThink: true, useImgTags: RenderImgTags}
+		return renderer
+	case &quot;qwen3.8&quot;, &quot;d3&quot;:
+		return newQwen38Renderer()
+	...
+	default:
+		return nil
+	}
+}
+</code></pre>
+<p>两条路：先在 <code>registry.renderers</code> 这张 map 里查（<code>model/renderers/renderer.go:58</code>），查不到再落到一个又长又直白的 switch（<code>model/renderers/renderer.go:61</code>）。前者给扩展和测试用（<code>Register</code> + <code>RendererConstructor</code>，见 <code>model/renderers/renderer.go:28</code> 和 <code>model/renderers/renderer.go:36</code>），后者是内置的一长串模型家族清单。比如 <code>qwen3.5</code>/<code>tev1</code> 在 <code>model/renderers/renderer.go:75</code>，<code>qwen3.8</code>/<code>d3</code> 在 <code>model/renderers/renderer.go:80</code>。返回 <code>nil</code> 不是错误——说明这个名字不想走自定义渲染器（<code>model/renderers/renderer.go:143</code>），交给别的路径：Go <code>TEMPLATE</code>（<code>OLLAMA_GO_TEMPLATE</code> 控制，见 <code>envconfig/config.go:GoTemplate</code>，该文件与行号不在给定片段中，标「待核」）或者 GGUF 自带的 <code>tokenizer.chat_template</code>。</p>
+<p>如果调用方已经拿到名字并要直接渲染，会走 <code>RenderWithRenderer</code>：它先 <code>rendererForName</code>，为 <code>nil</code> 就返回 <code>unknown renderer</code> 错误（<code>model/renderers/renderer.go:40</code>、<code>model/renderers/renderer.go:43</code>）。</p>
+<p>这几条路怎么选的「判决书」在 <code>server/images.go:383</code> 的 <code>selectedTemplateSource</code>：</p>
+<pre><code class="language-go">switch {
+case m.Config.Renderer != &quot;&quot; &amp;&amp; m.Config.Parser != &quot;&quot;:
+	return &quot;renderer_parser&quot;
+case m.Config.Renderer != &quot;&quot;:
+	return &quot;renderer&quot;
+case m.Config.Parser != &quot;&quot;:
+	return &quot;parser&quot;
+case usesHarmony:
+	return &quot;harmony&quot;
+case shouldUseGoTemplate(m):
+	return &quot;go_template&quot;
+case m.HasChatTemplate:
+	return &quot;gguf_chat_template&quot;
+default:
+	return &quot;none&quot;
+}
+</code></pre>
+<p>对应源码行是 <code>server/images.go:385</code>、<code>server/images.go:387</code>、<code>server/images.go:389</code>、<code>server/images.go:391</code>、<code>server/images.go:393</code>、<code>server/images.go:395</code>、<code>server/images.go:398</code>。</p>
+<p>一句话：<strong>渲染器不是唯一解，是首选解</strong>。走哪条路，取决于模型配置、有没有 GGUF chat_template、有没有 Go 模板、以及 <code>OLLAMA_GO_TEMPLATE</code> 的默认值。这个版本里 <code>renderer_parser</code> 的优先级最高，因为 Ollama 自己写了渲/解一对的模型家族，把它交给 llama-server 的 Jinja 模板容易在工具多轮、think 分节这些地方出错（下一章还会再碰这个话题）。</p>
+<hr />
+<h2>7.3 一次真实的翻译</h2>
+<p>光看接口体会不到排版有多琐碎。原文拿 <code>Qwen35Renderer</code> 当活标本，看它怎么把一条 <code>api.Message</code> 变成 ChatML。</p>
+<p><strong>待核说明：给定源码片段不包含 <code>qwen35.go</code> 的内部实现，因此 7.3.1 到 7.3.5 中关于 <code>Qwen35Renderer</code> 的具体代码与分节细节保留原文，并统一标注「待核」。可核实的接线是：<code>server/prompt.go:146</code> 的 <code>renderPrompt</code> 在 <code>m.Config.Renderer != &quot;&quot;</code> 时调用 <code>renderers.RenderWithRenderer</code>（<code>server/prompt.go:147</code>、<code>server/prompt.go:149</code>）。</strong></p>
+<p>它先算三件事：<code>isThinking</code> 是请求里的 <code>think</code> 覆盖渲染器默认值；如果有 <code>think</code> 就校验它合不合法；<code>reasoningInstructions</code> 是 qwen3.8 特有的推理档位提示（原文提到 <code>qwen38ReasoningInstructions</code>，待核）。</p>
+<h3>7.3.1 system 与工具清单（待核）</h3>
+<p>当历史第一条是 <code>system</code> 且带了 tools 时，它把两者合并到一个 system 轮：</p>
+<pre><code class="language-go">if len(tools) &gt; 0 {
+	sb.WriteString(imStartTag + &quot;system\n&quot;)
+	sb.WriteString(&quot;# Tools\n\nYou have access to the following functions:\n\n&lt;tools&gt;&quot;)
+	for _, tool := range tools {
+		b, _ := marshalWithSpaces(tool)
+		sb.Write(b)
+	}
+	sb.WriteString(qwen35ToolPostamble) // 一段固定的调用格式说明
+	...
+	sb.WriteString(imEndTag + &quot;\n&quot;)
+}
+</code></pre>
+<p>这里有两个值得注意的排版决定：</p>
+<ul>
+<li><strong>工具不是作为一段 JSON 塞进 prompt</strong>，而是逐条序列化进 <code>&lt;tools&gt;...&lt;/tools&gt;</code> 块，并在其后追加 <code>qwen35ToolPostamble</code>——一段冗长的「调用必须包在 <code>&lt;tool_call&gt;</code> 里、必须写 <code>&lt;function=name&gt;</code>、不能带后缀」的协议说明。模型需要这段说明，不是因为服务器喜欢啰嗦，而是因为它跟下一章的 Parser 有<strong>协议</strong>：parser 认 <code>&lt;/tool_call&gt;</code> 结尾，渲染器就负责把规则说清楚。<strong>待核：给定片段未包含 Qwen35 的 postamble 实现。</strong></li>
+<li><strong><code>imStartTag</code>/<code>imEndTag</code></strong> 就是 ChatML 的 <code>&lt;|im_start|&gt;</code> 和 <code>&lt;|im_end|&gt;</code>。如果你好奇常量值，可以搜这两个名字；这里只说结论：模型训练时看过这两个 token，任何别的分隔符都会让它失忆。<strong>待核：常量定义不在给定片段中。</strong></li>
+</ul>
+<h3>7.3.2 用户轮、工具回执轮（待核）</h3>
+<p>循环里对 <code>user</code> 和「非首条 system」的处理很简洁：</p>
+<pre><code class="language-go">if message.Role == &quot;user&quot; || (message.Role == &quot;system&quot; &amp;&amp; i != 0) {
+	sb.WriteString(imStartTag + message.Role + &quot;\n&quot; + content + imEndTag + &quot;\n&quot;)
+}
+</code></pre>
+<p><code>tool</code> 轮到得稍微绕一点——它连续出现时会被合并成一个 user 轮：</p>
+<pre><code class="language-go">} else if message.Role == &quot;tool&quot; {
+	if i == 0 || messages[i-1].Role != &quot;tool&quot; {
+		sb.WriteString(imStartTag + &quot;user&quot;)
+	}
+	sb.WriteString(&quot;\n&lt;tool_response&gt;\n&quot; + content + &quot;\n&lt;/tool_response&gt;&quot;)
+	if i == len(messages)-1 || messages[i+1].Role != &quot;tool&quot; {
+		sb.WriteString(imEndTag + &quot;\n&quot;)
+	}
+}
+</code></pre>
+<p>为什么合并？因为在一轮里模型可能并行调用多个工具，返回时是好几条 <code>role: &quot;tool&quot;</code> 的消息。模型训练时的格式是<strong>一个 user 轮里多个 <code>&lt;tool_response&gt;</code> 块</strong>，不是多个 user 轮。渲染器必须把语义上的「一批工具回执」压成字面意义上的「一个 user 轮」。<strong>待核：以上 Qwen35 合并逻辑不在给定片段中。</strong></p>
+<h3>7.3.3 assistant 轮的 think（待核）</h3>
+<p>这是全篇最绕的地方。assistant 历史里可能有 <code>Thinking</code> 字段（上一轮模型思考的原文），也可能没有；可能 <code>content</code> 里已经混着 <code>&lt;think&gt;...&lt;/think&gt;</code> 标签，也可能没有。渲染器得决定往哪儿找：</p>
+<pre><code class="language-go">contentReasoning, content := splitQwen35ReasoningContent(
+	content, message.Thinking, renderAssistantThinkBlock, variant != qwen35Renderer38)
+</code></pre>
+<p><code>splitQwen35ReasoningContent</code> 的逻辑：如果 <code>message.Thinking</code> 非空且这一轮「开 thinking」，直接用它作为推理内容、<code>content</code> 原样保留；否则内容里出现 <code>&lt;/think&gt;</code> 时按标签切开，切下来的部分当推理。这就能解释为什么 <a href="03_chatrequest.html">ChatRequest</a> 的 <code>Message</code> 既有 <code>Thinking</code> 字段又要容忍内容里带标签——不同来源（客户端回传 vs 模型原始输出）走的通道不一样。<code>Message.Thinking</code> 字段本身可在 <code>api/types.go:210</code> 核实。</p>
+<p>拿到 <code>contentReasoning</code> 之后，写出来只有两种形态：</p>
+<pre><code class="language-go">if renderAssistantThinkBlock {
+	sb.WriteString(imStartTag + message.Role + &quot;\n&lt;think&gt;\n&quot; + contentReasoning + &quot;\n&lt;/think&gt;\n\n&quot; + content)
+} else {
+	sb.WriteString(imStartTag + message.Role + &quot;\n&quot; + content)
+}
+</code></pre>
+<p><code>renderAssistantThinkBlock</code> 由 <code>alwaysRenderAssistantThinkBlock || (isThinking &amp;&amp; i &gt; lastQueryIndex)</code> 决定：qwen3.8 永远开一个 <code>&lt;think&gt;</code> 块（哪怕是空的），旧变体只在「最后一问之后」开——因为<strong>只有最近一轮的思考才值得重放</strong>，再早的历史开了也只是浪费 context。<strong>待核：以上 Qwen35 条件判断不在给定片段中。</strong></p>
+<h3>7.3.4 工具调用字面（部分可核实）</h3>
+<p>assistant 轮里的 <code>ToolCalls</code> 按 Qwen 的 XML 风格铺开：</p>
+<pre><code>&lt;tool_call&gt;
+&lt;function=get_current_temperature&gt;
+&lt;parameter=location&gt;
+San Francisco
+&lt;/parameter&gt;
+&lt;parameter=unit&gt;
+celsius
+&lt;/parameter&gt;
+&lt;/function&gt;
+&lt;/tool_call&gt;
+</code></pre>
+<p><code>for</code> 遍历 <code>toolCall.Function.Arguments.All()</code> 时用的是<strong>插入顺序</strong>。这一点可以从 API 类型核实：<code>ToolCallFunctionArguments</code> 的注释明确说它按插入顺序保存（<code>api/types.go:240</code>），<code>All()</code> 也明确按插入顺序迭代（<code>api/types.go:277</code>），<code>Set</code> 同样保持插入顺序（<code>api/types.go:258</code>）。为什么在意顺序？模型自己对参数顺序敏感，训练数据里出现的顺序就是它期望的顺序；<code>map</code> 遍历顺序是会变的，所以 API 层专门用有序映射而不是 <code>map[string]any</code>。</p>
+<h3>7.3.5 prefill（待核）</h3>
+<p>最后一步很像写作文时先写「答：」。历史都渲染完之后，循环还会补一段：</p>
+<pre><code class="language-go">if lastMessage &amp;&amp; !prefill {
+	sb.WriteString(imStartTag + &quot;assistant\n&quot;)
+	if isThinking {
+		sb.WriteString(&quot;&lt;think&gt;\n&quot;)
+	}
+}
+</code></pre>
+<p>这段的意义是：<strong>把模型的起手式先写出来</strong>。模型读到 <code>&lt;|im_start|&gt;assistant\n&lt;think&gt;\n</code> 就知道「接下来该我说话了，而且先进入思考」。这也是为什么 prefill 只在「最后一条不是 assistant」时才写：如果最后一条就是 assistant（用户在做 assistant prefix 续写），那本来就轮不到服务器加起手式。<strong>待核：以上 Qwen35 prefill 逻辑不在给定片段中。</strong></p>
+<p>把同一段历史拼起来，效果大概是（待核）：</p>
+<pre><code>&lt;|im_start|&gt;system
+You are a helpful assistant.&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+今天北京天气怎么样？&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+&lt;think&gt;
+需要调用天气工具。
+&lt;/think&gt;
+
+&lt;tool_call&gt;
+&lt;function=get_weather&gt;
+&lt;parameter=city&gt;
+Beijing
+&lt;/parameter&gt;
+&lt;/function&gt;
+&lt;/tool_call&gt;&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+&lt;tool_response&gt;
+{&quot;temp&quot;: 22, &quot;condition&quot;: &quot;晴&quot;}
+&lt;/tool_response&gt;&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+&lt;think&gt;
+</code></pre>
+<p>到这里，一个「工具多轮 + 显式思考」的对话被原样改写成模型能读懂的字节流。<code>Render</code> 的职责到此为止，接下来 tokenizer 和 llama-server 接手。</p>
+<hr />
+<h2>7.4 一张图串起来</h2>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant S as Server
+    participant R as Renderer
+    participant L as LLM
+
+    C->>S: Send chat history and tool list
+    S->>R: Ask renderer for prompt string
+    R-->>S: Return prompt with model tokens
+    S->>L: Tokenize and run inference
+    L-->>S: Stream generated tokens
+    S-->>C: Stream chat response
+</pre>
+<p>图里没画 Model，但如果把 <code>Model</code> 塞进来，它做的事就是「根据 <code>Config.Renderer</code> 找一个具体渲染器」。逻辑顺序是：请求到达 → 请求体里 <code>model</code> 字段解析成 <code>Model</code>（<a href="06_model.html">第 6 章</a>）→ <code>Config.Renderer</code> 决定 <code>rendererForName</code> 返回什么（<code>model/renderers/renderer.go:57</code>）→ 具体渲染器吐 prompt（<code>server/prompt.go:146</code>、<code>server/prompt.go:149</code>）→ tokenizer → 推理。调试时如果只想看 prompt，不走推理，可以打开 <code>DebugRenderOnly</code>（<code>api/types.go:177</code>；generate 侧在 <code>api/types.go:125</code>），<code>server/routes.go:716</code> 会直接返回渲染结果。</p>
+<hr />
+<h2>7.5 一份渲染器清单</h2>
+<p>不是所有渲染器长得都一样，但该做的事基本固定。检查任何一个 renderer 时，按这份清单过一遍：</p>
+<ol>
+<li><strong>system 消息</strong>：模型只认一条还是多条？原文说 qwen3.8 强制只有一条，<code>normalizeQwen38Messages</code> 会合并；<strong>待核：给定片段未包含该实现。</strong> 合并时是否保留原顺序？</li>
+<li><strong>工具定义</strong>：有没有固定的调用格式说明块？工具 JSON 是压缩还是带空格？原文提到的 <code>marshalWithSpaces</code> 等细节<strong>待核</strong>，因为不在给定片段中。</li>
+<li><strong>assistant 的 think</strong>：<code>Thinking</code> 字段在 <code>api/types.go:210</code>，<code>&lt;think&gt;</code> 标签两条来源都要覆盖吗？旧历史要不要重放思考？Qwen35 的具体规则<strong>待核</strong>。</li>
+<li><strong>工具调用与回执</strong>：<code>ToolCalls</code> 在 <code>api/types.go:212</code>，<code>ToolCallID</code> 在 <code>api/types.go:214</code>。多工具并行时，回执合并成一轮还是多轮？<code>ToolCallID</code> 有没有地方需要出现？Qwen35 的合并规则<strong>待核</strong>。</li>
+<li><strong>图片</strong>：放在 <code>&lt;|vision_start|&gt;&lt;|image_pad|&gt;&lt;|vision_end|&gt;</code> 这种内联位置，还是 <code>&lt;img&gt;</code> 标签？这是 <code>RenderImgTags</code> 那个全局开关在管的事（<code>model/renderers/renderer.go:26</code>）。<code>server/prompt.go:105</code> 的 <code>imageTaggedMessages</code> 也参与图片标记；当 <code>m.Config.Renderer != &quot;&quot;</code> 时它会跳过旧的 <code>[img-n]</code> 注入（<code>server/prompt.go:121</code>），只有在没有 renderer 时才走 <code>prefix + prompt</code> 的兼容路径（<code>server/prompt.go:135</code>）。</li>
+<li><strong>prefill</strong>：最后一条是 user 时，要不要补 assistant 起手式？<code>think</code> 为 true 时前缀有没有 <code>&lt;think&gt;</code>？<strong>待核：Qwen35 prefill 细节不在给定片段中。</strong></li>
+<li><strong>错误</strong>：空历史、hist 里没有 user、system 带 image，这些算不算渲染失败？<code>Render</code> 本身返回 <code>(string, error)</code>（<code>model/renderers/renderer.go:12</code>），所以渲染器可以拒绝。原文提到的 <code>validateMessages</code> 是每个有强前置条件的渲染器都该有的东西——<strong>待核：给定片段未包含该实现。</strong></li>
+<li><strong>LeadingBOS</strong>：有些 tokenizer 自动加 BOS，有些要显式写。接口在 <code>model/renderers/renderer.go:13</code>，辅助函数 <code>LeadingBOSForRenderer</code> 在 <code>model/renderers/renderer.go:48</code>。这里返回空串表示「我不加，交给 tokenizer」，语义上和「我不需要」不一样。</li>
+</ol>
+<p>一个渲染器完整实现这八条，常常要 200 到 400 行。原文说 <code>Qwen35Renderer</code> 接近 400 行——<strong>待核：行数统计不在给定片段中。</strong> 审阅它的复杂度时，不要说「它凭什么这么长」，要说「它凭什么敢更短」。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么不用一套放之四海而皆准的字符串模板？</strong></p>
+<p>理想主义者会说：一个 Jinja 模板就能覆盖所有模型。现实是：</p>
+<ul>
+<li>模型家族之间模板差异是<strong>语义级</strong>的。有的要求 system 只能一条，有的允许多条；有的工具调用必须是 XML，有的是 JSON，有的混着 BBCode；有的把 think 放在 <code>&lt;think&gt;</code> 里，有的放在特殊 token 之间。</li>
+<li>模板语言写条件分支（「只有最近一轮的 assistant 才重放思考」）需要记住多少条历史——Jinja 能表达，但调试成本极高，一个空格错位整条 prompt 就崩了。</li>
+<li>用 Go 写渲染器：能跑单元测试、能在 <code>Render</code> 里 return error（<code>model/renderers/renderer.go:12</code>）、能按模型家族拆分文件，让每个家族有独立的演化节奏。代价是 model 家族一多，代码量线性上升，跟上游 HF 模板也更容易 drift。</li>
+</ul>
+<p><strong>为什么还留 GGUF chat_template 和 Go template 两条路？</strong></p>
+<p>因为生态里模型源源不断，Ollama 不可能给每个新模型手写渲染器。这两条路是「自动识别 + 通用执行」的兜底：GGUF 里自带的 <code>tokenizer.chat_template</code> 常能覆盖 80% 的新模型；Go template 更老，但是个稳定的第三方扩展点。<code>selectedTemplateSource()</code> 的 switch 顺序解释了它们和 renderer 的关系——<code>renderer_parser</code> 优先（<code>server/images.go:385</code>），然后 <code>renderer</code>（<code>server/images.go:387</code>），再往后才是 harmony、go_template、gguf_chat_template（<code>server/images.go:391</code>、<code>server/images.go:393</code>、<code>server/images.go:395</code>）。<strong>renderer 是优先解，其他是兜底</strong>。真的出现工具多轮或 think 分节错乱，Ollama 团队通常会为那个家族写一个新渲染器。判断模板是否能支持工具往返，源码里还有 <code>chatTemplateHasToolRoundTrip</code>（<code>server/images.go:261</code>）和 <code>chatTemplateHasToolCallIDs</code>（<code>server/images.go:283</code>）这类检测函数。</p>
+<p><strong>代价：</strong></p>
+<ul>
+<li><code>RenderImgTags</code> 是个 <strong>global flag</strong>（<code>model/renderers/renderer.go:26</code>）。<code>server</code> 包在 <code>init</code> 时置 true（<code>server/routes.go:130</code>），其他上下文保持 false。这带来一个隐患：同一进程内不同请求没法用不同取值。真实场景里这个问题不大（一个 server 进程只一个用途），但单测要小心 reset。这算是「简化选项扩散」的一次妥协。</li>
+<li>新字段扩散慢。想象几年后 <code>api.Message</code> 增加一个新字段（比如 <code>Reasoning</code> 或 <code>Citations</code>），每个 renderer 都要改一遍，不响应的那些静默丢弃该字段。这比单模板方案难受，但换来的是可控的正确性。</li>
+</ul>
+<p><strong>负载下会不会坏？</strong></p>
+<p>不会。渲染器是 CPU-bound 纯字符串拼接，除了 <code>RenderImgTags</code> 那个 flag 基本无共享状态，每个请求独立调用。真正的压力在于<strong>长上下文</strong>：历史翻倍时字符串大小翻倍，tokenizer 时延翻倍，但那不是渲染器独有的问题。渲染器本身在这个环节上不是瓶颈。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：Renderer 和 Parser 看起来是反方向，为什么要拆成两个组件？直接合并成一个双向组件不是更省事？</strong></p>
+<p>答：两个组件处理的是<strong>两条不同生命周期</strong>。Renderer 处理输入时是一次性、确定性、可重跑——同一个 <code>[]Message</code> 永远得到同一个 prompt。它的接口只返回 <code>(string, error)</code>（<code>model/renderers/renderer.go:12</code>）。Parser 处理输出时要<strong>跨 chunk 保存状态机</strong>：<code>&lt;tool_call&gt;</code> 的 <code>&lt;</code> 可能落在 chunk A 结尾、<code>tool_call&gt;</code> 落在 chunk B 开头，parser 必须记住已经看到了 <code>&lt;tool_...</code> 这半截。<strong>待核：Parser 的跨 chunk 状态机实现不在给定片段中，但这是拆分的主要理由。</strong> 把它们做成一个接口，要么强迫 renderer 背上状态机，要么强迫每次渲染都重头初始化 parser 的历史，两种都不干净。模板方法论上还有一点：pair 分开更利于单测——渲染器的单测只看字符串，parser 的单测模拟流式 chunk。</p>
+<p>常见误区：答成「renderer 也解析 prompt」。Render 不撒谎：它<strong>只输出</strong>。</p>
+<hr />
+<p><strong>Q2：为什么 <code>think</code> 参数不是 <code>bool</code>，而是 <code>*ThinkValue</code> 这样一个包了 <code>any</code> 的结构？</strong></p>
+<p>答：因为后训练模型把「思考强度」变成了<strong>离散档位</strong>，不是开或关。<code>ChatRequest.Think</code> 的类型就是 <code>*ThinkValue</code>（<code>api/types.go:167</code>）。原文说 qwen3.8 的 <code>Thinking()</code> 返回 <code>Values: []any{false, &quot;low&quot;, &quot;medium&quot;, &quot;xhigh&quot;}, Default: &quot;xhigh&quot;</code>——具体列表待核，因为给定片段没有这段；可核实的是，<code>server/model_thinking.go:84</code> 对 <code>qwen3.8</code> 会把默认档位设为 <code>&quot;medium&quot;</code>（<code>server/model_thinking.go:85</code>）。用户可以说「别思考」「轻度」「深度」。老模型只有 true/false，但接口必须容纳更细的档位，所以 <code>ThinkValue.Value</code> 是 <code>any</code>。渲染器 <code>Thinking()</code> 返回合法值列表，服务器在<strong>渲染前</strong>做合法性检查，比渲染完再让 llama-server 报错省事。<code>server/routes.go:520</code> 还会调用 <code>renderers.ResolveThinking</code> 把请求值和模型默认值合并。</p>
+<p>常见误区：以为 <code>ThinkValue</code> 是 boolean 的简写。它确实是更宽的类型，但并不是「所有模型都支持所有档位」——每个 renderer 的 <code>Thinking()</code> 才是这个模型的实际档位清单（<code>model/renderers/renderer.go:11</code>）。</p>
+<hr />
+<p><strong>Q3：模型渲染错了会怎样？如何定位是渲染器的锅还是别的层？</strong></p>
+<p>答：症状分两类。<strong>轻</strong>：历史丢了一部分（比如 system 合并错、早轮思考被吞），模型回答里出现「你说的第一句是什么」这类失忆。<strong>重</strong>：模型把工具定义当成聊天内容回复，或者把 XML 标签原样打印出来，说明渲染器和 parser 的协议对不上。定位手法：用 <code>DebugRenderOnly</code>（<code>api/types.go:177</code>）打开，服务器会<strong>返回渲染出的字符串而不跑推理</strong>——<code>server/routes.go:716</code> 会构造 <code>DebugInfo.RenderedTemplate</code> 并直接返回。肉眼对一遍是不是该有的样子。把这段字符串喂给模型的人肉复现，能确定是 prompt 错还是模型本身的行为问题。如果 renderer 名字是 <code>nil</code>（走了兜底模板），再加一步：显式设置 <code>Config.Renderer</code> 再试。</p>
+<p>常见误区：把渲染问题归因到「模型训练得不好」。99% 的多轮失忆是渲染器/模板的问题，模型只是忠实地按看到的字节回答。</p>
+<hr />
+<p><strong>Q4：Ollama 已经有一整套 GGUF <code>chat_template</code> 的支持，为什么还要为每个模型家族手写 Go 渲染器？</strong></p>
+<p>答：<code>chat_template</code> 是上游模型发布时自带的，理论上通用，但实际有三个坑：（1）Jinja 模板的<strong>工具多轮</strong>支持常常不完整——<code>chatTemplateHasToolRoundTrip</code> 这个检测函数（<code>server/images.go:261</code>）就是判断模板能否把 <code>tool_calls</code> 和 <code>tool_response</code> 都正确处理；（2）有些模板需要保留工具调用 ID，源码里用 <code>chatTemplateHasToolCallIDs</code> 检测 <code>[CALL_ID]</code> 和 <code>tool_call.id</code>（<code>server/images.go:283</code>），Go 模板带不了这个 ID，所以这类模板必须优先；（3）模板是自由文本，没法在编译期做类型检查，一个 <code>{{ messages[0].role }}</code> 的空指针错误要等到跑起来才崩。手写 Go 渲染器能覆盖这三条，代价是代码量，以及跟上游模板 drift 的风险。<code>selectedTemplateSource()</code> 的顺序（<code>server/images.go:383</code>）就是这场权衡的定稿：<strong>能覆盖就用手写，覆盖不了才回退</strong>。</p>
+<p>常见误区：以为「手写渲染器绕开了 GGUF」。不是——模型结构、tokenizer、special token 全在 GGUF 里，渲染器只是排字符串的顺序。</p>
+<hr />
+<p><strong>Q5：给 Ollama 加一个新模型家族，渲染器部分至少要做什么？</strong></p>
+<p>答：四步。第一，在 <code>registry</code> 或 switch 里注册名字，<code>rendererForName</code> 能找到：要么 <code>Register</code>（<code>model/renderers/renderer.go:28</code>），要么在 switch 里加 case（<code>model/renderers/renderer.go:61</code>）；第二，实现 <code>Render</code>——大部分工作量在编排 system/user/assistant/tool/think 五种轮次，以及把工具定义和调用协议说清楚（<code>model/renderers/renderer.go:12</code>）；第三，实现 <code>Thinking()</code>，返回这个家族支持的档位列表（<code>model/renderers/renderer.go:11</code>），老模型一般 <code>{false, true}</code>，新模型可能带 <code>&quot;low&quot;/&quot;high&quot;</code>；第四，实现 <code>LeadingBOS()</code>（<code>model/renderers/renderer.go:13</code>），明确 tokenizer 自己会不会加 BOS。写完至少补两个测试用例：纯文本多轮 + 工具多轮，且要覆盖 think 的显式开和显式关。最后在 <code>Model.Config.Renderer</code> 通过 Modelfile 的 <code>RENDERER</code> 指令或者自动检测指到这个名字上；<code>server/create.go:89</code> 会把 create 请求里的 renderer 写入配置，<code>server/images.go:687</code> 会把它再输出成 Modelfile 指令。</p>
+<p>常见误区：只做「纯聊天」用例。工具多轮才是真正的难点，即使模型家族本身支持工具，渲染器铺错一个换行都会让工具调用解析失败。</p>
+<hr />
+<p>渲染到这里就结束了。模型的输出是一串 token，里面混着思考、正文、工具调用三个语义通道，而且通道之间的边界还得猜——有的模型用 <code>&lt;think&gt;</code> 标签标得清清楚楚，有的只在 special token 上做分隔。谁来把这锅汤重新倒回结构化的 <code>Message</code>？这就是下一章 <a href="08_parser.html">Parser</a> 要解决的问题：它是 Renderer 的反向翻译，也是每个模型家族必须配对的另一半。</p>
+<nav class="bottom"><span><a href="06_model.html">← Model</a></span><span><a href="08_parser.html">Parser →</a></span></nav>
+</body>
+</html>

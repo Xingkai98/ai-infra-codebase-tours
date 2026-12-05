@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TurboMind</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: TurboMind</h1>
+<p>假设第 3 章那个客服系统上线了，上午十点 200 个并发请求打进来。你的同事看了一眼启动命令，说：“<code>lmdeploy serve api_server</code> 默认走的是 <code>turbomind</code>，不是 PyTorch。”</p>
+<p>于是同一句 <code>pipe('你好')</code>，走进了完全不同的一间厨房：这里没有 <code>nn.Module.forward</code>，没有 Python 里逐个算子地 <code>for layer in self.layers</code>，甚至没有 Python 侧的逐 token 循环。整条前向计算从进入 C++ 的那一刻起，就只在 GPU 上排队、发射、返回。</p>
+<p>问题来了：<strong>HuggingFace 上下载的那堆 <code>.safetensors</code>，是怎么变成这间厨房里的一批 CUDA kernel 的？</strong></p>
+<p>这一章就沿着这条路走一遍：权重导出 → 引擎创建 → 多卡切分 → 一个实例跑一次推理。第 3 章的 <a href="03_engine.html">Engine</a> 是 PyTorch 后厨的厨师长，本章的 TurboMind 是它隔壁那间用专用设备的中央厨房。</p>
+<h2>1. 两条后厨流水线，同一个前台</h2>
+<p>先把分岔口说清楚。原文这里提到 <code>AsyncEngine.__init__</code> 里 <code>backend</code> 的默认值是 <code>'turbomind'</code>，以及 <code>_build_turbomind</code> / <code>_build_pytorch</code> 两个分支；本次源码片段未包含 <code>lmdeploy/serve/core/async_engine.py</code>，因此这部分默认值与分支行号<strong>待核</strong>。不过从 TurboMind 自己这一侧看，入口是清楚的：<code>TurboMind.__init__</code> 会先把权重加载器拿到手（<code>lmdeploy/turbomind/turbomind.py:160</code>），后面才是导出、建权、建引擎。</p>
+<p>换句话说，前台仍然是同一个 <code>Pipeline</code> / <code>AsyncEngine</code>，但后厨换了一套设备。TurboMind 支持的模型是一份白名单，白名单外的模型会被推去 PyTorch；白名单内的模型，则进入 C++ 的专用流水线。这个“窄支持面换性能”的取舍，第 8 节还会展开。</p>
+<h2>2. 第一步：权重导出</h2>
+<p>走进 <code>TurboMind.__init__</code>，你会看到一段很像“搬家”的代码——先把 <code>model_comm</code> 和 <code>model_loader</code> 从 <code>_from_hf</code> 里拿回来，再在 <code>empty_init</code> 为假时执行三步导出：</p>
+<pre><code class="language-python">self.model_comm, model_loader = self._from_hf(...)
+self.source_model = model_loader.model
+...
+if not _engine_config.empty_init:
+    with torch.cuda.device(self.devices[0]):
+        model_loader.export()
+    self._process_weights()
+    self._create_engine()
+</code></pre>
+<p>三行代码对应三步完全不同的工作：</p>
+<ul>
+<li><code>_from_hf</code>：读 HF config，判断能不能支持，构造 <code>_tm.EngineConfig</code>，调用 <code>_tm.TurboMind.create(model_dir='', engine_config=ec)</code> 拿到 <code>model_comm</code>。注意 <code>model_dir=''</code>——这里还<strong>没有</strong>权重，只是先开了一个空的 C++ 上下文。</li>
+<li><code>model_loader.export()</code>（<code>lmdeploy/turbomind/turbomind.py:169</code>）：把 HF 的权重张量按 TurboMind 期望的布局重新打包，通过 <code>model_comm</code> 灌进显存。这就是“导出”这个词的真正含义。</li>
+<li><code>_process_weights()</code> + <code>_create_engine()</code>：每个 GPU 上各跑一遍，把权重预处理成 kernel 友好的形式，然后真正建出可推理的引擎。</li>
+</ul>
+<p>为什么导出不能省？因为 TurboMind 的 GEMM kernel 不是“随便给我个矩阵我都能乘”。看 <code>src/turbomind/kernels/gemm/gemm.h</code> 里的 <code>Gemm</code> 类，它有一个 <code>GetWeightPlan(const WeightQuery&amp; query)</code>——权重格式决定执行计划，而执行计划决定数据在显存里怎么排（<code>src/turbomind/kernels/gemm/gemm.h:51</code>）。与其在每个 decode step 里重排一次，不如在加载时排好，之后只读不写。</p>
+<h2>3. 一个容易踩坑的细节：为什么建权重要开线程池</h2>
+<p><code>_create_weight</code> 这个方法只有几行，但它是理解多卡 TurboMind 的钥匙——内层函数先建 context 再建 root：</p>
+<pre><code class="language-python">def _create_weight_func(device_id):
+    model_comm.create_context(device_id)
+    model_comm.create_root(device_id)
+</code></pre>
+<p>外层用 <code>ThreadPoolExecutor(max_workers=self.gpu_count)</code> 把所有 device 同时提交进去（<code>lmdeploy/turbomind/turbomind.py:213</code>）。注意 docstring 里那句话：所有 rank 必须“concurrently and hit its <code>h_global-&gt;Sync()</code> barriers together”——即 <code>create_context</code> 内部有全局 barrier。</p>
+<p>这不是注释里的口头承诺，C++ 侧能直接对上：<code>TurboMind::Impl::CreateContext</code> 在建完通信域后调用了 <code>c.h_global-&gt;Sync()</code>（<code>src/turbomind/turbomind.cc:301</code>）。翻译成人话：8 张卡上的 <code>create_context</code> 必须<strong>同时</strong>进入，谁先到谁就在 barrier 上等着。如果用 <code>for device_id in range(8)</code> 串行调用，第 0 号卡进了 barrier 等第 1 号卡，但第 1 号卡压根还没被调用——死锁。</p>
+<p>线程池在这里不是为了“加速”，而是为了“同时”。这也是调用 C++ 多卡 API 时最经典的一类 bug：Python 的 GIL 让你以为串行是安全的，但 barrier 的语义要求并发进入。</p>
+<p><code>create_root</code> 没有集合通信，所以它可以紧跟在 <code>create_context</code> 后面同步执行，不用再开一层。C++ 侧也把这条顺序写成了硬检查：<code>CreateRoot</code> 里有一句 <code>TM_CHECK(contexts_[index] != nullptr) &lt;&lt; &quot;CreateContext(...) must run before CreateRoot&quot;</code>（<code>src/turbomind/turbomind.cc:88</code>）。</p>
+<h2>4. EngineConfig：一张后厨设备清单</h2>
+<p><code>_from_hf</code> 里最枯燥也最重要的一段，是把 Python 侧的 <code>TurbomindEngineConfig</code> 逐字段搬到 C++ 的 <code>_tm.EngineConfig</code> 上。先 new 一个空 struct：</p>
+<pre><code class="language-python">ec = _tm.EngineConfig()
+ec.data_type = dtype_map[engine_config.dtype]
+ec.cache_block_seq_len = engine_config.cache_block_seq_len
+ec.quant_policy = engine_config.quant_policy
+ec.max_batch_size = engine_config.max_batch_size
+ec.max_prefill_token_num = engine_config.max_prefill_token_num
+ec.session_len = engine_config.session_len
+ec.cache_max_block_count = engine_config.cache_max_entry_count
+</code></pre>
+<p>后面还有 <code>outer_dp_size</code>、<code>ep_size</code>、<code>communicator</code> 等字段。它们各自决定了后厨的一件设备：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>决定什么</th>
+<th>设错的后果</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>data_type</code></td>
+<td>权重和激活的精度</td>
+<td>只有 bf16 / fp16 两档；C++ 侧会做精度检查</td>
+</tr>
+<tr>
+<td><code>cache_block_seq_len</code></td>
+<td>KV cache 一个 block 装多少个 token</td>
+<td>太小则 block 表膨胀，太大则碎片浪费</td>
+</tr>
+<tr>
+<td><code>quant_policy</code></td>
+<td>KV cache 是否量化（int8/int4/fp8）</td>
+<td>省显存，但注意力精度下降</td>
+</tr>
+<tr>
+<td><code>max_batch_size</code></td>
+<td>同时最多几个请求进引擎</td>
+<td>太大会把 KV cache 挤到 session_len 装不下</td>
+</tr>
+<tr>
+<td><code>max_prefill_token_num</code></td>
+<td>一次 prefill 最多吃多少 token</td>
+<td>太大则单次 prefill 打满 SM，decode 被饿死</td>
+</tr>
+<tr>
+<td><code>cache_max_block_count</code></td>
+<td>KV cache 最多占空闲显存的<strong>比例</strong></td>
+<td>必须落在 (0, 1) 区间，否则引擎直接启动失败</td>
+</tr>
+</tbody>
+</table>
+<p>最后一行值得单说：这个字段名字叫 <code>cache_max_block_count</code>，但 C++ 侧拿到它第一件事是把它当比例用，紧跟着两个 <code>TM_CHECK_GT</code> / <code>TM_CHECK_LT</code>，报错信息里明说“no longer accepts cache_max_block_count as a block count”（<code>src/turbomind/turbomind.cc:328</code>）。也就是自由显存 × 这个比例 = 给 object cache 的字节数。</p>
+<p>这张清单会跟着 <code>_tm.TurboMind.create</code> 一起过 pybind 边界，所以它是扁平的 struct 而不是嵌套 dataclass——C++ 侧要能直接读到每个字段。这是跨语言边界时常见的妥协：可读性让位于序列化的简单。</p>
+<p><code>empty_init</code> 是个特殊开关：为 <code>True</code> 时，上面第 2 节那段 <code>export / _process_weights / _create_engine</code> 全部跳过，引擎先建一个空壳。这条路给 <code>update_params</code> 用，它的 docstring 里写着“you need to set empty_init=True when creating the engine”。</p>
+<h2>5. 多 GPU：谁和谁分一组</h2>
+<p>如果 <code>tp &gt; 1</code> 或者 <code>ep &gt; 1</code>，<code>update_parallel_config</code> 会在建引擎之前先把卡分组。和很多推理框架不一样，TurboMind 把 <strong>attention 的切分</strong>和 <strong>MLP 的切分</strong>分开了。你传一个笼统的 <code>tp=8</code>，<code>derive_parallel_config</code> 会帮你翻译成一组具体的 <code>attn_* / mlp_*</code> 参数。为什么要分开？因为 attention 受 KV head 数限制（GQA 模型里 KV head 可能只有 8 个，tp 超过 8 就只能复制），而 MLP 只受 intermediate_size 限制。</p>
+<p>不管怎么拆，最后必须满足一个硬约束（<code>lmdeploy/turbomind/turbomind.py:100</code>）：</p>
+<pre><code class="language-python">assert cfg.attn_dp_size * cfg.attn_tp_size * cfg.attn_cp_size * cfg.outer_dp_size == cfg.device_num
+</code></pre>
+<p>读法：每张卡要么在某个 attention 组里做 TP，要么在某个 attention 组里做 CP，要么干脆是另一份完整的 DP 副本。<code>outer_dp_size</code> 是最外层的副本数。</p>
+<p>这条约束在 C++ 侧还会被翻译成另一条等价的形式：<code>comm_size_ = attn_dp_size * attn_tp_size * attn_cp_size</code>，然后 <code>TM_CHECK(mlp_tp_size * ep_size == comm_size_)</code>（<code>src/turbomind/turbomind.cc:187</code>）。也就是说 MLP 侧和 EP 侧的乘积必须恰好铺满同一个通信域。</p>
+<p>MoE 模型还要多考虑一层。<code>ep &gt; 1</code> 时，单机多卡一般走 <code>default</code>（基于 NVLink 的 all-to-all），跨机走 <code>deepep</code>（DeepEP 的 RDMA 实现）。而且 <code>deepep</code> 只支持 <code>nccl</code> 通信器，<code>cuda-ipc</code> / <code>native</code> 只支持单机——这些都是硬件拓扑的硬约束，不是随便配的。C++ 侧的 <code>CreateContext</code> 会把同一套判断再做一遍，两边保持一致。跨机启动时，所有节点要先在 <code>TCPStore</code> 上会合，<code>dist_init_addr</code> 里的 host:port 就是 rendezvous 点。如果你用过 <code>torchrun</code>，这套流程是同一个套路。</p>
+<h2>6. 一个实例，一次推理</h2>
+<p>引擎建好之后，<code>create_instance(cuda_stream_id=0)</code> 会返回一个 <code>TurboMindInstance</code>。<strong>注意这里是 1:N 的关系</strong>：一个 <code>TurboMind</code> 引擎可以创建多个 instance，每个 instance 绑定一个 CUDA stream，互不阻塞。上层的 <code>SessionManager</code> 就是从池子里取 instance 来服务请求的。</p>
+<p>数据怎么过语言边界？看这两个函数。去程 <code>_np_dict_to_tm_dict</code> 把 numpy 张量写成 <code>_tm.TensorMap</code>；回程 <code>_tm_dict_to_torch_dict</code> 的核心一行是 <code>torch.from_dlpack(v)</code>。DLPack 是张量格式的公共协议，Python 侧的 numpy/torch 张量和 C++ 侧的 <code>_tm.Tensor</code> 共享同一块显存，<strong>零拷贝</strong>。如果这里改成 <code>memcpy</code>，一个 batch 的 <code>input_ids</code> 就要多走一次总线，在大 batch 下不是小数。</p>
+<p>进入 C++ 之后，一次推理的动线大致是这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as Caller
+    participant T as TurboMind
+    participant N as TM Native
+    participant E as Engine
+    participant G as GPU Kernels
+
+    U->>T: stream inference request
+    T->>N: forward request via dlpack tensors
+    N->>E: enqueue batch to engine loop
+    E->>G: launch gemm and attention kernels
+    G-->>E: logits and sampled tokens
+    E-->>N: engine output batch
+    N-->>T: detokenizable token ids
+    T-->>U: streamed response chunks
+</pre>
+<p>C++ 侧的主角是 <code>Engine</code>。构造时它把 <code>param</code>、<code>ObjectAllocator</code>、<code>CacheRegistry</code>、<code>LanguageModel</code>、<code>ctx</code>、<code>*gateway_</code>、device、queue id、phases 这些东西收进去——基本上就是“显存分配器 + KV cache 登记表 + 模型 + 通信上下文 + 请求入口”。紧接着 <code>engines_[index].Start();</code> 起引擎循环，析构时 <code>engine.Join()</code> 等它退出，运行时指标从 <code>GetScheduleMetrics()</code> 拿。</p>
+<p>真正跑模型的地方在 <code>src/turbomind/models/language_model.h</code>，入口是：</p>
+<pre><code class="language-cpp">void Run(BatchOp op, int phase, TensorMap&amp; env);
+</code></pre>
+<p><code>op</code> 是这次要干什么（prefill / decode / 停一个序列……），<code>phase</code> 是并行流水线里的阶段，<code>env</code> 是张量环境。<strong>整个 forward 就在这一个函数里完成，中途没有任何 Python 回调。</strong> 这就是 TurboMind 和 PyTorch 后端最根本的区别：不是 kernel 写得更快，而是每一步的 Python 开销消失了（<code>src/turbomind/models/language_model.h:35</code>）。</p>
+<h2>7. kernel 层：GEMM 和 Attention</h2>
+<p>往下看一眼 <code>Gemm</code> 类。它的公开接口很短：<code>Run(const ExecPlan&amp; plan, const Arguments&amp; args)</code>、<code>Export(std::ostream&amp;)</code>、<code>Import(std::istream&amp;)</code>。<code>Arguments</code> 是一大坨指针 + <code>MatrixLayout</code>，把 A/U/B/V、各种 desc、workspace、stream 一并传进去。</p>
+<p>调优入口在 private 区：<code>GetExecPlan(const Arguments&amp; args)</code> 和 <code>Tune(const Arguments&amp; args)</code>。<code>Tune</code> 是自动调优：针对当前（矩阵形状，权重格式，GPU 型号），试跑多个候选 kernel，选最快的那个存成 <code>ExecPlan</code>。类里还有 <code>Export(std::ostream&amp;)</code> / <code>Import(std::istream&amp;)</code>，说明这个 plan 可以被<strong>缓存到磁盘</strong>——下次启动不用再 tune 一遍，否则冷启动会慢得离谱。</p>
+<p>这套缓存闭环在上层是能直接看到的：<code>TurboMind::Impl::WarmUp</code> 开头检查环境变量 <code>TM_GEMM_IMPORT</code>，有就直接 <code>linear.Import(ifs)</code> 然后 return；结尾检查 <code>TM_GEMM_EXPORT</code>，有就 <code>linear.Export(ofs)</code>。中间那段用 <code>linear.GetTuningSeq()</code> 拿候选 batch size 序列、为空就 <code>gemm::GenerateTuningSequence(...)</code> 兜底，就是实际“试跑一遍”的地方。</p>
+<p>Attention 那一侧，<code>src/turbomind/kernels/attention/attention.h</code> 里有一个 <code>MAX_CTA_S = 64</code> 常量和模板分发函数 <code>dispatchAttention</code>，一个函数搞定 prefill 和 decode 的各种变体。为什么要自己写 Attention 而不是直接调 FlashAttention？因为这里需求比 FlashAttention 多：paged KV cache 的 block 表、KV cache 量化、prefix caching 的 block 复用、GQA 的 KV head 复制。现成的库不会同时满足这四条，硬套的结果是把它们拆到多个 kernel 里，多出好几次显存往返。</p>
+<h2>8. 什么时候 TurboMind 说不</h2>
+<p>TurboMind 的模型支持面是<strong>窄</strong>的。<code>_from_hf</code> 开头就有一句（<code>lmdeploy/turbomind/turbomind.py:223</code>）：</p>
+<pre><code class="language-python">assert is_supported(model_path, trust_remote_code=trust_remote_code), (
+    f'turbomind does not support {model_path}. '
+    'Plz try pytorch engine instead.')
+</code></pre>
+<p>这句话的意思是：TurboMind 每支持一个新架构，都要在 C++ 侧写新的 <code>LanguageModel</code> 实现、新的权重导出逻辑、新的 kernel 变体。而 PyTorch 那边只要在 <code>lmdeploy/pytorch/models/module_map.py</code> 里加一行 <code>MODULE_MAP</code> 映射就行——片段里能看到大量 <code>MODULE_MAP.update(...)</code>；至于“一百多个架构”的具体计数，<strong>待核</strong>。</p>
+<p>所以你会看到两条规律：</p>
+<ol>
+<li><strong>新模型先上 PyTorch，稳定后才补 TurboMind。</strong> 如果你的模型在 <code>is_supported</code> 里不通过，上层会替你改道。</li>
+<li><strong>TurboMind 遇到不支持的能力只 warn 不崩。</strong> 比如投机解码在 TurboMind 上目前不生效，但请求不会失败，只是退化成普通解码。</li>
+</ol>
+<p>另外，如果编译时没带 CUDA 工具链，<code>turbomind.is_available()</code> 会返回 <code>False</code>，<code>_build_turbomind</code> 直接抛 <code>RuntimeError</code> 并把底层 import 的原始错误挂成 <code>__cause__</code>。这个设计比 silent fallback 好：你以为在用 TurboMind 结果是 PyTorch，性能差了一截，那才是真的难查。</p>
+<p>顺带一提，C++ 扩展本身对编译器是有门槛的：<code>CMakeLists.txt:20</code> 开始检查 CUDA 编译器版本，低于 12.0 会直接 <code>message(FATAL_ERROR ...)</code>，说 TurboMind C++20 需要 CUDA 12.0 以上（<code>CMakeLists.txt:21</code>）。装错版本的时候，你在 Python 侧看到的就是 <code>is_available()</code> 返回 <code>False</code>。</p>
+<h2>9. sleep 和 wakeup：把厨房临时腾空</h2>
+<p>线上服务经常遇到“白天推理、夜里训练”的混部场景，需要把推理模型的显存让出来。TurboMind 在 Python 侧提供了 <code>sleep(level)</code> 和对称的 <code>wakeup(tags)</code>：用线程池 <code>e.map</code> 把每个 GPU 的 <code>sleep</code> 同时打出去。<code>e.map</code> 同样是“所有卡同时”的意思，理由和第 3 节一样。但本次源码版本中 <code>Sleep</code> / <code>WakeUp</code> 已禁用或为空操作；<code>level=1</code> 卸载权重、丢弃 KV cache、<code>level=2</code> 归还 KV cache 显存的语义属于其他版本或历史说明，不能当作当前行为。配合 <code>empty_init=True</code> 和 <code>update_params</code>，仍可构成“先占位、后灌权重”的生命周期。</p>
+<p>⚠️ <strong>待核（与片段冲突）</strong>：本次给出的 <code>src/turbomind/turbomind.cc</code> 里，<code>Impl::Sleep</code> 的函数体只有一行注释 <code>// Sleep/wakeup is broken — disabled</code>（<code>src/turbomind/turbomind.cc:116</code>）。也就是说，按这份片段，Python 层的 <code>model_comm.sleep(...)</code> 打到的 C++ 实现是空壳。原文按“sleep/wakeup 已生效”叙述，此处保留描述但标注待核——请以你实际编译的那份 <code>turbomind.cc</code> 为准。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 C++/CUDA 而不是把 PyTorch 后端优化到极致？</strong></p>
+<p>在大 batch、长上下文的 decode 阶段，Python 侧每个 token 都有固定开销：拆 batch、组 metadata、逐层调用 <code>nn.Module</code>、处理动态形状。7B 模型单 token 的 GPU 计算是毫秒级，Python 开销也是毫秒级——差不多一半时间在空转。C++ 把这一段压成一次函数调用，只留下 kernel launch 的时间。</p>
+<p>代价很明确：<strong>表达能力换性能</strong>。PyTorch 后端能支持任何 <code>transformers</code> 里有的架构，TurboMind 只能支持 C++ 里手写过的那批。这条线一画，两个后端的维护成本就永久分叉了。</p>
+<p><strong>为什么要有“权重导出”这一步，而不是直接从 HF 权重跑？</strong></p>
+<p>因为 TurboMind 的 GEMM 有 <code>WeightPlan</code>。同一份权重，融合 QKV 之后排布和分开排布，kernel 的访存模式完全不同；量化后还有 scale/zero 的排布问题。这些都可以在加载时一次性做完，之后每次 forward 都是纯读取。代价是启动时间变长（尤其带 autotune 时），所以才有 <code>Export</code>/<code>Import</code> 那套 plan 缓存。</p>
+<p><strong>为什么 attention 和 MLP 可以有不同的切分？</strong></p>
+<p>因为它们的并行瓶颈不一样。Attention 的 KV head 数是硬上限（GQA 模型里常常是 8），超过就得复制，纯浪费带宽。MLP 只受 intermediate_size 限制，可以切得更细。分开配能让 8 卡上的 GQA 模型跑到接近线性的加速比，统一 <code>tp</code> 做不到。代价是参数空间从一维变成了六维，新手很容易配出一个 assert 不过的组合（<code>lmdeploy/turbomind/turbomind.py:100</code> 就会当场拦下你）。</p>
+<p><strong>负载下什么会先断？</strong></p>
+<ul>
+<li><code>max_batch_size</code> 调太大 + <code>session_len</code> 调太长 → KV cache 不够，引擎在启动时就报错，或者运行时反复 swap，延迟暴涨。</li>
+<li><code>max_prefill_token_num</code> 调太大 → 一次 prefill 吃掉所有 SM，同时进来的 decode 请求全部卡住，P99 延迟爆炸。这是“吞吐杀手”不是“吞吐利器”。</li>
+<li><code>cache_max_block_count</code> 填成整数块数 → C++ 侧直接 <code>TM_CHECK_LT(cache_ratio, 1.)</code> 失败（<code>src/turbomind/turbomind.cc:328</code>），启动即崩。</li>
+<li><code>outer_dp_size &gt; 1</code> 但没有对应的请求分发策略 → 一半的卡在空转。</li>
+</ul>
+<h2>面试视角</h2>
+<p><strong>Q1：TurboMind 和 PyTorch 后端最本质的区别是什么？</strong></p>
+<p>答：不是 kernel 快多少，而是<strong>调度粒度</strong>。PyTorch 后端每个 decode step 都要经过 Python 的 scheduler → batch 组装 → 逐层 <code>nn.Module</code> 调用；TurboMind 把这些压进一次 <code>LanguageModel::Run</code> 的 C++ 调用，Python 只在请求进出时出现（进出时就是把 numpy/torch 张量按 DLPack 转成 <code>_tm.TensorMap</code>）。代价是模型支持面：TurboMind 需要为每个架构手写 C++ 实现，入口是一句 <code>assert is_supported(...)</code>；PyTorch 只要在 <code>MODULE_MAP</code> 里加一行。常见误区：说“TurboMind 是 C++ 所以快 10 倍”——在小 batch、短序列下差距可能不到 1.5 倍，真正的差距在大 batch 的 decode 吞吐上。</p>
+<p><strong>Q2：权重导出这一步具体在做什么？</strong></p>
+<p>答：三件事。一是布局重排（融合 QKV、转置成 kernel 期望的 major order），二是量化（如果配置了 <code>quant_policy</code>，同时生成 scale/zero），三是预处理成 <code>WeightPlan</code> 描述的格式，让运行时不再需要重排。整个流程只做一次（<code>model_loader.export()</code>），之后每次 forward 都是纯读取。常见误区：以为只是 dtype 转换（fp32 → fp16）。实际上 dtype 只是其中最小的一块，布局才是性能关键。</p>
+<p><strong>Q3：TurboMind 里 TP、DP、EP 是怎么组合的？</strong></p>
+<p>答：分两层。外层是 <code>outer_dp_size</code>（完整模型副本数），内层 attention 侧有 <code>attn_dp × attn_tp × attn_cp</code>，MLP 侧有 <code>mlp_dp × mlp_tp</code>，MoE 层额外有 <code>ep</code>。硬约束有两个，分别写在 Python 和 C++：<code>attn_dp × attn_tp × attn_cp × outer_dp == device_num</code>（<code>lmdeploy/turbomind/turbomind.py:100</code>），以及 <code>mlp_tp_size × ep_size == comm_size_</code>（<code>src/turbomind/turbomind.cc:187</code>）。分开配的原因是 attention 受 KV head 数限制、MLP 受 intermediate_size 限制，瓶颈不同。常见误区：认为 <code>tp=8</code> 就一定是 attention 和 MLP 都切 8 份——<code>derive_parallel_config</code> 会自动帮你重新分配。</p>
+<p><strong>Q4：TurboMind 的 KV cache 管理是第 5 章那个 Scheduler 吗？</strong></p>
+<p>答：不是同一层。第 5 章的 Scheduler 是 Python 侧请求调度与 batch 组装的抽象；TurboMind 内部还有自己的一套 C++ 调度器和 block 管理，<code>GetScheduleMetrics</code> 暴露的 <code>active_seqs</code>、<code>waiting_seqs</code>、<code>cache_usage</code>、<code>prefix_cache_hit_rate</code> 等指标就来自引擎内部。两者一个在“请求怎么排队”，一个在“引擎内部怎么塞进 KV cache 并发射 kernel”，边界不要混。理解这条边界，才能明白为什么 TurboMind 的性能问题常常要先看 <code>max_batch_size</code>、<code>max_prefill_token_num</code> 和 <code>cache_max_block_count</code> 这三个配置，而不是先去改 Python 侧 scheduler。这也解释了为什么同一句 <code>pipe('你好')</code> 在 TurboMind 里会走一条更窄、更快、但也更需要提前设计好的路。</p>
+<nav class="bottom"><span><a href="03_engine.html">← Engine</a></span><span><a href="05_scheduler.html">Scheduler →</a></span></nav>
+</body>
+</html>

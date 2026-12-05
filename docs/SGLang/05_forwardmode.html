@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ForwardMode</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 5: ForwardMode</h1>
+<h2>一个开端问题</h2>
+<p>想象你的推理服务器上同时挂着两个请求。</p>
+<p>请求 A 刚发来一段 4000 token 的长 prompt，模型需要一口气读进去，把整段 prompt 的 KV cache 算出来。</p>
+<p>请求 B 已经生成到第 200 个 token，接下来每步只需要让模型看一眼上一步的 hidden state，再吐出一个新 token。</p>
+<p>两个请求的计算形状天差地别：A 一个 batch 里可能有几千个 token，需要因果 mask；B 每个 seq 只有一个 token，所有 query 都能看到完整 KV。如果服务器用同一套代码路径去跑两者，要么浪费算力，要么直接算错。</p>
+<p>那服务器怎么知道自己手上的这个 batch，到底该走哪条车道？</p>
+<p><code>ForwardMode</code> 就是贴在 batch 上的<strong>车道标签</strong>。它像高速公路上的可变情报板——信号一亮，模型立刻知道这一趟是「读长提示」还是「逐 token 生成」，还是「两者混在一起」。下游的 runner、attention backend、CUDA graph planner 都靠这个标签决定怎么分配 buffer、怎么规划 mask、该调哪个 kernel。</p>
+<p>读完本章，你会明白三件事：</p>
+<ol>
+<li>为什么一个枚举值要分成 <code>EXTEND</code> / <code>DECODE</code> / <code>MIXED</code> / <code>IDLE</code> 这么多条「车道」；</li>
+<li>投机解码、PD 分离、dLLM 这些新玩法是怎么被塞进同一个枚举的；</li>
+<li>一堆 <code>is_xxx()</code> 辅助方法为什么比直接 <code>==</code> 比较更值钱。</li>
+</ol>
+<h2>枚举里到底有什么</h2>
+<p><code>ForwardMode</code> 定义在 <code>python/sglang/srt/model_executor/forward_mode.py:20</code>，是一个 <code>IntEnum</code>：</p>
+<pre><code class="language-python">class ForwardMode(IntEnum):
+    EXTEND = auto()
+    DECODE = auto()
+    MIXED = auto()
+    IDLE = auto()
+    TARGET_VERIFY = auto()
+    DRAFT_EXTEND_V2 = auto()
+    PREBUILT = auto()
+    DLLM_EXTEND = auto()
+</code></pre>
+<p>八个值。粗分可以归成四组：</p>
+<table>
+<thead>
+<tr>
+<th>组</th>
+<th>值</th>
+<th>一句话</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>基础车道</td>
+<td><code>EXTEND</code> / <code>DECODE</code></td>
+<td>读长提示 / 逐 token 生成</td>
+</tr>
+<tr>
+<td>合流车道</td>
+<td><code>MIXED</code></td>
+<td>一个 batch 里两种都有</td>
+</tr>
+<tr>
+<td>空载车道</td>
+<td><code>IDLE</code></td>
+<td>我没活干，但还留在队伍里</td>
+</tr>
+<tr>
+<td>投机车道</td>
+<td><code>TARGET_VERIFY</code> / <code>DRAFT_EXTEND_V2</code></td>
+<td>draft 猜、target 验</td>
+</tr>
+<tr>
+<td>专线</td>
+<td><code>PREBUILT</code> / <code>DLLM_EXTEND</code></td>
+<td>PD 分离和 dLLM 特供</td>
+</tr>
+</tbody>
+</table>
+<p>我们一条一条看。</p>
+<h2>基础两条车道：EXTEND 和 DECODE</h2>
+<p><code>EXTEND</code> 的注释（<code>forward_mode.py:23</code>）写得很清楚：</p>
+<blockquote>
+<p>Extend a sequence. The KV cache of the beginning part of the sequence is already computed (e.g., system prompt). It is also called &quot;prefill&quot; in common terminology.</p>
+</blockquote>
+<p>注意它没直接叫 <code>PREFILL</code>，而是叫 <code>EXTEND</code>。为什么？因为 prefill 暗示「第一次把 prompt 读进去」，但实际上 SGLang 每次<strong>一次写入多个 token 的 KV</strong>都是 EXTEND——包括 chunked prefill 的中间块、投机验证的 K 个猜测 token、dLLM 的一个 block。语义上它做的是「往序列尾部补 KV」，不是「从头读 prompt」。这个命名比 <code>PREFILL</code> 准确得多。</p>
+<p><code>DECODE</code> 是另一条基础车道：每个 seq 只往后推一个 token。它的计算形状最简单——所有 query 都能看到完整的 KV，不需要因果 mask，一个 token 对应一次 KV 写入。</p>
+<p>两者的差别会一路传导到下游：</p>
+<ul>
+<li>attention backend 要选不同的 wrapper（ragged vs paged）；</li>
+<li>CUDA graph 要捕获不同形状的图；</li>
+<li>KV allocator 一次要的 slot 数量差了几个数量级。</li>
+</ul>
+<p>这就是为什么 batch 必须一路带着这个标签。</p>
+<h2>MIXED：合流车道</h2>
+<p>Chunked prefill 之后，同一个 batch 里会同时包含「长 prompt 的剩余块」和「已经生成到一半的 seq 的下一步」。<code>MIXED</code> 表示「这一批两条车道都有车」。</p>
+<p>但有意思的是：<code>EagerRunner.execute</code> 内部会把 <code>MIXED</code> 悄悄改成 <code>EXTEND</code> 再跑。文件 <code>python/sglang/srt/model_executor/runner/eager_runner.py</code> 的 <code>execute</code> 方法里有这么一段逻辑：</p>
+<pre><code class="language-python">mixed_as_extend = (
+    mode.is_mixed()
+    and not is_mlu()
+    and not is_npu()
+    and get_cp_strategy() is None
+)
+</code></pre>
+<p>为什么可以这样改？因为 <strong>DECODE 本质上就是一个 1-token 的 EXTEND</strong>。把 decode 那一条塞进 extend 的 causal mask 里，计算是等价的。所以 eager 路径可以统一按 EXTEND 跑，省掉一条分支。</p>
+<p>但 <code>MIXED</code> 这个枚举值<strong>不能删</strong>：MLU / NPU 有自己的专用路径，context parallel 需要原始 MIXED 来跳过 zigzag split，attention backend 也需要知道「这批里其实混着 decode」才能规划正确的 metadata。<strong>标签不改，只是执行时把它解释成 EXTEND</strong>——本质是「语义一种，实现多种」。</p>
+<h2>IDLE：空载车道</h2>
+<p>数据并行 attention（DP attention）下，某些 rank 可能分不到任何请求。但它不能直接退出——集合通信还要所有 rank 一起参与。<code>IDLE</code> 就是为这种场景准备的：</p>
+<blockquote>
+<p>No sequence to forward. For data parallel attention, some workers will be IDLE if no sequence are allocated. —— <code>forward_mode.py:29</code></p>
+</blockquote>
+<p>注意 IDLE 不是「跳过」的意思，是「我还在队伍里，但手上是空的」。它仍然要跑 forward——CUDA graph 里 <code>is_cuda_graph()</code>（见 <code>forward_mode.py:83</code> 附近）会把 <code>IDLE</code> 也算进去，因为 idle rank 需要 replay 一个空图来对齐集合通信。</p>
+<h2>投机车道：TARGET_VERIFY 和 DRAFT_EXTEND_V2</h2>
+<p>投机解码里 draft 模型先猜 K 个 token，target 模型一口气验完。这两个值就对应这个过程：</p>
+<ul>
+<li><code>TARGET_VERIFY</code>：target 模型收到「draft 猜的 K 个 token + 前面已经确认的 KV」，要做一次 K-token 的验证 forward。计算形状和 EXTEND 一样（一个 seq 多个 token），所以 <code>is_extend()</code> 会把它算进去。</li>
+<li><code>DRAFT_EXTEND_V2</code>：draft 模型自己的 extend 阶段。名字里带 <code>V2</code> 表示是给 EAGLE v2 用的 fixed-shape logits 输出路径——draft 模型每步输出固定形状，日志里才好抓。</li>
+</ul>
+<p>本章只需要记住它们「长得像 extend」就够了，具体算法会在后续章节展开。</p>
+<h2>两条专线：PREBUILT 和 DLLM_EXTEND</h2>
+<p><code>PREBUILT</code> 是 PD 分离的产物。decode worker 收到的批次里，KV cache 已经被 prefill worker 算好、搬过来了——它不需要再跑 prefill，直接从 decode 开始。所以它是 DECODE 的「半成品」变种，<code>is_prebuilt()</code> 单独给了一个判断方法。</p>
+<p><code>DLLM_EXTEND</code> 是 diffusion LLM 的 extend。dLLM 一次前向要处理一整个 block（比如 32 个 token），形状和 EXTEND 一模一样，但语义上它是「扩散去噪」，跟自回归 prefill 不一样。</p>
+<p>这两个都属于「少数派专线」，读者先眼熟名字，后面遇到具体场景再回来看。</p>
+<h2>辅助方法：把标签翻译成语义</h2>
+<p>如果只有枚举值，调用方会写成 <code>if mode == ForwardMode.EXTEND or mode == ForwardMode.MIXED ...</code>，到处都是。于是 <code>ForwardMode</code> 自己提供了一组 <code>is_xxx()</code> 方法。看最关键的 <code>is_extend()</code>（<code>forward_mode.py:46</code>）：</p>
+<pre><code class="language-python">def is_extend(self, include_draft_extend_v2: bool = False):
+    return (
+        self == ForwardMode.EXTEND
+        or self == ForwardMode.MIXED
+        or (include_draft_extend_v2 and self == ForwardMode.DRAFT_EXTEND_V2)
+        or self == ForwardMode.TARGET_VERIFY
+        or self == ForwardMode.DLLM_EXTEND
+    )
+</code></pre>
+<p>注意 <code>TARGET_VERIFY</code> 和 <code>DLLM_EXTEND</code> 都被算成了 extend！因为它们虽然「业务语义」不同，但<strong>计算形状</strong>和 EXTEND 一样：一个 seq 多个 token、要 causal mask。下游只需要知道「该走 extend 形状的 kernel」，不需要知道你在做投机还是扩散。</p>
+<p>反观 <code>is_decode()</code> 就只认 <code>DECODE</code> 一个值——它是真正的「一步一 token」语义。</p>
+<p>这就是辅助方法的价值：<strong>枚举值描述业务阶段，辅助方法描述计算形状</strong>。同一个值在不同调用点可能被归入不同组，辅助方法让这种归类显式、可复用、不遗漏。</p>
+<p>其余几个辅助方法规律类似：</p>
+<ul>
+<li><code>is_cuda_graph()</code> 包含 <code>DECODE / TARGET_VERIFY / IDLE / DLLM_EXTEND</code>——这四种在 CUDA graph 下都能被捕获。</li>
+<li><code>is_prefill()</code> 直接 alias 到 <code>is_extend()</code>（见 <code>forward_mode.py:43</code>）。</li>
+<li><code>is_decode_or_idle()</code> 在 attention backend 里被大量使用，因为 decode wrapper 和 idle 复用的是同一套 metadata。</li>
+</ul>
+<h2>谁在读这个标签</h2>
+<p>整个 forward 链路上，<code>ForwardMode</code> 会经过三个关键节点：</p>
+<pre class="mermaid">sequenceDiagram
+    participant S as Scheduler
+    participant R as Runner
+    participant FM as ForwardMode
+    participant AB as AttentionBackend
+    participant M as Model
+
+    S->>R: hand over a batch tagged with a mode
+    R->>FM: ask what kind of batch this is
+    FM-->>R: report the lane
+    R->>AB: prepare the right metadata
+    AB->>M: run the forward pass
+    M-->>R: return logits
+</pre>
+<p><strong>第一站：Runner。</strong> <code>EagerRunner.execute</code>（见 <code>eager_runner.py</code> 的 <code>execute</code> 方法，约 <code>:186</code> 处）会按 mode 分三路派发：</p>
+<pre><code class="language-python">if mode.is_decode():
+    return self._execute_decode(...)
+if mode.is_idle():
+    return self._execute_idle(...)
+if mode.is_extend(include_draft_extend_v2=True):
+    return self._execute_extend(...)
+raise ValueError(...)
+</code></pre>
+<p><code>_execute_extend</code> 里还会再判断 <code>is_target_verify()</code> 决定用哪个计时器 category——因为验证和 prefill 的耗时差得很远。</p>
+<p><strong>第二站：AttentionBackend。</strong> <code>python/sglang/srt/layers/attention/base_attn_backend.py</code> 里每个 backend 都实现 <code>init_forward_metadata_out_graph</code>，第一件事就是读 <code>forward_batch.forward_mode</code>。以 <code>flashinfer_mla_backend.py</code> 为例，它会根据 <code>is_decode_or_idle()</code> / <code>is_target_verify()</code> / 其他情况，分别规划 decode / verify / prefill 三种 metadata。mask 模式、indptr 形状、wrapper 选型全在这里定型。</p>
+<p><strong>第三站：Runner 内部的 warmup 和 CUDA graph 捕获。</strong> <code>is_cuda_graph()</code> 返回哪些 mode，<code>_alloc_dummy_decode_buffers</code> 就为哪些 mode 预分配固定形状的 buffer——这是为什么 <code>IDLE</code> 也被列为 CUDA graph 模式，因为它要和 decode 共用同一套 buffer。</p>
+<h2>姊妹枚举：CaptureHiddenMode</h2>
+<p>同一个文件里还有 <code>CaptureHiddenMode</code>（<code>forward_mode.py:56</code> 附近），值是 <code>NULL / LAST / FULL</code>。它回答的是另一个问题：<strong>这一趟 forward 要不要顺手把 hidden state 留下来？</strong></p>
+<ul>
+<li><code>NULL</code>：不留，普通推理；</li>
+<li><code>LAST</code>：留最后一个 token 的 hidden state（比如投机解码要传给 draft 模型）；</li>
+<li><code>FULL</code>：留所有 token 的 hidden state（比如训练 / RL）。</li>
+</ul>
+<p>它们和 <code>ForwardMode</code> 放在一起但并不混用——前者描述「做什么计算」，后者描述「抓不抓激活」。放在同一个文件是因为都是 forward 的元信息，放一起方便查阅。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 <code>IntEnum</code> 而不是字符串或普通常量？</strong></p>
+<p>字符串比较慢，且编译器无法帮忙查拼写；<code>IntEnum</code> 用整数比较，O(1) 且能被类型检查覆盖。用 <code>auto()</code> 而不是手写数字，是为了不让任何调用方依赖「EXTEND 等于 1」这种实现细节——哪天有人在中间插一个新枚举值，接口不会崩。</p>
+<p><strong>为什么把 <code>is_xxx()</code> 放在枚举上，而不是散在调用方？</strong></p>
+<p>这是把「哪些 mode 属于哪个语义组」这个知识<strong>集中化</strong>。但代价也很明显：每加一个新 mode，必须把所有 <code>is_xxx()</code> 都审计一遍确认要不要把它加进去。<code>DRAFT_EXTEND_V2</code> 之所以要一个 <code>include_draft_extend_v2</code> 开关，就是因为它在 prefill 和 draft 的语境下归类不同——这是一个「枚举值需要按调用方重分类」的经典信号。设计上目前是加参数兜着，长期看如果再多两种需要重分类的值，可能得拆成两个枚举。</p>
+<p><strong>为什么 <code>MIXED</code> 明明会被 runner 改成 <code>EXTEND</code> 还要保留？</strong></p>
+<p>因为 attention backend、context parallel 和 MLU/NPU 路径都需要看到原始语义。<code>MIXED</code> 是「调度器的语义」，<code>EXTEND</code> 是「执行层的语义」。把这两层强行合并会导致要么调度器失忆、要么执行层写死。代价是偶发的转换 bug——<code>eager_runner.py</code> 里那段 <code>mixed_as_extend</code> 判断就是踩过坑之后加的绕过逻辑。</p>
+<p><strong>高负载下会怎样？</strong></p>
+<p>如果请求全是长 prefill，<code>EXTEND</code> 占绝对多数，<code>is_extend()</code> 的 or-chain 会快速短路（第一个分支就命中），几乎零成本。真正会暴露问题的是<strong>极端混合负载</strong>：一个 chunked prefill batch 里 decode 占比极高时，<code>MIXED</code> 被当 <code>EXTEND</code> 跑会浪费一些 shape 优化——这也是为什么 MLU/NPU 保留了 MIXED 专路，代价是多维护一套分支。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：EXTEND 和 DECODE 在计算形状上有什么区别？为什么 attention backend 要区分它们？</strong></p>
+<p>EXTEND 一个 seq 要处理多个 token，需要 causal mask（前面的 token 不能看到后面的），通常用 ragged 或 paged wrapper 加 cumsum 的 indptr；DECODE 每个 seq 只有一个 query，所有 query 平等地看到完整 KV，用 paged wrapper 加固定 indptr 就行。mask 模式、indptr 布局、KV 写入次数完全不同，所以 backend 必须分开规划 metadata。</p>
+<blockquote>
+<p>常见错误：以为 EXTEND 只是「token 多一点的 DECODE」，忽略了 causal mask 的有无和 layout 的根本差异。</p>
+</blockquote>
+<p><strong>Q2：<code>is_extend()</code> 为什么把 <code>TARGET_VERIFY</code> 和 <code>DLLM_EXTEND</code> 也算进去？这里有坑吗？</strong></p>
+<p>因为这三个 mode 的计算形状是一样的：一个 seq 多个 token、要 causal mask，attention backend 和 buffer 分配可以复用同一套 extend 路径。坑在于「业务语义」和「计算形状」被混在同一个方法里——如果有人只想问「这是不是真的 prefill」，就得单独用 <code>is_prefill()</code> 或加参数排除。目前 <code>is_prefill()</code> 直接 alias 到 <code>is_extend()</code>，所以这个语义区分其实是丢失的，需要调用方自己心里有数。</p>
+<blockquote>
+<p>常见错误：在需要「真 prefill」的地方误用 <code>is_extend()</code>，把投机 verify 也算进去了。</p>
+</blockquote>
+<p><strong>Q3：为什么 <code>MIXED</code> 会被 eager runner 改写成 <code>EXTEND</code>？那 MIXED 还有什么存在意义？</strong></p>
+<p>因为 DECODE 本质是一个 1-token 的 EXTEND，把 decode 尾巴塞进 extend 的 causal mask 里计算等价。但 MIXED 作为<strong>原始调度语义</strong>仍然需要保留给 attention backend 和 context parallel 分支看——它们需要知道「这批里真的混着 decode」才能选对 mask 和跳过 zigzag。这是「语义一种、实现多种」的典型分层设计。</p>
+<blockquote>
+<p>常见错误：以为可以删掉 MIXED 统一成 EXTEND，忽略了 CP 和 MLU/NPU 的专用路径。</p>
+</blockquote>
+<p><strong>Q4：<code>IDLE</code> 为什么不设计成「跳过」？idle rank 直接退出不行吗？</strong></p>
+<p>不行，因为集合通信要求所有 rank 一起参与。IDLE rank 必须仍然跑一遍 forward——只不过输入序列是空的。它甚至被算进 <code>is_cuda_graph()</code>，需要 replay 一个空图来对齐集合通信。设计上把它当成「跑，但空跑」，而不是「不跑」。</p>
+<blockquote>
+<p>常见错误：以为 IDLE 等于 early-return，结果在 DP attention 下死锁。</p>
+</blockquote>
+<p><strong>Q5：加一个新的 <code>ForwardMode</code> 值时，需要改哪些地方？</strong></p>
+<p>至少四处：<code>ForwardMode</code> 本身、每个 <code>is_xxx()</code> 辅助方法（确认归不归入 extend / decode / cuda_graph）、runner 的 dispatch 分支（<code>execute</code> 方法）、attention backend 的 metadata 规划。如果加的是需要 <code>include_draft_extend_v2</code> 那种可开关归类的值，还得给辅助方法加参数。这就是「中心化枚举」的维护成本。</p>
+<blockquote>
+<p>常见错误：只加了枚举值但忘了加 dispatch 分支，运行时直接 <code>Invalid forward mode</code> 报错。</p>
+</blockquote>
+<h2>下一章</h2>
+<p>知道了一个 batch 是哪种 mode 之后，谁负责按这个 mode 真正把模型跑起来？<code>EagerRunner</code> 只是其中一条执行路径，还有 CUDA graph、torch compile 等不同 runner 共享同一套接口。下一章 <a href="06_baserunner.html">BaseRunner</a> 会讲清楚这条抽象层：为什么 runner 要分成 base / eager / cuda graph 三层，以及它们怎么共享 warmup 和 buffer 分配。</p>
+<nav class="bottom"><span><a href="04_openaiservingbase.html">← OpenAIServingBase</a></span><span><a href="06_baserunner.html">BaseRunner →</a></span></nav>
+</body>
+</html>

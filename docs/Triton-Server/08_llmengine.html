@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLMEngine</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: LLMEngine</h1>
+<p>你在 <code>/v1/chat/completions</code> 上 <code>curl</code> 了一下，返回了一行 SSE 流；你的同事在另一台机器上，把同一个 OpenAI 协议接到了 vLLM 后端；还有一位同事接的是 TensorRT-LLM。请求字段完全不同：vLLM 收 <code>text_input</code> 和 <code>sampling_parameters</code>，TRT-LLM 把 <code>max_tokens</code>、<code>top_p</code>、<code>temperature</code> 拆成一堆独立张量，Python backend 甚至可能直接走 BLS 绕一圈。</p>
+<p>那问题来了：为什么他们的 <code>curl</code> 命令一字不差，而底层后端可以完全不同？为什么同一份 <code>chat.py</code> 路由代码，既能接 vLLM，又能接 TRT-LLM，还能接自定义 backend？</p>
+<p>答案就藏在 <code>python/openai/openai_frontend/engine/engine.py</code> 里一个看起来像装饰品的类型：<code>LLMEngine</code>。它不是抽象基类，不是 C++ 虚函数，而是 Python 的 <code>typing.Protocol</code>——一个<strong>结构化接口</strong>。它做的事和 220V 插座标准一模一样：不规定墙里的电来自火电还是水电，只规定插头的三个孔长什么样。</p>
+<h2>为什么需要它</h2>
+<p>回顾 <a href="06_httpapiserver.html">第 6 章</a>和<a href="07_triton_server_grpc_server.html">第 7 章</a>：<code>HTTPAPIServer</code> 和 <code>triton::server::grpc::Server</code> 的 endpoint 都把 KServe 的表格硬编码到了 <code>TRITONSERVER_InferenceRequest</code> 上。JSON 收进来、填 Triton 表格、调 <code>TRITONSERVER_ServerInferAsync</code>、再把 response 表填回 KServe——这条流水线是死的。</p>
+<p>但大模型推理世界没这么整齐。同一个 chat 语义，不同后端要求的输入张量完全不同；更麻烦的是 tokenizer、chat template、tool call parser、stop 序列、logprobs 格式化这些&quot;外围&quot;逻辑，如果下沉到 C++ 层，等于把 HuggingFace 生态重写一遍。所以真正的切法不是「再写一个 endpoint」，而是「在 endpoint 之下抽一层」。</p>
+<p>这一层就是 <code>LLMEngine</code>。它像电源插座：<strong>下面接什么电源由引擎自己决定，上面只需按标准插入一个 OpenAI 形状的插头</strong>。</p>
+<h2>一个 Protocol，八个方法</h2>
+<p>打开文件，第 43 行就是核心：</p>
+<pre><code class="language-python"># python/openai/openai_frontend/engine/engine.py:43
+class LLMEngine(Protocol):
+</code></pre>
+<p>注意它<strong>不是继承某个具体基类/ABC，而是继承 <code>typing.Protocol</code></strong>；<code>Protocol</code> 不是 final，Protocol 类不能直接实例化。它的语义是：<strong>任何拥有下面这些方法签名的类，都自动被当作 <code>LLMEngine</code></strong>，不需要显式继承。<code>TritonLLMEngine</code> 里那句 <code>class TritonLLMEngine(LLMEngine)</code> 主要是为了 IDE 补全，不是运行时的必要条件。这是 Protocol 和 ABC 的关键区别。</p>
+<p>接下来是那八个方法，按用途分三组：</p>
+<p><strong>状态组</strong>（<code>:52</code> 到 <code>:68</code>）：<code>ready()</code>、<code>metrics()</code>、<code>models()</code>。<code>ready()</code> 返回布尔值供健康检查用，<code>metrics()</code> 直接吐出 Prometheus 格式字符串，<code>models()</code> 返回 OpenAI 的 <code>Model</code> 列表。</p>
+<p><strong>推理组</strong>（<code>:70</code> 起到 <code>:108</code> 左右）：<code>chat</code>、<code>completion</code>、<code>embedding</code>。注意它们都是 <code>async def</code>。以 <code>chat</code> 为例：</p>
+<pre><code class="language-python"># python/openai/openai_frontend/engine/engine.py:70
+async def chat(
+    self, request: CreateChatCompletionRequest
+) -&gt; CreateChatCompletionResponse | AsyncIterator[str]:
+</code></pre>
+<p>返回类型用 Python 3.10 的联合语法，一次塞了两件事——这个设计后面细说。</p>
+<p><strong>管理组</strong>（<code>:110</code> 起）：<code>load_model</code> 和 <code>unload_model</code>。<code>load_model</code> 的 docstring 写得很直白：<strong>Only available in EXPLICIT model control mode</strong>，内部会 block 直到模型加载完成。</p>
+<p>一看到这里就应该清楚了：这个接口是 <strong>1:1 对齐 OpenAI endpoint</strong> 的。chat 对 chat，completion 对 completion，embedding 对 embedding。类的 docstring 里也说了：</p>
+<blockquote>
+<p>NOTE: This interface is subject to change, and may land on something more generic rather than the current 1:1 with OpenAI endpoints over time.</p>
+</blockquote>
+<p>这是设计者自己留的「我可能后悔」的余地——今天它是 OpenAI 形状，未来可能演化成更通用的形状。</p>
+<h2>流式和非流式：一个返回类型塞了两件事</h2>
+<p><code>chat</code> 的返回类型是最有意思的地方。它是一个 <code>Union</code>：要么 <code>CreateChatCompletionResponse</code>，要么 <code>AsyncIterator[str]</code>。</p>
+<p>打开调用方 <code>chat.py</code>：</p>
+<pre><code class="language-python"># python/openai/openai_frontend/frontend/fastapi/routers/chat.py:53
+response = await raw_request.app.engine.chat(request)
+if request.stream:
+    return StreamingResponse(response, media_type=&quot;text/event-stream&quot;)
+return response
+</code></pre>
+<p>前端不问引擎「你是不是 streaming」，它只看请求里的 <code>request.stream</code> 位。如果 stream，就把返回 object 当成 async iterator 包进 <code>StreamingResponse</code>，一个个 SSE chunk 往客户端写；否则直接 JSON 序列化。</p>
+<p><strong>为什么不拆成 <code>chat()</code> 和 <code>chat_stream()</code> 两个方法？</strong> 因为 OpenAI 协议就是<strong>一个 endpoint、一个 <code>stream</code> 字段</strong>。如果拆成两个方法，每个后端都得实现两遍：一遍拼完整 response，一遍发流。而现在只需要实现一份 <code>chat</code>，内部自己判断。前端也只需要一个入口。</p>
+<p>代价是<strong>类型系统罩不住了</strong>。声明 <code>| AsyncIterator[str]</code> 之后，调用方必须自己知道 <code>request.stream</code> 是真是假才能安全使用返回值——如果引擎撒谎（stream 却返回 dict），前端会在 <code>StreamingResponse</code> 里抛异常。这是 Python 类型系统的先天局限，Protocol 帮不了你。</p>
+<h2>谁来满足这个接口</h2>
+<p><code>TritonLLMEngine</code> 在 <code>python/openai/openai_frontend/engine/triton_engine.py</code> 里。它的 <code>ready()</code> 直接调 <code>self.server.ready()</code>，<code>metrics()</code> 直接调 <code>self.server.metrics()</code>——它们是 <code>tritonserver</code> Python binding 暴露的方法，由 <a href="01_tritonserver_server.html">TRITONSERVER_Server</a> 直接回答。<code>chat()</code> 就重了：查模型 metadata、应用 chat template、把 OpenAI request 转成 Triton request、调 <code>async_infer</code>、再把 Triton output 拼回 OpenAI response。</p>
+<p>在 <code>main.py</code> 里，装配只有三步：<code>tritonserver.Server(...)</code> 起服务 → <code>TritonLLMEngine(server=..., tokenizer=...)</code> 包一层 → <code>FastApiFrontend(engine=...)</code> 挂上去。前端拿到的是一个对象，只知道它有 <code>chat</code>、<code>completion</code>、<code>embedding</code>——下面接的到底是 vLLM 还是 TRT-LLM，它毫不关心。</p>
+<h2>一张图看清调用链</h2>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant R as Router
+    participant E as LLMEngine
+    participant S as Server
+
+    C->>R: Send chat request
+    R->>E: invoke chat method
+    E->>S: run async inference
+    S-->>E: streaming token responses
+    E-->>R: yield event chunks
+    R-->>C: forward event stream
+</pre>
+<p>Router 只知道「engine 有 chat」。Engine 只知道「我要调 server 的 async infer」。Server 不知道上面还缠了几层。每一层只依赖下面那层的协议，从不反向引用。把前七章串起来看：最底下 <a href="01_tritonserver_server.html">TRITONSERVER_Server</a> 是 C++ 的厨房，Docker 到 <a href="05_httpserver.html">HTTPServer</a> 是大堂前台，往上套一层 OpenAI 兼容层，就是这章的插座。</p>
+<h2>设计取舍</h2>
+<p><strong>Protocol vs 抽象基类</strong>。Python 里 <code>abc.ABC</code> 能做同样的事，还能运行时 <code>isinstance</code> 检查。但 <code>LLMEngine</code> 选了 <code>Protocol</code>：好处是第三方想写自己的引擎，只要 <code>duck type</code> 就行，不必显式继承；坏处是没有运行时验证，类型错误要等到调用点才炸。在 C++ 或 Java 世界，这里几乎一定会用 active interface；Python 用 Protocol 更像「文档 + mypy 提示」，成本低但也软。</p>
+<p><strong>一个类型返回流或非流</strong>。好处是 API 干净、实现只写一份；坏处是类型信息模糊、错误要晚发现。如果这接口未来重写，我猜会把 <code>chat</code> 拆成 <code>chat()</code>（返回 response）和 <code>stream_chat()</code>（返回 iterator），或者返回一个 <code>ChatResult</code> wrapper，让调用方 <code>await</code> 它拿非流式、<code>async for</code> 它拿流式——这都需要 Python 3.10+ 的类型能力。</p>
+<p><strong>同步 vs 异步的分界</strong>。<code>ready</code>/<code>metrics</code>/<code>models</code> 是同步的，<code>chat</code>/<code>completion</code>/<code>embedding</code> 是异步的。这反映出实际经验：「健康检查可以慢但不能卡，推理必须异步不能堵 event loop」。但代价是：如果 <code>metrics()</code> 内部不小心做了一次网络 round-trip（比如去远端拉 metrics），就会阻塞整个 FastAPI event loop。这是<strong>隐藏的坑</strong>。</p>
+<p><strong>边界情况</strong>：<code>load_model</code> 和 <code>unload_model</code> 的 docstring 要求「只在 EXPLICIT 模式可用」——但接口层没说「如果模式不对抛什么异常」。返回 <code>ClientError</code> 还是 <code>ServerError</code>？由每个实现自己约定。这种<strong>契约不完整</strong>会让新写引擎的人在第一次错误处理时抓瞎。</p>
+<p><strong>边界情况二</strong>：流式迭代器被客户端中途断开时，谁负责 cancel Triton 侧的推理？<code>chat.py</code> 的 <code>finally</code> 里没写 cancel——它依赖 <code>TritonLLMEngine._stream_with_inference_cancellation</code> 内部处理。如果新写的后端忘了这一层，GPU 会继续算到 <code>max_tokens</code>，算力直接白烧。这在 RFC 里没明说，靠实现者的经验。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：Protocol 和 ABC 有什么区别？这里为什么用 Protocol？</strong></p>
+<p>答：Protocol 是结构化类型，任何符合方法签名的类都满足它（duck typing）；ABC 是名义类型，必须显式继承。Protocol 便宜、不侵入第三方代码，但运行时没有 <code>isinstance</code> 保护；ABC 保护强但侵入性强。<code>LLMEngine</code> 是外部可扩展的接口，用 Protocol 更合适。<strong>常见错误</strong>：以为 Protocol 也会在运行时检查行为——不会，它只服务 mypy/pyright。</p>
+<p><strong>Q2：为什么 <code>chat</code> 的返回类型是 <code>Response | AsyncIterator[str]</code>，而不是两个方法？</strong></p>
+<p>答：OpenAI 协议里 <code>stream</code> 是请求字段、一个 endpoint 一种语义；如果拆成两个方法，前端就要根据 bit 做 dispatch，把「stream 的决策」从前端漏进每个后端调用点。用一个方法的代价是返回类型模糊，需要靠调用方先检查 <code>request.stream</code> 保证安全。<strong>常见错误</strong>：说「因为 Python 不支持 overload」——支持，<code>typing.overload</code> 可以，但这里没用不是能力问题，是设计选择。</p>
+<p><strong>Q3：SSE 流的生命周期谁管？客户端断开时怎么办？</strong></p>
+<p>答：<code>StreamingResponse</code> 包 async iterator，FastAPI 逐个 pull chunk 写给客户端；引擎在 iterator 的 <code>__aiter__</code> 里维护 <code>model.async_infer</code> 的响应对象。客户端中途断开时，Starlette 会 cancel iterator，这时 <code>TritonLLMEngine</code> 必须 <code>responses.cancel()</code> 才能把 Triton 侧的推理也停掉，否则 GPU 会继续算完。<strong>常见错误</strong>：只 <code>break</code> 就完事，不实现 cancel——算力白烧。</p>
+<p><strong>Q4：为什么这套逻辑不做在 C++ 层？</strong></p>
+<p>答：OpenAI 协议的很多逻辑（chat template、tokenizer、tool call parser）都依赖 Python 生态。PyTorch/HF 那边搭积木一样组合；下沉到 C++ 会重写成重造 NLP 基础设施。代价是 Python 的 GIL 和 async 调度对高吞吐略逊色，所以底层 <code>async_infer</code> 才是真异步。<strong>常见错误</strong>：说「因为 Python 快」——恰恰相反，是因为生态。</p>
+<p><strong>Q5：如果我要接一个新后端（比如 SGLang），需要动多少？</strong></p>
+<p>答：只写一个新的 <code>LLMEngine</code> 实现类，从 <code>TritonLLMEngine</code> 那边抄骨架，把 <code>_create_*_request</code> 换成 SGLang 的 input 格式，把 stream 循环对齐 SSE 格式即可。<code>chat.py</code>、<code>main.py</code>、<code>engine/engine.py</code> 一行都不用改。这就是 Protocol 的插座价值。<strong>常见错误</strong>：说自己得 fork 一份 frontend——不需要，你只要在构造 <code>FastApiFrontend</code> 时传你自己的 engine。</p>
+<h2>收尾</h2>
+<p>等一下，这已经是最后一章了。第 1 章到第 8 章，我们从 C++ 的 <code>TRITONSERVER_Server</code> 走到 Python 的 <code>LLMEngine</code>，从一台物理机的「厨房」走到了一层协议插座。回头看开头那个 <code>curl</code>，你现在应该能回答：500 毫秒里经过了多少层、每一层知道什么、不知道什么。</p>
+<p>如果这把螺丝刀你还没用够，建议试试自己写一个最小的 <code>LLMEngine</code> 实现——比如包装 <code>openai.OpenAI</code> 客户端，十行代码就能证明它符合 Protocol。那一刻你才真正掌握这套抽象。</p>
+<nav class="bottom"><span><a href="07_triton_server_grpc_server.html">← triton::server::grpc::Server</a></span><span></span></nav>
+</body>
+</html>

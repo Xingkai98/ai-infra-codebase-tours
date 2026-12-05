@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Queue</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>第 4 章：Queue</h1>
+<p>想象一个早高峰的机场安检大厅。几十号人在排队，三台扫描仪嗡嗡响，检查员站在队伍最前面。他不能一次性把队伍全放进来——传送带只有那么长；也不能一次只放一个人——那样扫描仪大半时间是闲的。他的工作，是<strong>看一眼队列，按行李体积和传送带容量，挑出刚好塞满这一拨的乘客</strong>。</p>
+<p>TGI 的 <code>Queue</code> 就是这条安检线。</p>
+<p>第 3 章的 <a href="03_infer.html">Infer</a> 决定了“哪些请求被接受”，第 2 章的 <a href="02_backend.html">Backend</a> 的 <code>schedule()</code> 把它们丢进一个 <code>Queue</code>。而 GPU 一次只能跑有限个 token 的 prefill，一整批解码时又有 token 上限。那么问题来了：<strong>队列里 30 个请求，这一拨到底该放哪几个进去？</strong></p>
+<p>这一章就来拆 <code>backends/v3/src/queue.rs</code>。</p>
+<h2>Queue 其实薄得惊人</h2>
+<p>先看结构体：</p>
+<pre><code class="language-rust">pub(crate) struct Queue {
+    queue_sender: mpsc::UnboundedSender&lt;QueueCommand&gt;,
+}
+</code></pre>
+<p>就一个字段：一个 mpsc 通道的发送端（<code>backends/v3/src/queue.rs:41</code>）。没有锁、没有 <code>VecDeque</code>、没有块分配器——真正的状态全都藏在后台任务里。</p>
+<p>那为什么绕这一圈？因为队列状态（待处理条目、块分配器、下一个 id……）不能被多个 async 调用者同时持有。如果每个 <code>append()</code> 调用直接改 <code>VecDeque</code>，你就得加锁；加了锁，就变成“谁先抢到锁谁先改”，调度逻辑会被拆散在 N 个调用点。</p>
+<p>TGI 选了最简单的一条路：<strong>一个后台任务独占状态，其他人只发消息</strong>。这就是 Actor 模式。Struct 像机场问讯处——你排队，把问题告诉窗口，工作人员进后台查电脑，再回来告诉你答案。问讯处本身不存任何数据。</p>
+<h2>queue_task：后台真正的调度员</h2>
+<p><code>queue_task()</code>（<code>backends/v3/src/queue.rs:118</code>）是个永久 <code>loop</code>，接收两种命令：</p>
+<pre><code class="language-rust">while let Some(cmd) = receiver.recv().await {
+    match cmd {
+        QueueCommand::Append(entry, span) =&gt; { /* 入队 */ }
+        QueueCommand::NextBatch { ... } =&gt; { /* 组批 */ }
+    }
+}
+</code></pre>
+<ul>
+<li><code>Append</code>：把新的 <code>Entry</code> 推到队尾，<code>tgi_queue_size</code> 指标 +1。</li>
+<li><code>NextBatch</code>：调用 <code>state.next_batch(...)</code> 组出下一批，再把结果通过 <code>oneshot</code> 回传。</li>
+</ul>
+<p><code>State</code> 结构体（<code>backends/v3/src/queue.rs:165</code>）里藏着真正的状态：<code>entries: VecDeque&lt;(u64, Entry)&gt;</code>、<code>next_batch_id</code>、以及最重要的 <code>block_allocator: Option&lt;BlockAllocator&gt;</code>。<strong>注意 <code>Option</code></strong>——只有不需要 padding 的模型（普通 GPU 上的 Flash/Paged Attention）才有块分配器；HPU 这种要 padding 的设备走的是另一条预算路径。</p>
+<h2>Entry：每张排号单</h2>
+<p><code>Entry</code>（<code>backends/v3/src/queue.rs:22</code>）装着一个请求在队列里生存所需的一切：</p>
+<pre><code class="language-rust">pub(crate) struct Entry {
+    pub request: ValidGenerateRequest,
+    pub response_tx: mpsc::UnboundedSender&lt;...&gt;,
+    pub span: Span,
+    pub temp_span: Option&lt;Span&gt;,
+    pub queue_time: Instant,
+    pub batch_time: Option&lt;Instant&gt;,
+    pub block_allocation: Option&lt;BlockAllocation&gt;,
+}
+</code></pre>
+<p>三个信号值得单独说：</p>
+<ul>
+<li><code>response_tx</code>：只有<strong>出队方向</strong>的通道。请求进来是通过 <code>Append</code> 命令塞进 <code>State.entries</code>，生成出来的 token 是<strong>从</strong>这条 channel 流回 <a href="03_infer.html">Infer</a> 的。这保证了请求一旦入队，Infer 端只在读、不在写——队列状态不会两头被改。</li>
+<li><code>queue_time</code> / <code>batch_time</code>：进队时间和入批时间。差值就是监控里 <code>tgi_request_queue_duration</code> 的原始数据。</li>
+<li><code>block_allocation</code>：Paged Attention 的块分配结果。<code>Drop</code> 时自动把块还给分配器（<code>backends/v3/src/block_allocator.rs:20</code>），所以即使请求被 drop，块也不会泄漏。</li>
+</ul>
+<h2>next_batch：四种约束的博弈</h2>
+<p>现在进入正题。<code>State::next_batch</code>（<code>backends/v3/src/queue.rs:236</code>）接收四个参数：</p>
+<pre><code class="language-rust">async fn next_batch(
+    &amp;mut self,
+    min_size: Option&lt;usize&gt;,
+    max_size: Option&lt;usize&gt;,
+    prefill_token_budget: u32,
+    token_budget: u32,
+) -&gt; Option&lt;NextBatch&gt;
+</code></pre>
+<p>对着安检比喻，四个参数分别是什么：</p>
+<table>
+<thead>
+<tr>
+<th>参数</th>
+<th>安检比喻</th>
+<th>代码含义</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>min_size</code></td>
+<td>至少凑够几个人才开一次门</td>
+<td>太小的一批摊薄不了计算成本</td>
+</tr>
+<tr>
+<td><code>max_size</code></td>
+<td>这一拨最多几人</td>
+<td>由 <code>--max-batch-size</code> 控制</td>
+</tr>
+<tr>
+<td><code>prefill_token_budget</code></td>
+<td>这一拨行李总方数上限</td>
+<td>这一批的输入 token 总和</td>
+</tr>
+<tr>
+<td><code>token_budget</code></td>
+<td>这一拨人从进来到走的总时长上限</td>
+<td>输入 + 最大新增 token + speculate</td>
+</tr>
+</tbody>
+</table>
+<p>主循环非常直白：从 <code>VecDeque</code> 头部一个一个 <code>pop_front</code>，依次做四项检查，任一项不通过就 <code>push_front</code> 放回去并 <code>break</code>。四项检查如下：</p>
+<p><strong>检查一：客户端还活着吗？</strong></p>
+<pre><code class="language-rust">if entry.response_tx.is_closed() {
+    metrics::counter!(&quot;tgi_request_failure&quot;, &quot;err&quot; =&gt; &quot;dropped&quot;).increment(1);
+    continue;
+}
+</code></pre>
+<p>用户点了“停止生成”或者关了浏览器，<code>response_tx</code> 就会关闭。这种“幽灵请求”直接扔掉，不占预算。</p>
+<p><strong>检查二：块够吗？</strong></p>
+<p>如果 <code>block_allocator</code> 存在，就给这个请求尝试分配 <code>input_length + max_new_tokens + speculate - 1</code> 个 token 的块（<code>backends/v3/src/queue.rs:318</code> 附近）。分配不出来，<code>push_front</code> 并 <code>break</code>——后面的请求更不可能成功。</p>
+<p>一个细节：如果整个 <code>input_length</code> 都能从 radix trie 命中（prefix caching 命中），代码会把 <code>prefix_len</code> <strong>减 1</strong>：</p>
+<pre><code class="language-rust">if block_allocation.prefix_len == entry.request.input_length {
+    block_allocation.prefix_len -= 1;
+}
+</code></pre>
+<p>为什么？因为 transformer 前向<strong>至少需要一个 token 的实际计算</strong>，否则 KV cache 里没有任何新写入，后续解码没东西可以 attend。</p>
+<p><strong>检查三：prefill 预算够吗？</strong></p>
+<p><code>postfix_len = input_length - prefix_len</code> 是真正需要预填充的 token 数。如果 <code>prefill_tokens + postfix_len &gt; prefill_token_budget</code>：</p>
+<ul>
+<li><strong>支持 chunking</strong>（模型支持 <code>support_chunking</code>，见 <code>InfoResponse</code>）：把这个请求切一刀，只填 <code>prefill_token_budget - prefill_tokens</code> 这么多 token 进来，剩下的下一轮继续；</li>
+<li><strong>不支持 chunking</strong>：放回去，<code>break</code>。</li>
+</ul>
+<p>注意 chunking 路径会<strong>直接 break</strong>——它宁可牺牲后面的请求，也要保证当前请求吃满预算。这和后面的“连续拼接”是同一套逻辑。</p>
+<p><strong>检查四：总预算够吗？</strong></p>
+<p>其实前面 <code>tokens</code> 的分配已经在算总预算了——块分配失败往往意味着 <code>token_budget</code> 已经耗光。这一层是冗余保险。</p>
+<p>四项都通过，就 <code>batch.push((id, entry, block_allocation, chunk_len))</code>，继续看下一个。</p>
+<p>循环结束后还有一道<strong>门槛</strong>：如果拿到的 <code>batch.len() &lt; min_size</code>，全部 <code>push_front</code> 回队列，本轮放弃。因为凑不够最小批次，开一次检查不划算。</p>
+<h2>一张图理清谁在叫谁</h2>
+<pre class="mermaid">sequenceDiagram
+    participant I as Infer
+    participant Q as Queue
+    participant BT as BatchingTask
+    participant P as Python
+
+    I->>Q: Append entry
+    BT->>Q: Request next batch with budgets
+    Note over Q: Allocate blocks and pack batch
+    Q-->>BT: Return entries and batch
+    BT->>P: Prefill
+    P-->>BT: Return cached batch
+    BT->>P: Decode one token at a time
+    P-->>BT: Return next cached batch
+    Note over BT: On each decode, try to onboard new entries
+</pre>
+<p><code>BatchingTask</code> 在解码过程中还会<strong>反复回来看队列</strong>，这就是下一节的内容。</p>
+<h2>连续拼接：解码时也不让传送带空转</h2>
+<p>单看 <code>next_batch</code> 你可能会以为：一批组好了就锁死，等这一批全部解码完再组下一批。<strong>错。</strong></p>
+<p><code>backends/v3/src/backend.rs:133</code> 的 batching_task 是个双层循环：</p>
+<pre><code class="language-rust">while let Some((entries, batch, span)) = queue.next_batch(None, ...).await {
+    let mut cached_batch = prefill(...).await;
+    while let Some(_) = cached_batch {
+        // 计算剩余的 min_size / max_size / token_budget
+        if let Some((new_entries, new_batch, _)) = queue.next_batch(...).await {
+            // 把新批次 prefill 出来
+            // 支持 chunking 就直接 concatenate
+            // 不支持就把旧的 entries 标上 &quot;waiting&quot; span，等下一轮
+        }
+        cached_batch = decode(...).await;
+    }
+}
+</code></pre>
+<p>外循环每轮对应一个“组”请求；内循环里每解码一个 token，就尝试用<strong>剩余预算</strong>再接一拨新请求。这是 continuous batching 的核心——GPU 一秒钟都没有闲着。</p>
+<p>两个关键参数在这个环节发挥作用：</p>
+<ul>
+<li><code>waiting_tokens</code>：从上次成功拼接算起解码了多少个 token。一旦超过 <code>max_waiting_tokens</code>（默认 20），<code>min_size</code> 直接变成 <code>None</code>——宁可放小批次，也不让新人等太久。</li>
+<li><code>waiting_served_ratio</code>（默认 1.2）：正常情况下，<code>min_size = floor(batch_size * 1.2)</code>。意思是“新来的这一拨至少要比现有批次大 20% 才值得插进来”。这是一种隐式的 backpressure：已经在跑的请求有优先级，新请求要证明自己“够分量”。</li>
+</ul>
+<h2>块分配器：Paged Attention 的入口</h2>
+<p>最后把 <code>block_allocator</code> 单独拎出来。<code>BlockAllocator</code>（<code>backends/v3/src/block_allocator.rs:29</code>）和 <code>Queue</code> 是同一个套路：也是一个通道 + 一个后台任务（<code>block_allocator_task</code>），后面挂着两种策略：</p>
+<ul>
+<li><code>SimpleAllocator</code>：一个 <code>Vec&lt;u32&gt;</code> 维护空闲块，分配时从尾部切一刀；</li>
+<li><code>RadixAllocator</code>：开启 prefix caching 时使用，把输入 token 走一遍 radix trie，命中的前缀不用重新算 KV。</li>
+</ul>
+<p>返回的 <code>BlockAllocation</code>（<code>backends/v3/src/block_allocator.rs:8</code>）包含 <code>blocks</code>（块 id 列表）、<code>slots</code>（每个 token 写到哪个槽位）和 <code>prefix_len</code>。这三样最后会被原样塞进 gRPC 的 <code>Request</code> 消息（<code>proto/v3/generate.proto</code> 里的 <code>blocks</code>、<code>slots</code>、<code>cache_len</code> 字段），由 Python 侧的 attention kernel 直接使用。</p>
+<p>有一处容易误解的地方：<strong>块大小会向上取整</strong>。<code>prefill_token_budget</code> 在进入 <code>next_batch</code> 前会被处理成：</p>
+<pre><code class="language-rust">let prefill_token_budget = prefill_token_budget.div_ceil(self.block_size) * self.block_size;
+</code></pre>
+<p>也就是说如果预算是 4096、block_size 是 16，实际预算是 4096（正好整除）；如果预算是 1000，实际是 1008。多出来那 8 个 token 不浪费——它们正好对上一个完整的物理块，避免块半满导致 Paged Attention 内部要再做一次处理。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 Actor 而不是 <code>Mutex&lt;VecDeque&gt;</code>？</strong> 最简单：串行化。你不可能在“拿锁 → 分配块 → 检查预算 → push 回队列”这四步中间插入别的请求修改队列，否则预算算出来的值立刻失效。用锁就得把整段逻辑包进临界区，async 里持锁是危险信号。Actor 模式把临界区交给一个任务独占，其他任务通过 <code>oneshot</code> 拿结果——<strong>代价</strong>是每次 <code>append</code> / <code>next_batch</code> 都有一次跨任务的 channel 往返开销。在 <code>max_concurrent_requests = 128</code>、<code>next_batch</code> 每解码一步就调一次的场景下，这点开销可以忽略；但如果将来要做到每秒几十万次调度，这就成了瓶颈。</p>
+<p><strong>为什么 <code>min_size</code> 允许变 <code>None</code>？</strong> 这是延迟和吞吐的权衡旋钮。默认 <code>waiting_served_ratio = 1.2</code> 意味着：解码 20 个 token 内，新请求必须够大才能进；超过 <code>max_waiting_tokens</code> 就放弃门槛。没有这个旋钮，长解码请求会永远堵死新人；门槛设太严，又会让新来的小请求等到世界末日。TGI 选的是<strong>由解码进度来驱动门槛</strong>，而不是按时间，因为时间在不同硬件上差异太大，token 数更稳定。</p>
+<p><strong>为什么不一开始就把所有能塞进去的请求都塞进去？</strong> 因为<strong>解码也是要预算的</strong>。你塞一个 <code>max_new_tokens = 512</code> 的请求进来，它不止占了 prefill 的空间，还占了未来 512 步解码的位置。如果一开始塞得太满，新一轮请求就没地方插了，continuous batching 退化成静态 batching，吞吐直接腰斩。</p>
+<p><strong>chunking 的代价</strong>：支持 chunking 时，超长请求会被切成若干块分几次 prefill。好处是长输入不再阻塞队列——一个大请求只占一段预算，剩下的时间给短请求。坏处是<strong>首 token 延迟变长</strong>：用户要等到所有 chunk 都 prefill 完才能看到第一个 token。所以 chunking 一般默认关闭，只有 <code>--max-batch-prefill-tokens</code> 明显小于长请求输入长度时才需要它。</p>
+<p><strong>HPU 这样的设备怎么办？</strong> <code>requires_padding = true</code> 时压根没有 <code>block_allocator</code>，走的是纯 token 计数路径：把 <code>max_input_length × batch_size</code> 当 prefill 预算，<code>max_new_tokens × batch_size</code> 当解码预算。简单有效，但失去了 prefix caching 和显存的部分复用能力——这就是为什么 padding 类设备在长 prompt 场景下吞吐通常落后。</p>
+<p><strong>故障边界</strong>：如果一个块分配请求发出后 <code>BlockAllocator</code> 任务 panic 了，<code>oneshot</code> 的 <code>await</code> 会直接 panic——<code>queue.rs</code> 里所有 <code>unwrap()</code> 都是这个意思。这是有意的：块分配器崩溃之后继续跑只会产生更诡异的内存 bug，不如让整个 backend 崩掉，交给健康检查去恢复。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：TGI 的 Queue 为什么是一个 mpsc 通道 + 后台任务，而不是共享数据结构？</strong></p>
+<p>回答骨架：机制上，队列状态（<code>VecDeque</code>、<code>BlockAllocator</code>、<code>next_batch_id</code>）不能被多个 async 调用者同时修改，否则预算计算会失效；用锁意味着 <code>next_batch</code> 里那段“分配块 → 检查预算 → 可能 push 回”的逻辑要整段加锁，async 持锁容易死锁。Actor 模式把临界区交给一个独占任务，其他任务只发消息。代价是每次调度多一次 channel 往返；但对 128 并发 + 每步解码一次调用的量级，开销可忽略。边界：如果要做到每秒百万次调度，这个设计会成为瓶颈，需要换成 lock-free 或 batching 通道。<strong>常见坑</strong>：说“为了性能所以用 Actor”——错，第一动机是正确性，性能反而是次要的。</p>
+<p><strong>Q2：<code>waiting_served_ratio</code> 和 <code>max_waiting_tokens</code> 分别解决什么问题？</strong></p>
+<p>回答骨架：这两个参数控制<strong>插队策略</strong>。<code>waiting_served_ratio</code>（默认 1.2）要求新进来的这一拨至少比现有批次大 20% 才能插进来，避免小请求稀释现有批次的计算效率；<code>max_waiting_tokens</code>（默认 20）是超时兜底——已经解码 20 个 token 还没拼上新批次，就放弃 ratio 门槛，让新请求进来。这是延迟和吞吐的经典权衡：门槛太严，新请求饿死；门槛太松，每步都在拼批次，计算效率下降。边界：<code>support_chunking</code> 的模型这两个参数会被直接忽略（见 <code>backend.rs:37</code> 的警告），因为 chunking 让预算天然可以填满，不需要这个启发式。<strong>常见坑</strong>：以为是“队列长度上限”——不是长度，是“等多久”的 token 计量。</p>
+<p><strong>Q3：为什么 <code>next_batch</code> 里块分配失败就 <code>break</code>，而不是继续看下一个条目？</strong></p>
+<p>回答骨架：块分配失败通常意味着 <code>token_budget</code> 耗光——所有请求共享同一个显存池，当前请求要不到块，后面的请求更不可能要到。继续尝试会白跑一遍 radix trie 命中检查，开销不便宜。而且一旦顺序被打乱，队列就变成了“谁运气好谁先跑”，公平性丢失。所以 <code>push_front</code> 放回去，把机会留给下一次 <code>next_batch</code>。<strong>常见坑</strong>：误以为这是 FIFO 队列——其实它是“FIFO + 预算闸门”，闸门一关整队都停下。</p>
+<p><strong>Q4：<code>prefill_token_budget</code> 为什么要向上对齐到 block_size 的倍数？</strong></p>
+<p>回答骨架：Paged Attention 的显存分配单位是块（block_size 通常是 16），每个请求持有的块必须整块分配。如果预算停留在 100 这个不对齐的值，构造 batch 时要么浪费 12 个槽，要么让碎片化扩散到整块。向上取整到 1008 让每个请求都能正好落在整数个块上。代码在 <code>queue.rs:250</code> 附近。代价是实际 batch 计算量可能超出配置的预算几个 token，但这种溢出发生在模型的 attention kernel 内部，不改变显存总量。<strong>常见坑</strong>：以为对齐是“为了代码好看”——其实是为了和 Paged Attention 的物理块边界严格对齐。</p>
+<p><strong>Q5：支持 chunking 之后，为什么 <code>next_batch</code> 里那条 chunk 分支要直接 <code>break</code>？</strong></p>
+<p>回答骨架：因为 chunking 的语义是“<strong>一个请求可以拆开</strong>”，不是“多个请求可以挤进一个 chunk”。如果当前请求已经吃满预算、切出 <code>chunk_len</code> 放进去，再处理下一个条目就意味着预算已经超了。所以这里 <code>break</code> 是必须的——把剩下的请求留给下一轮。另一个细节：<code>chunk_len = 0</code> 时请求会被放回去，因为“没有 token 算不动”。<strong>常见坑</strong>：以为 chunking 会让一批里塞更多请求——恰恰相反，chunking 允许的是单个长请求被切小，批总大小的上限反而更硬。</p>
+<h2>下一站</h2>
+<p>到这里，一次完整的“排队 → 组批 → 下发”的闭环就清楚了：<code>Infer</code> 校验请求 → <code>Backend::schedule()</code> 塞进 <code>Queue</code> → <code>queue_task</code> 在后台组出 <code>Batch</code> → <code>batching_task</code> 用 gRPC 把批次发给 Python。</p>
+<p>可是——<code>Batch</code> 到了 Python 侧之后呢？<code>PrefillRequest</code> 里的 <code>blocks</code> 和 <code>slots</code> 怎么变成 attention kernel 真正读写的显存？一个 prefill 和一串 decode 又如何共享同一个 <code>CachedBatch</code>？这些问题的答案，在下一章的 <a href="05_batch.html">Batch</a> 里。</p>
+<nav class="bottom"><span><a href="03_infer.html">← Infer</a></span><span><a href="05_batch.html">Batch →</a></span></nav>
+</body>
+</html>

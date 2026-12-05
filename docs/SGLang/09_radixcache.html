@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RadixCache</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 9: RadixCache</h1>
+<h2>一个开端问题：同一句系统提示，被算了一千遍</h2>
+<p>想象你是一家大公司的前台。每天早上九点，门口排起一千人的长队。每个人手上都拿着一封封面完全相同的推荐信——抬头是「尊敬的招聘主管」，第一段是「我们公司成立于 1990 年，致力于……」。真正不同的，只有信封背后那两三行私人申请理由。</p>
+<p>如果你真的老老实实把每一封推荐信从头读到尾，就会把同样的开头读上一千遍。显然，你会先把封面统一翻一遍，只精读每人两三行的私人部分。</p>
+<p>现代聊天服务就是这样：用户 A 的对话是 <code>[2000 字系统提示][你好]</code>，用户 B 的是 <code>[2000 字系统提示][再见]</code>。两段 prompt 的<strong>整串</strong>哈希不同，但前 2000 个 token 一模一样。如果 KV cache 只按「整串」缓存，那两个人之间一个字节都共享不了。</p>
+<p>我们需要的是一种能按「前缀」共享缓存的数据结构。它的名字听起来很学术：<strong>基数树</strong>（radix tree）——前缀树（trie）的压缩版。SGLang 把它包装成了 <code>python/sglang/srt/mem_cache/radix_cache.py</code> 里的 <code>RadixCache</code>。</p>
+<p>像图书馆的共享书架：相同开头的内容只存一份，新读者可直接复用，旧书按规则清理。读完本章，你会明白三件事：</p>
+<ol>
+<li><code>RadixCache</code> 为什么用树而不是哈希表来管理 KV 缓存；</li>
+<li><code>match_prefix</code> 每次请求都跑一遍，它凭什么不慢；</li>
+<li><code>lock_ref</code> 这个引用计数为什么是淘汰和活跃请求之间的护栏。</li>
+</ol>
+<h2>它到底存了什么：三个对象</h2>
+<p><code>RadixCache</code> 的核心是三个类：</p>
+<ul>
+<li><code>RadixKey</code>：一段 token 序列，是「按前缀匹配」的最小单位；</li>
+<li><code>TreeNode</code>：树上的一个节点，持有一段 key、一段 KV slot 下标、和引用计数；</li>
+<li><code>RadixCache(BasePrefixCache)</code>：树本身，对外提供 match、insert、evict。</li>
+</ul>
+<p><code>RadixKey</code> 并不是真的装了一个 Python <code>list</code>，而是 <code>array(&quot;q&quot;)</code>——C 层面的 int64 数组，比 <code>List[int]</code> 省内存也快得多（<code>python/sglang/srt/mem_cache/radix_cache.py:63</code> 附近的 <code>__slots__</code> 声明）。更关键的是，<code>RadixKey.__getitem__</code> 切出来的新片段<strong>共享同一块底层存储</strong>，不复制。对于长 prompt 来说这一点很重要：如果每次匹配都切一份新的 list，光拷贝就能把延迟吃掉一大半。</p>
+<p><code>TreeNode</code> 是树的一个节点。几个关键字段：</p>
+<pre><code class="language-python">self.children = defaultdict(TreeNode)
+self.parent: TreeNode = None
+self.key: RadixKey = None
+self.value: Optional[torch.Tensor] = None
+self.lock_ref = 0
+self.last_access_time = time.monotonic()
+self.hit_count = 0
+</code></pre>
+<p>（见 <code>python/sglang/srt/mem_cache/radix_cache.py:253</code> 附近）</p>
+<ul>
+<li><code>value</code>：这段 key 对应的 KV cache <strong>slot 下标</strong>（<code>torch.Tensor</code>，一串 int64）；</li>
+<li><code>children</code>：下一个 token 段的分叉，用 dict 按 token 段索引；</li>
+<li><code>lock_ref</code>：多少个活跃请求正在用这段缓存；</li>
+<li><code>last_access_time</code> / <code>hit_count</code>：分别是 LRU 和 LFU 淘汰依据。</li>
+</ul>
+<p><code>RadixCache</code> 初始化时会建一个 root：</p>
+<pre><code class="language-python">self.root_node = TreeNode(priority=-sys.maxsize)
+self.root_node.key = RadixKey(token_ids=array(&quot;q&quot;), extra_key=None)
+self.root_node.value = []
+self.root_node.lock_ref = 1
+</code></pre>
+<p>（<code>python/sglang/srt/mem_cache/radix_cache.py:311</code> 附近，<code>reset()</code> 里）</p>
+<p>root 的 <code>lock_ref = 1</code> 和 <code>priority = -sys.maxsize</code> 是两件很刻意的事：前者保证 root 永远不会被淘汰，后者保证即便 root 混进了「可淘汰集合」，它也排在最后、最后才被考虑。</p>
+<h2>match_prefix：最长匹配怎么找</h2>
+<p>用户来了。<code>RadixCache</code> 要回答的问题是：<strong>这段新 prompt 的前缀，树里已经存在多长？</strong></p>
+<p>答案由 <code>match_prefix</code> 给出（<code>radix_cache.py</code> 里同名方法）：</p>
+<pre><code class="language-python">def match_prefix(self, params: MatchPrefixParams) -&gt; MatchResult:
+    &quot;&quot;&quot;Find the longest cached prefix of ``key`` in the radix tree.&quot;&quot;&quot;
+</code></pre>
+<p>入参 <code>MatchPrefixParams</code> 里带一个 <code>RadixKey</code>，里面是 token id 序列。算法本身很朴素：从 root 出发，用当前节点「接下来这一段的 key」去 children dict 里找，找到就顺着往下，边走边累计匹配长度；找不到下一个匹配就停。最后返回 <code>MatchResult</code>——里面有 <code>device_prefix_len</code>（实际匹配上、并且 KV 已经在 GPU 上的前缀长度），以及 <code>last_device_node</code> <code>best_match_node</code> 等引用。</p>
+<p>逐 token 走一遍，会不会有点慢？这里有个容易忽略的小技巧。如果单看「比较两段 token 有多长相同」，<code>RadixKey.match_at</code>（<code>python/sglang/srt/mem_cache/radix_cache.py:189</code> 附近）不是按 token 一一比对的，而是做了「指数搜索 + 二分」：</p>
+<pre><code class="language-python">matched_tokens = n
+lo = 0
+step = 1
+while lo &lt; n:
+    hi = lo + step if lo + step &lt; n else n
+    if t0[lo:hi] != t1[offset + lo : offset + hi]:
+        while hi - lo &gt; 1:
+            mid = (lo + hi) // 2
+            ...
+</code></pre>
+<p>先用翻倍窗口（1、2、4、8……）找到第一处不一致的大致范围，再在这个范围里二分找精确位置。每一次比较都是 C 层的 slice 对比，没有 Python 循环。对于共享 2000 个 token 的长前缀，这段比较几乎就是几个 slice 加法——这正是「每次请求都跑一遍 match_prefix」不会成为瓶颈的原因。</p>
+<p>另外，如果两边的 <code>extra_key</code> 或 <code>cache_salt</code> 不一致，<code>_check_compatible</code> 会直接抛错。这两个命名空间是刻意设计用来隔离的（LoRA 适配器、采样 salt 等），不允许跨命名空间「误命中」。</p>
+<h2>插入：匹配完，新算的 KV 怎么挂上去</h2>
+<p>匹配完之后，如果 <code>device_prefix_len &lt; len(prompt)</code>，说明还有一段后缀没算过。<code>RadixCache</code> 提供 <code>insert</code>，把这部分新 KV slot 下标挂到树上。</p>
+<p><code>insert</code> 的流程大致是：</p>
+<ol>
+<li>从 <code>match_prefix</code> 返回的最后一个节点出发；</li>
+<li>用 <code>params.key</code> 的后缀作为新节点的 <code>key</code>；</li>
+<li>调用 <code>token_to_kv_pool_allocator</code> 分配 KV slot 下标（这是第 10 章 <a href="10_basetokentokvpoolallocator.html">BaseTokenToKVPoolAllocator</a> 的事）；</li>
+<li>建一个 <code>TreeNode</code>，塞进 parent 的 <code>children</code>，<code>value</code> 是分配到的下标，<code>lock_ref</code> 从 0 开始；</li>
+<li>若这个新节点恰好和被淘汰区域重合，就把二者合并，保证树不断裂。</li>
+</ol>
+<p>一个请求通常就这样完成一次「匹配 + 插入」。下一个请求如果共享相同前缀，<code>match_prefix</code> 就能撞上这个新节点，把对应长度的 KV slot 直接拿去用，跳过重新计算。</p>
+<h2>淘汰与 lock_ref：活跃请求的护栏</h2>
+<p>现在问题来了。GPU 显存有限，树不可能无限长，总得清理。这就是 <code>EvictParams</code> 和 <code>evict</code> 的事。</p>
+<p>淘汰有两个约束：</p>
+<ol>
+<li>**活跃请求正在用的节点不能动。**用户 A 正在解码，你把他 prompt 的 KV 从显存里删掉，下一次 attention 就会读到一堆垃圾。</li>
+<li>**淘汰要按策略来。**是 LRU（最近最少使用）？还是 LFU（最少命中）？</li>
+</ol>
+<p>这就是 <code>lock_ref</code> 的用途。<strong>每个被活跃请求引用的节点，<code>lock_ref</code> 加 1</strong>；请求结束、释放 KV 时，<code>lock_ref</code> 减 1。只有 <code>lock_ref == 0</code> 的节点，才可能进入「可淘汰」集合。</p>
+<p><code>RadixCache</code> 里维护了一个 <code>evictable_leaves</code> 集合。只有<strong>叶子节点</strong>（没有 children）且 <code>lock_ref == 0</code>，才真正可被回收。为什么必须从叶子开始？因为树是共享的：如果你把中间一段 KV 删了，它所有后代的 <code>value</code> 都会变成悬空指针。从叶子开始，保证删掉的永远是「这条路径的末端」，没有后代依赖它。删掉一个叶子之后，它的 parent 可能变成新叶子，于是又被推进 <code>evictable_leaves</code>——这就是「从叶往根连锁清理」的入口。</p>
+<p>策略方面，<code>RadixCache.__init__</code> 里根据 <code>eviction_policy</code> 字段挑选具体算法：</p>
+<pre><code class="language-python">self.eviction_strategy = get_eviction_strategy(
+    &quot;lru&quot; if self.disable else self.eviction_policy,
+    None if self.disable else params.eviction_policy_config,
+)
+</code></pre>
+<p>（<code>python/sglang/srt/mem_cache/radix_cache.py:322</code> 附近，<code>get_eviction_strategy</code> 的 import 在 <code>radix_cache.py:50</code> 附近 待核）</p>
+<p>LRU 用 <code>last_access_time</code> 排序，LFU 用 <code>hit_count</code> 排序。因为 <code>TreeNode</code> 定义了 <code>__lt__</code> 按 <code>last_access_time</code> 比较，把 <code>evictable_leaves</code> 塞进一个 heap，就是一个现成的优先队列。</p>
+<h2>一次请求的旅程</h2>
+<pre class="mermaid">sequenceDiagram
+    participant S as Scheduler
+    participant C as RadixCache
+    participant T as TreeNode
+    participant A as Allocator
+    S->>C: Match prefix for prompt tokens
+    C->>T: Walk from root by child key
+    T-->>C: Longest matching node
+    C-->>S: Match result with prefix length
+    S->>C: Insert new suffix tokens
+    C->>A: Allocate KV slots for new nodes
+    A-->>C: Allocated indices
+    C->>T: Attach new child with value
+    T-->>C: Insert result
+    C-->>S: Insert complete
+</pre>
+<p>这张图也把本章和下一章的关系画进去了：<code>RadixCache</code> 只负责「哪段 token 缓存了、哪段没缓存、谁还在用」，真正<strong>分配显存 slot</strong>的是 allocator（第 10 章）。这也是为什么 <code>RadixCache</code> 的构造函数里需要拿到 <code>token_to_kv_pool_allocator</code>。</p>
+<h2>一些角落：哈希与事件</h2>
+<p><code>TreeNode</code> 上还有两个不太显眼的字段：<code>hash_value</code> 和 <code>event_hash_value</code>。前者是这段 token 序列按 <strong>page</strong> 切出来的哈希列表，用于外部 KV events（缓存被淘汰、命中时向外部系统发事件，<code>KVCacheEventRecorder</code> 在 <code>RadixCache.__init__</code> 里建）；后者专门给「命名空间感知」的事件用。之所以不直接用 token id 当哈希键，是因为 token id 数组太长，做事件 payload 不合适。</p>
+<p>另外，<code>RadixCache</code> 支持 <code>disable</code>：整棵树退化为一个「不缓存、不匹配」的空壳，所有 KV 请求都走 allocator 现分。这在调试、以及某些对确定性有强要求的场景下有用。</p>
+<h2>设计取舍</h2>
+<p>为什么是基数树而不是哈希表？取舍点很清楚：</p>
+<ul>
+<li><strong>哈希表</strong>：O(1) 查整串，但只能共享<strong>完全相同</strong>的 prompt，无法共享前缀。命中率低。</li>
+<li><strong>基数树</strong>：一次匹配 O(前缀长度 / page_size)，支持任意长度的前缀共享。命中率高。但每个节点多几个指针（<code>children</code>、<code>parent</code>、<code>lock_ref</code>、时间戳），内存有额外开销。</li>
+<li><strong>朴素列表扫描</strong>：O(N) 匹配所有缓存条目，N 是缓存条目数，服务一多就崩。不可行。</li>
+</ul>
+<p>第二个取舍是<strong>按 page 对齐匹配</strong>。匹配结果会被向下取整到 <code>page_size</code> 的倍数（<code>RadixKey.match_at</code> 最后对 <code>page_size</code> 做一次取整）。为什么？因为 allocator 是分页分配的，你不能只共享「2.5 页」——那半页的 KV slot 还是得重算重写。对齐会让 <code>device_prefix_len</code> 偶尔比理论值短一点，但换来的是「共享的就是真正能共享的」。</p>
+<p>第三个取舍是<strong>淘汰按叶子的连锁反应</strong>。从叶子淘汰，保证删掉的是路径末端，没有后代依赖。代价是：如果一个叶子被大量请求共享（比如系统提示节点），它会被多个请求的 <code>lock_ref</code> 顶着，短期很难淘汰，内存压力会被挤到中段节点上。这也是 SGLang 允许切换 <code>--radix-eviction-policy</code>（LRU / LFU）的原因——不同分布下最优策略不一样。</p>
+<p>最后是<strong>并发安全</strong>。<code>RadixCache</code> 本身不是线程安全的。它假定调用方（通常是 scheduler）串行地调用 <code>match_prefix</code>、<code>insert</code>、<code>evict</code>。这是刻意的：给 KV cache 的锁要跨调度器、跨 TP worker 加，成本比「每次调度重排一遍」高得多。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：RadixCache 为什么用基数树而不是哈希表？</strong></p>
+<p>答：哈希表只能按整串匹配，相同前缀但不同后缀的两条 prompt 无法共享；基数树按前缀分叉，恰好对应 KV cache「前缀可复用」的物理特性，命中率显著更高。代价是每次匹配要走一遍树，不过 <code>RadixKey.match_at</code> 里用「指数搜索 + 二分」把长前缀的比较压到接近常数时间（<code>python/sglang/srt/mem_cache/radix_cache.py:189</code> 附近 待核）。边界：如果用户 prompt 随机性极强、前缀几乎不重合，树的命中率优势就会消失，反而是哈希表更简单。</p>
+<p><strong>Q2：<code>lock_ref</code> 是什么？为什么淘汰必须从叶子开始？</strong></p>
+<p>答：<code>lock_ref</code> 是引用计数，表示多少个活跃请求正在读这段 KV。<code>lock_ref &gt; 0</code> 的节点不能被淘汰，否则活跃请求的 attention 会读到垃圾数据。淘汰从叶子开始，是因为树上任意一个节点被回收，它全部后代节点的 <code>value</code> 都会变成悬空指针；叶子没有后代，可以安全回收。回收叶子后 parent 可能变成新叶子，因此会触发连锁再回收。常见错误：一次性把 <code>evictable_leaves</code> 全删掉，却没检查「父节点是否变成新叶子」，导致本可以回收的中间节点一直占着内存。</p>
+<p><strong>Q3：为什么匹配结果要按 <code>page_size</code> 对齐？</strong></p>
+<p>答：allocator 是分页分配 KV slot 的，「共享半页」在物理上做不到——那半页的 KV 你仍然需要重新写入，对齐恰好可以避免「看似共享、实则需要补写」的浪费。对齐会让返回的 <code>device_prefix_len</code> 略小于真实共享量，但语义清晰。常见错误：把 page_size 当成纯粹的性能参数，看不到它其实是「分配器粒度」。</p>
+<p><strong>Q4：<code>extra_key</code> 和 <code>cache_salt</code> 有什么区别？</strong></p>
+<p>答：两者都用于命名空间隔离，但隔离的范围不一样。<code>extra_key</code> 主要隔离模型语义层面的缓存（例如 LoRA 适配器：同一适配器可以共享，不同适配器之间不能）；<code>cache_salt</code> 隔离的是采样/用户层面的随机性（例如用户要求加一个随机 salt，防止不同用户间的 KV 被意外复用）。判断时看 <code>_check_compatible</code>：任何不一致都会让 <code>match</code> 直接抛错，而不会静默返回一个长度错误的匹配。</p>
+<p><strong>Q5：LRU 和 LFU 淘汰策略，什么时候选哪个？</strong></p>
+<p>答：LRU 适合「最近访问过就会再访问」的场景，例如对话的多轮上下文；LFU 适合「少数系统提示被大量请求共享」的场景，例如所有请求都带同一段 2000 字系统提示，该段无论访问时间都应当保留。SGLang 在 <code>RadixCache.__init__</code> 里通过 <code>get_eviction_strategy</code> 做选择（<code>python/sglang/srt/mem_cache/radix_cache.py:322</code> 附近 待核）。常见错误：认为 LRU 一定优于 LFU——在「系统提示主导」的负载下，LRU 会因为「每次请求都刷新了系统提示的时间戳」而把一些真正冷门的共享段落反复进出，「看起来在缓存、实际没有」。</p>
+<h2>下一章：从「该不该淘汰」到「到底怎么分配」</h2>
+<p>到现在为止，<code>RadixCache</code> 一直把「取 KV slot 下标」这件事<strong>转包</strong>给 allocator——它自己只对着 <code>token_to_kv_pool_allocator</code> 说「给我几个 slot」。那么 allocator 到底怎么知道哪些 slot 是空的？分页和非分页的分配器有什么不同？paged allocator 里 <code>free_pages</code> 和 <code>release_pages</code> 这两个队列是干什么的？<code>need_sort</code> 为什么要区分？这些就是下一章 <a href="10_basetokentokvpoolallocator.html">BaseTokenToKVPoolAllocator</a> 要回答的问题。</p>
+<nav class="bottom"><span><a href="08_tpmodelworker.html">← TpModelWorker</a></span><span><a href="10_basetokentokvpoolallocator.html">BaseTokenToKVPoolAllocator →</a></span></nav>
+</body>
+</html>

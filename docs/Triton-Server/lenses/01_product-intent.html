@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>产品意图 — Triton-Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>产品意图 — Triton-Server</h1>
+<p><em>从代码反推的产品故事。</em></p>
+<h2>卖点</h2>
+<blockquote>
+<p>它就像 Spotify，不过不是歌曲，而是 AI 模型：你把模型文件夹放进一个库中，启动一个服务器，任何应用都能通过 HTTP 向指定名称的模型请求预测，即使这些模型是用不同框架构建的。</p>
+</blockquote>
+<h2>痛点</h2>
+<blockquote>
+<p>Priya 是一名大二本科生，明天要交一个调用 OpenAI API 的聊天机器人演示，但她实验室的 GPU 通过 Triton 为开源模型提供服务，于是她整晚都在手动修改每个请求，以匹配服务器期望的字段。真正的竞争对手不是另一个服务器；而是她在不同项目之间不断打补丁、复制粘贴的那个脆弱 Python 中间层。</p>
+</blockquote>
+<h2>它的定位</h2>
+<h3>它放弃了什么</h3>
+<ul>
+<li>它无法成为最快的单 LLM 服务器，因为它继承了所接入引擎（vLLM、TensorRT-LLM、PyTorch）的速度。</li>
+<li>让单个 LLM 运行起来比 <code>'vllm serve'</code> 需要更多步骤——你要构建模型仓库、编写 config.pbtxt，并拉取数 GB 的容器。</li>
+<li>新的 LLM 功能会在上游引擎发布之后才到来，因为 Triton 必须让每个功能经由每个后端路由。</li>
+<li>容器镜像很大，因为它同时携带许多后端运行时。</li>
+<li>在基准测试中没有单一的“Triton 加速”可指，因为客户比较的是 Triton 内部的 vLLM 与 vLLM，而不是 Triton 与 vLLM。</li>
+</ul>
+<h3>它换来了什么</h3>
+<ul>
+<li>一个服务器在同一进程中服务 CV、LLM、嵌入和音频模型，因此团队不必为每个产品运行多个服务器。</li>
+<li>客户端代码在引擎替换后仍可用：你可以在同一 HTTP 端点背后从 vLLM 迁移到 TensorRT-LLM，而无需更改应用。</li>
+<li>集成模型（Ensembles）和业务逻辑脚本（Business Logic Scripting）将模型串联为一个请求，因此团队无需添加外部编排器即可交付多步流水线。</li>
+<li>服务器接受 OpenAI、KServe、gRPC 和 HTTP 请求，因此可吸收客户端已经采用的任何格式。</li>
+<li>后端作者（PyTorch、ONNX、OpenVINO、vLLM、TensorRT-LLM）作为扩展接入 Triton，而不是作为单独产品竞争。</li>
+</ul>
+<h3>为什么现有厂商无法复制这一点</h3>
+<p>现有厂商的全部卖点是“我们的引擎比替代方案更快”，因此让引擎可替换会抹去客户真正付费购买的东西。vLLM 和 TGI 靠自有引擎取胜，TorchServe 靠作为 PyTorch 的家园取胜，NIM 靠以许可证形式销售 NVIDIA 最好的引擎取胜——每一个都会因为变成引擎中立而自我蚕食。Triton 从未承诺只用一种引擎，因此添加新后端只会增加其可服务客户，而不会稀释其身份。</p>
+<pre class="mermaid">flowchart LR
+  A["Tuned single engine"] --> B["Engine is the moat"]
+  B --> C["Cannot host rivals"]
+  C --> D["Triton hosts rivals"]
+</pre>
+<h3>并排对比</h3>
+<p><strong>维度</strong></p>
+<ul>
+<li><strong>可替换引擎</strong>：同一服务器可以在一个共享请求接口背后运行多个不同的推理引擎。</li>
+<li><strong>服务多种类型</strong>：同一服务器并排托管计算机视觉、语言和嵌入模型，而不仅仅是 LLM。</li>
+<li><strong>内置流水线</strong>：你可以在服务器内部将多个模型串联为一个请求，而无需添加外部编排器。</li>
+<li><strong>多种协议</strong>：客户端可以用多种不同的请求格式调用服务器，而不仅仅是一种。</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>产品</th>
+<th>可替换引擎</th>
+<th>服务多种类型</th>
+<th>内置流水线</th>
+<th>多种协议</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>Triton Inference Server</strong></td>
+<td><strong>是</strong>。构建脚本列出十多个后端（vLLM、TensorRT-LLM、PyTorch、ONNX、OpenVINO、Python），它们都响应同一请求路径。</td>
+<td><strong>是</strong>。README 列出 TensorRT、PyTorch、ONNX、OpenVINO、Python 和 RAPIDS FIL 后端，覆盖 CV、NLP、推荐系统和音频。</td>
+<td><strong>是</strong>。README 记录了集成模型（ensemble models）和业务逻辑脚本（Business Logic Scripting），用于将模型串联为一个请求。</td>
+<td><strong>是</strong>。README 列出 HTTP/REST 和 gRPC，python/openai 提供 OpenAI 兼容前端，前端还可以启动 KServe 前端。</td>
+</tr>
+<tr>
+<td><strong>vLLM</strong></td>
+<td><strong>锁定</strong>。vLLM 的卖点是其自有 PagedAttention 引擎，不存在在其 API 背后运行其他引擎的模式。</td>
+<td><strong>LLM</strong>。vLLM 专注于文本生成和嵌入模型，而非通用计算机视觉工作负载。</td>
+<td><strong>无</strong>。一个模型服务一个端点；多步链路由外部工具组装。</td>
+<td><strong>OpenAI</strong>。客户端只使用 OpenAI 兼容协议。</td>
+</tr>
+<tr>
+<td><strong>Hugging Face TGI</strong></td>
+<td><strong>锁定</strong>。TGI 运行 Hugging Face 自有优化引擎，没有接入其他引擎的插槽。</td>
+<td><strong>LLM</strong>。TGI 面向 Hugging Face hub 中的文本生成模型。</td>
+<td><strong>无</strong>。TGI 每个进程服务一个模型；链路留给外部工具。</td>
+<td><strong>两个</strong>。TGI 暴露自有生成 API 以及 OpenAI 兼容聊天端点。</td>
+</tr>
+<tr>
+<td><strong>TorchServe</strong></td>
+<td><strong>锁定</strong>。TorchServe 底层只执行 PyTorch 和 TorchScript 模型。</td>
+<td><strong>仅 PyTorch</strong>。任何 PyTorch 模型都可用，但它不是 TensorRT、ONNX 或 OpenVINO 模型的宿主。</td>
+<td><strong>部分</strong>。TorchServe Workflows 在服务器内部串联处理器，但处理器必须是 PyTorch 模型。</td>
+<td><strong>仅自有</strong>。TorchServe 暴露自有 REST 和 gRPC 接口，而不是 OpenAI 或 KServe 接口。</td>
+</tr>
+<tr>
+<td><strong>NVIDIA NIM</strong></td>
+<td><strong>锁定</strong>。NIM 是专有产品，在 API 背后运行 NVIDIA 自有 TensorRT-LLM 栈。</td>
+<td><strong>精选目录</strong>。NIM 提供固定目录的预优化模型，主要是 LLM，外加少量 CV 和 RAG 模型。</td>
+<td><strong>部分</strong>。NIM 包含 LLM 专用的串联辅助工具，但不是通用多模型 DAG 构建器。</td>
+<td><strong>OpenAI</strong>。NIM 客户端使用 OpenAI 兼容 API。</td>
+</tr>
+</tbody>
+</table>
+<h2>隐藏在代码中</h2>
+<h3>OpenAI 兼容的 LLM 前端</h3>
+<p><em>python/openai/openai_frontend/main.py, python/openai/openai_frontend/frontend/fastapi_frontend.py, python/openai/openai_frontend/engine/triton_engine.py</em></p>
+<p>Triton 押注“OpenAI 兼容”正在成为通用 LLM API，并且位于该 API 背后的一方比运行 GPU 的一方更有价值。该仓库现在为 vLLM 和 TensorRT-LLM 后端提供了一个 schema 兼容的前端，而这一前端在主产品页面上不可见。</p>
+<h3>流式工具调用解析器</h3>
+<p><em>python/openai/openai_frontend/engine/utils/tool_call_parsers/ (llama3, mistral)，main.py 中的 <code>--tool-call-parser</code> 标志</em></p>
+<p>LLM 使用的下一阶段是智能体式的，模型会在 token 流式传输过程中发出工具调用。将针对每个模型系列的输出解析器编码到服务层中，是对模型输出形态的硬性承诺；这表明 Triton 希望在智能体决定调用函数时处在回路中，而不仅仅是在聊天完成时。</p>
+<h3>动态模型加载与卸载</h3>
+<p><em>python/openai/openai_frontend/frontend/fastapi/routers/model_management.py, <code>POST /v1/models/{model_name}/load|unload</code></em></p>
+<p>OpenAI API 没有加载/卸载概念；Triton 发明了一个。这是一个押注：平台会在共享 GPU 上托管许多大型模型，并按需交换它们，而不是为每个模型进行一次部署。它把 Triton 从按模型运行的守护进程转变为多模型服务运行时。</p>
+<h3>多 LoRA 适配器路由</h3>
+<p><em><code>--lora-separator</code> 位于 python/openai/openai_frontend/main.py，<code>_parse_lora_configs</code> 位于 engine/utils/triton.py，<code>multi_lora.json</code> 约定</em></p>
+<p>押注微调将碎片化为按客户和按任务的适配器，并且为每个适配器配置一整块 GPU 在经济上是错误的。从单个服务器在一个基础模型上叠加许多适配器，是 LLM 微调业务的高杠杆策略。</p>
+<h3>用于 RAG 的 Embeddings 端点</h3>
+<p><em>python/openai/openai_frontend/frontend/fastapi/routers/embeddings.py, <code>POST /v1/embeddings</code></em></p>
+<p>在 OpenAI 客户端已经理解的 schema 中，与生成一同提供 embeddings，是一个押注：RAG 是大多数推理流量将增长的地方。它也是一条范围边界：向量离开 Triton，而检索数据库是他人的产品。</p>
+<h3>自我防御的 HTTP 中间件</h3>
+<p><em>python/openai/openai_frontend/frontend/fastapi/middleware/api_restriction.py, middleware/request_size.py, <code>--openai-restricted-api</code> 和 <code>--http-max-input-size</code></em></p>
+<p>一个悄然有趣的假设：前端应当在没有 L7 代理的情况下保护自身。刻意采用简单的 header 对，而不是 JWT/OAuth，意味着运维人员可以在几乎零身份基础设施的情况下，将公共推理与管理端模型管理分开；同时，流式字节计数器可强化对畸形或恶意客户端的防护，这些客户端会在验证之前填满内存。</p>
+<h3>通过 Python wheels 的可嵌入服务器</h3>
+<p><em>build.py 将 <code>tritonserver-*.whl</code> 和 <code>tritonfrontend-*.whl</code> 安装到 /opt/tritonserver/python；python/openai/openai_frontend/main.py 直接导入 <code>tritonserver</code></em></p>
+<p><code>pip install tritonserver</code> 将部署模型从 sidecar 二进制反转为可导入库。这使得可以将 Triton 嵌入 notebook、CLI 和 SDK 中，并且打破了 LLM 应用中“服务”与“调用”的边界——同一个 Python 进程可以同时持有模型和应用程序代码。</p>
+<h2>有意缺失</h2>
+<h3>原生推理 API 无认证</h3>
+<p><em><code>--openai-restricted-api</code> 仅存在于 python/openai/.../api_restriction.py 下；<code>TRITON_ENABLE_HTTP</code> / <code>TRITON_ENABLE_GRPC</code> 服务器在代码库内没有认证中间件；docs/customization_guide/deploy.md 将此事交由代理处理。</em></p>
+<p>使 Triton 保持为纯粹的推理原语，并让运维人员使用 envoy/istio/nginx 处理身份，但一旦有人对 8000/8001 做端口转发，它默认就不安全。推理容量是最值得窃取的东西，因此这迫使每个团队在生产上线前都要了解代理方案。</p>
+<h3>无内置多租户</h3>
+<p><em>单一 <code>--model-repository</code> 路径；请求 schema 中没有 tenant 字段；服务器中没有账户、配额或命名空间；deploy/ 示例假定每个 pod 或命名空间一个实例。</em></p>
+<p>隔离是按部署形态实现的，这可随 Kubernetes 扩展，但使得在具有 SLA 的租户之间以低成本共享 GPU 变得不可能。任何 SaaS 集成都必须要么过度预置实例，要么自建路由器——这会带来冷启动和容量成本，并把成本建模推给客户。</p>
+<h3>无持久化异步批处理队列</h3>
+<p><em>HTTP/gRPC 前端是同步请求/响应；此仓库中没有任何东西会持久化入站请求；批处理评分通常使用 perf_analyzer 或外部作业运行器。</em></p>
+<p>使产品更专注于低延迟在线推理。批处理评分必须在外部编排（Ray、Spark、K8s Jobs），这本身没问题，直到某个团队期望一个产品同时服务聊天和回填。风险：有每小时批处理作业的用户会运行第二套技术栈，而不是 Triton。</p>
+<h3>无向量存储或 RAG 索引</h3>
+<p><em><code>routers/embeddings.py</code> 只返回向量；仓库中任何地方都没有索引代码、没有 /v1/search、没有相似度端点。</em></p>
+<p>Triton 拒绝成为数据库。检索循环属于 pgvector、Milvus、LanceDB 或用户偏好的任何方案。风险：一个 OpenAI 兼容客户端同时调用 <code>/v1/embeddings</code> 和其向量数据库时，会发现其技术栈的一半在别处，推理服务器也变得不那么有黏性。</p>
+<h3>无限流或配额</h3>
+<p><em>通过 <code>/metrics</code> 将按模型统计信息导出为 Prometheus 文本；没有令牌桶、没有按密钥限流、没有配额配置；<code>--max-tool-call-parse-bytes</code> 限制某一路径上的负载大小，但不限制请求频率。</em></p>
+<p>信任部署层进行限流。对内部推理来说简单且开销低，但直接暴露给租户时不安全。风险：一个嘈杂的 <code>/v1/chat/completions</code> 客户端可能耗尽其他人的 KV 缓存和批处理槽位，而进程内没有可阻止它的调节项。</p>
+<h3>无 Web UI 或仪表板</h3>
+<p><em>只有 JSON <code>/v1/*</code> 路由和 <code>/metrics</code>；FastAPI 自动生成的 <code>/docs</code> 是 OpenAPI，不是管理控制台；没有用于模型管理的 HTML 路由。</em></p>
+<p>可观测性是与 Prometheus/Grafana 集成，而不是定制 UI——对于运行在 Kubernetes 内部的组件来说，这是有意为之。风险：运维人员如果不使用 <code>curl /v1/models</code> 和指标仪表板，就无法看到已加载了什么或哪里承压，这会拖慢 SRE 团队之外任何人的上手速度。</p>
+
+</body>
+</html>

@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ModelRunner</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 7: ModelRunner</h1>
+<p>凌晨三点，你的脚本跑到了第 100 个 step。<code>Worker.execute_model_step</code> 里那四个节拍——前向、后处理、采样、再后处理——已经在第 6 章拆开看过了。但如果你把断点打在 <code>self.model_runner.execute_main_model(...)</code> 这一行上，会发现一个奇怪的事实：<code>Worker</code> 手里只有一串 C++ 的 <code>SequenceMetadata</code> 对象，而 GPU 只认识 <code>torch.Tensor</code>。</p>
+<p>从「一屋子订单」到「一次 GPU kernel launch」，中间隔着一段没人愿意在 <code>Worker</code> 里写、但又必须有人写的脏活：把每个请求的 token id、位置、KV block 表、采样参数，一个一个填进张量；把 batch 不够长的部分用 placeholder 补齐；把模型前向包在「禁止 CUDA 同步」的笼子里；把采样器需要的索引算好递过去。</p>
+<p>干这些活的人，就是本章的主角：<code>ModelRunner</code>。</p>
+<blockquote>
+<p>说明：本章的 <code>path:line</code> 引用对应写作时的代码快照，行号可能随版本漂移；如果对不上，请按函数名搜索。</p>
+</blockquote>
+<hr />
+<h2>一、厨师与备菜助手</h2>
+<p>第 6 章说过，<a href="06_worker.html">Worker</a> 是厨房里掌勺的厨师：它决定这一 step 的四个节拍怎么排，ZOS 打开时怎么把上一步的后处理和这一步的前向重叠起来。但厨师不会自己去冰箱翻食材，也不会自己磨刀——那是备菜助手的事。</p>
+<p><code>ModelRunner</code> 就是这位助手。它的职位描述只有一句话：<strong>把 <code>SequenceMetadata</code> 列表变成模型能吃的一顿饭，然后把模型吐出来的东西变成采样器能吃的下一顿。</strong></p>
+<p>它坐在 <code>WorkerBase</code> 的构造流程里，被 <code>Worker</code> 持有。你在 <code>deepinfer/worker/model_runner.py:58</code>（待核）能看到它的类声明，在 <code>deepinfer/worker/worker.py:108</code>（待核）能看到 <code>Worker.execute_model_step</code> 把「前向」这一步整个外包给它：</p>
+<pre><code class="language-python">main_model_output = self.model_runner.execute_main_model(
+    seq_metadata_list, self.gpu_cache, metadata_zos=metadata_zos, total_q=total_q
+)
+</code></pre>
+<p>注意这一行的输入输出：进去的是 <code>seq_metadata_list</code>（C++ 侧订单的视图），出来的是 <code>MainModelOutput</code>（里面有 <code>model_output</code> 和 <code>input_metadata</code>）。这中间发生的所有事情，<code>Worker</code> 都不关心。</p>
+<p>备菜助手有个特点：<strong>它不懂菜谱，但它知道每道菜要什么形状的盘子。</strong> <code>ModelRunner</code> 不关心 DeepSeek 模型内部有几层 attention、MoE 怎么路由——那是 <code>Model</code> 的事；它只关心「这一 step 的输入应该长什么样」。</p>
+<hr />
+<h2>二、一次 decode step 的三个动作</h2>
+<p>把 <code>execute_model_step</code> 里属于 <code>ModelRunner</code> 的部分单独拎出来，一次 decode step 会经过三个动作，像一条流水线：</p>
+<pre class="mermaid">sequenceDiagram
+    participant W as Worker
+    participant MR as ModelRunner
+    participant MM as Metadata
+    participant M as Model
+    participant S as Sampler
+    W->>MR: execute main model
+    MR->>MM: build input metadata
+    MM-->>MR: device tensors
+    MR->>M: launch forward
+    M-->>MR: hidden states
+    MR-->>W: main model output
+    W->>MR: execute sample
+    MR->>S: launch sampler
+    S-->>MR: sampler output
+    MR-->>W: sampler output
+</pre>
+<p>三个动作分别是：</p>
+<ol>
+<li><strong>备菜</strong>：<code>_prepare_input</code> 把 <code>SequenceMetadata</code> 列表翻译成 <code>InputMetadata</code>（一堆已经搬到 GPU 上的张量）。</li>
+<li><strong>开火</strong>：<code>execute_main_model</code> 调用模型前向；decode 时如果命中 CUDA graph，就是一次 <code>replay</code>。</li>
+<li><strong>装盘</strong>：<code>execute_sample</code> 准备 <code>SamplerInputs</code>，调用采样器，把 <code>SamplerOutput</code> 交回给 <code>Worker</code>。</li>
+</ol>
+<p><code>Worker</code> 只负责决定「什么时候做这三个动作、和上一步的后处理怎么重叠」，具体怎么做，全在 <code>ModelRunner</code> 里。</p>
+<hr />
+<h2>三、动作一：把订单翻译成食材</h2>
+<h3>为什么不能直接喂 <code>SequenceMetadata</code></h3>
+<p><a href="03_sequence.html">Sequence</a> 那张订单单是 C++ 结构体，里面存的是 <code>std::vector&lt;int&gt;</code> 的 token id、<code>std::vector&lt;int&gt;</code> 的 block table、Python 对象的采样参数。GPU kernel 不认识 <code>std::vector</code>，也不认识 Python 对象；它只认识一块连续的显存和几个 dtype、shape。</p>
+<p>所以每次前向之前，必须有人把这些「逻辑上的订单」拍扁成「物理上的张量」：这一 step 所有请求的 token 拼成一条 <code>input_ids</code>，每个 token 的位置拼成一条 <code>positions</code>，每个 token 要写进 KV cache 的哪个 slot 拼成一条 <code>slot_mapping</code>……这些字段的完整清单，是第 8 章 <a href="08_inputmetadata.html">InputMetadata</a> 的主题，本章不展开。</p>
+<p><code>ModelRunner</code> 在这一步的职责不是「知道每个字段是什么意思」，而是「把模型要的字段凑齐、搬到 GPU 上」。所以它把真正的字段构造委托给了模型自己：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:138（待核）
+input_metadata_dict = self.model.model_metadata.prepare_inputmetadata_dict(
+    self.block_size, seq_metadata_list, out_dict,
+    max_num_blocks=self.max_num_blocks, window_size=self.window_size, ...
+)
+</code></pre>
+<p>这一行是整章最关键的委派：<strong>模型通过自己的 <code>model_metadata</code> 告诉助手「我这种模型需要哪些输入字段」</strong>。V4 模型有 <code>kv_ca_index</code>、<code>positions_c</code>；多模态模型有 <code>images_raw</code>、<code>cu_seqlens_vit</code>。<code>ModelRunner</code> 不需要为每种模型写一个 if-else，它只负责调用、然后 <code>input_metadata_class(...)</code> 把 dict 包成一个对象。</p>
+<h3>两条备菜路径：eager 与 CUDA graph</h3>
+<p>备菜有两种端法，取决于这一步走不走 CUDA graph。</p>
+<p><strong>Eager 路径</strong>：把构造好的 <code>InputMetadata</code> 里每个张量 <code>.cuda(non_blocking=True)</code> 搬到 GPU。简单直接，但每一步都要重新分配、重新拷贝。</p>
+<p><strong>CUDA graph 路径</strong>：decode 的 batch 形状虽然会变，但 kernel 的调用序列是固定的。<code>CudaGraphRunner</code> 事先把一批常见 batch size 的前向录成图，运行时按这一 step 的 <code>total_q</code> 选一张不小于它的图，把真实请求和 padding 请求拼在一起，直接 <code>replay</code>：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:349（待核）
+if run_cuda_graph:
+    model_output = self.cuda_graph_runner.replay(cuda_graph_used)
+</code></pre>
+<p>这里的「padding 请求」就是 <code>_placeholder_seq_metadata</code> 造出来的假订单：<code>request_id</code> 是 <code>PLACEHOLDER_REQUEST_ID</code>，<code>block_table=[0]</code>，<code>seqlen_q=1</code>。它们不产生任何有意义的输出，只是把 batch 填到图要求的形状。真正的请求数量记在 <code>input_metadata.num_reqs</code> 里，采样器只看这个数，不看 padding。</p>
+<h3>CP 多卡时的分工</h3>
+<p>如果开了 context parallel（CP &gt; 1），备菜只在 driver rank 上做一次。其他 rank 不重复构造，而是通过 <code>broadcast_tensor_dict</code> 接收：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:213（待核，按 _prepare_input_follower 搜索）
+input_metadata_dict = broadcast_tensor_dict(src=0)
+</code></pre>
+<p>这是 <code>ModelRunner</code> 名字里「Runner」的另一层含义：它不只是单卡的执行器，还是 CP 组里输入元数据的唯一生产者。</p>
+<hr />
+<h2>四、动作二：开火</h2>
+<p><code>execute_main_model</code> 的骨架非常短：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:338（待核）
+input_metadata, total_q, run_cuda_graph, cuda_graph_used, graph_size = self._prepare_input(...)
+with forbid_cuda_sync():
+    if run_cuda_graph:
+        model_output = self.cuda_graph_runner.replay(cuda_graph_used)
+    else:
+        model_output = self.model(kv_caches=kv_caches, input_metadata=input_metadata)
+</code></pre>
+<p>三行代码，两个约束值得说。</p>
+<p><strong>第一个约束：<code>forbid_cuda_sync()</code>。</strong> 这个上下文管理器会在前向期间把任何隐式的 CUDA 同步变成错误。为什么？因为推理引擎的吞吐来自「CPU 一直往前跑，GPU 一直有活干」。如果在模型 forward 里不小心写了一个 <code>.item()</code> 或者 <code>.cpu()</code>，CPU 就会停下来等 GPU，整条流水线出现气泡。<code>ModelRunner</code> 用这个笼子把「模型代码不许同步」变成一条硬约束，而不是靠 code review。</p>
+<p><strong>第二个约束：前向不能碰后处理。</strong> 注意 <code>execute_main_model</code> 只负责 launch，不负责等结果。真正的 <code>sample_end_evt.synchronize()</code> 在 <code>Worker._post_process_step</code> 里（见 <a href="06_worker.html">Worker</a>）。<code>ModelRunner</code> 的边界很清楚：<strong>它发射 kernel，但不等待 kernel。</strong></p>
+<hr />
+<h2>五、动作三：装盘</h2>
+<p>模型吐出来的是 <code>CausalLMForwardOutput</code>，里面是一大块 <code>hidden_states</code>——这一 step 所有 token 的隐藏状态。但采样器不需要所有 token：prefill 时每个 prompt 只需要最后一个 token 的 logits；decode 时如果开了 MTP，还要把每个 draft token 的位置算进去。</p>
+<p>这个「从所有 token 里挑出该采样的那些」的索引，就是 <code>SamplerInputs</code>。<code>prepare_sampler_inputs</code> 把它算好：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:252（待核）
+sampler_inputs = prepare_sampler_inputs(
+    seq_metadata_list, self.nextn, yoco_prefill_truncation_mode, ...
+)
+</code></pre>
+<p>这里有个容易忽略的细节：YoCo 截断开启时，prefill 的实际输出 token 数比原始 prompt 短，采样位置要按截断后的布局算；而 decode 永远是 full 布局。所以同一个函数要传一个 <code>yoco_prefill_truncation_mode</code>，prefill 用真实模式，decode 传 <code>&quot;off&quot;</code>。</p>
+<p><code>execute_sample</code> 最后调用 <code>self.model.sample(...)</code>。如果开了 MTP（<code>self.nextn &gt; 0</code>），还要把 <code>kv_caches</code> 一起传进去，因为 MTP 的 draft forward 需要读写 KV cache。</p>
+<p>采样完之后，<code>Worker</code> 会调 <code>ModelRunner.post_process</code>。它做两件事：执行 <code>sampler_output.post_funcs</code> 里挂着的延迟闭包（比如 prompt logprobs 的 <code>tolist()</code>、EPLB 的统计），以及 flush CUDA timer。这些工作放在这里而不是采样 kernel 里，是因为它们是 CPU 侧的后处理，可以和下一步的前向重叠。</p>
+<hr />
+<h2>六、两个旁路：profile 与 capture</h2>
+<p>除了正常推理，<code>ModelRunner</code> 还负责两个「看起来不像推理」的动作。</p>
+<h3>profile_run：先空跑一遍，才知道能装多少 KV</h3>
+<p>引擎启动时，<a href="02_llmengine.html">LLMEngine</a> 需要知道「这块 GPU 还剩多少显存能给 KV cache」。它不能靠猜，因为模型权重、激活、临时 buffer 的确切占用只有跑起来才知道。于是 <code>ModelRunner.profile_run</code> 用<strong>最坏情况</strong>的 dummy 输入跑一次完整前向：</p>
+<pre><code class="language-python"># deepinfer/worker/model_runner.py:445（待核，按 profile_run 搜索）
+profile_seq_lens_q, profile_seq_lens_k = self._build_prompt_profile_seq_lens(...)
+</code></pre>
+<p>它构造 <code>max_num_seqs</code> 条假请求，每条的长度按 <code>max_num_batched_tokens</code> 分配，第一条的 <code>seqlen_k</code> 拉到 <code>runtime_max_model_len</code>——这是为了让 attention 的 KV 读取量达到峰值。跑完之后，<code>profile_num_available_blocks</code> 就能算出剩余显存能切出多少个 block，交给 <a href="05_blockmanager.html">BlockManager</a>。</p>
+<p>这个动作的代价是启动时多跑一次前向（几秒），换来的是精确的 KV 预算。如果跳过它，要么 KV 分配过多导致 OOM，要么分配过少浪费显存。</p>
+<h3>capture_model：把 decode 前向录成录像带</h3>
+<p>CUDA graph 的录制也在这里。<code>capture_model</code> 遍历所有会被用到的 batch size，用 placeholder 请求跑一遍前向，把 kernel 序列录下来。录制期间不能用任何动态 shape 的操作，所以 <code>_placeholder_seq_metadata</code> 的 <code>seqlen_q=1</code>、<code>block_table=[0]</code> 必须严格固定。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么把 <code>ModelRunner</code> 和 <code>Worker</code> 分开？</strong></p>
+<p><code>Worker</code> 管的是「时间」：这一步先 forward 还是先 post-process 上一步、ZOS 怎么重叠、采样完什么时候 sync。<code>ModelRunner</code> 管的是「空间」：输入张量长什么样、模型怎么调、采样索引怎么算。分开之后，换模型架构只需要换 <code>model_metadata</code> 和 <code>InputMetadata</code> 子类，<code>Worker</code> 的编排逻辑一行不动。</p>
+<p>代价是调用链变长：<code>Worker → ModelRunner → model.model_metadata → InputMetadata</code>。初学者读代码时容易在 <code>prepare_inputmetadata_dict</code> 这一层迷路，因为它藏在模型对象里，而不是 <code>ModelRunner</code> 里。</p>
+<p><strong>为什么字段构造放在模型侧，而不是 <code>ModelRunner</code> 里？</strong></p>
+<p>因为不同模型的输入字段差异太大。V4 需要 <code>kv_ca_index</code> 这种压缩注意力索引，VL 模型需要 <code>images_raw</code> 这种多模态字段。如果 <code>ModelRunner</code> 里写一个巨大的 if-else，每加一个模型就要改一次核心执行器。把构造下放给 <code>model_metadata</code>，<code>ModelRunner</code> 就变成了一个「通用搬运工」——它只认 <code>InputMetadata</code> 这个接口，不认具体字段。</p>
+<p>代价是 <code>ModelRunner</code> 对输入字段完全「无知」：它不知道 <code>total_q</code> 和 <code>num_reqs</code> 的区别，也不知道 <code>slot_mapping</code> 为什么有 <code>-1</code>。这些知识分散在各模型的 <code>model_metadata</code> 里，调试时要跟着模型走。</p>
+<p><strong>CUDA graph 的取舍</strong></p>
+<p>省下的是每步几十个 kernel 的 launch 开销（decode 时可能占 step 时间的 20%–40%），付出的是：padding 浪费的算力（batch 从 7 选到 8，多算一个假请求）、capture 时占用的显存、以及「输入必须固定形状」带来的约束。所以 prefill 不走 CUDA graph——prefill 的 <code>total_q</code> 从 1 到几万都有可能，录不过来；只有 decode 的 <code>total_q ≤ max_num_seqs × (1 + nextn)</code> 是有限集合。</p>
+<p><strong>profile_run 的取舍</strong></p>
+<p>多跑一次前向换精确预算。如果模型支持 <code>load_format=&quot;dummy&quot;</code>，profile 用的甚至是随机权重，只关心显存形状不关心数值。代价是启动时间，收益是「不会因为 KV 分配拍脑袋而 OOM」。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>ModelRunner</code> 和 <code>Worker</code> 的边界在哪里？为什么不合并成一个类？</strong></p>
+<p>答案骨架：<code>Worker</code> 负责 step 级编排——四个节拍的顺序、ZOS 下前向与后处理的重叠、采样完成事件的同步；<code>ModelRunner</code> 负责单次前向的内部细节——输入张量构造、CUDA graph 选择、采样输入准备。分开的收益是「换模型不改编排，改编排不改模型」。代价是调用链变长、调试时要跨两层。边界判断标准：<strong>如果一段逻辑和「模型输入长什么样」有关，它属于 <code>ModelRunner</code>；如果和「什么时候做」有关，它属于 <code>Worker</code>。</strong></p>
+<p>常见错误答案：说 <code>ModelRunner</code> 是「模型的一层封装」。这会忽略它其实不持有模型权重（权重在 <code>self.model</code> 里），它持有的是一堆执行策略（cuda graph runner、block size、max_num_blocks）。</p>
+<p><strong>Q2：CUDA graph 在 LLM 推理里怎么用？为什么 decode 能录、prefill 不能？</strong></p>
+<p>答案骨架：CUDA graph 把一串 kernel launch 录成一张图，replay 时只发一次 API 调用，省掉每步几十次 launch 的 CPU 开销。decode 的 batch 形状是有限集合（<code>total_q</code> 从 1 到 <code>max_num_seqs × (1+nextn)</code>），可以枚举录制；prefill 的 <code>total_q</code> 取决于 prompt 长度，从 1 到几万，不可能全覆盖。所以 <code>ModelRunner</code> 只在 <code>not is_prompt and self.use_cuda_graph</code> 时走 replay，prefill 走 eager。</p>
+<p>常见错误答案：说「CUDA graph 能加速计算」。它加速的是 launch，不是 kernel 本身；计算量不变，padding 还会多算一点。</p>
+<p><strong>Q3：<code>profile_run</code> 为什么必须在分配 KV cache 之前跑？它测的是什么？</strong></p>
+<p>答案骨架：KV cache 的大小取决于「模型权重 + 激活 + 临时 buffer 之外还剩多少显存」，这个值只有跑一次最坏情况的前向才能测准。<code>profile_run</code> 构造 <code>max_num_seqs</code> 条请求、把第一条的 <code>seqlen_k</code> 拉到 <code>runtime_max_model_len</code>，让 attention 的 KV 读取和 MoE 的 dispatch 都达到峰值，然后读峰值显存。跑完之后 <code>profile_num_available_blocks</code> 用剩余显存除以 <code>bytes_per_block</code> 得到 block 数。</p>
+<p>常见错误答案：说它「测模型精度」或「预热」。它不关心数值，只关心显存曲线。</p>
+<p><strong>Q4：<code>InputMetadata</code> 为什么要按模型分不同子类？如果所有模型共用一套字段会怎样？</strong></p>
+<p>答案骨架：不同模型的 attention 机制不同——V4 有压缩 KV 和 sparse index，需要 <code>kv_ca_index</code>、<code>positions_c</code>；VL 模型需要图像 patch 的 <code>cu_seqlens_vit</code>。共用一套字段意味着每个 kernel 都要处理大量「这个字段为 None」的分支，或者把无关字段也搬上 GPU 浪费带宽。分子类之后，<code>ModelRunner</code> 只依赖 <code>InputMetadata</code> 基类的接口（<code>is_prompt</code>、<code>num_reqs</code>、<code>recursive_fn</code>），字段差异被关在子类里。</p>
+<p>常见错误答案：说「为了类型安全」。Python 没有编译期类型检查，真正的收益是 kernel 不用处理无关字段。</p>
+<p><strong>Q5：ZOS 下 <code>seqlens_q</code> 为什么要修正？<code>ModelRunner</code> 在其中扮演什么角色？</strong></p>
+<p>答案骨架：ZOS（zero overhead scheduling）让 CPU 在 GPU 还没采样完时就开始准备下一步的元数据，所以 CPU 侧的 <code>seqlens_q</code> 是基于「上一步的猜测」算的，可能和实际接受的 draft token 数不符。<code>Worker._correct_seqlens_qk</code> 在 GPU 上用上一步的 <code>num_accepted_tokens</code> 修正，然后把修正结果通过 <code>MetadataZOS</code> 传给 <code>ModelRunner._prepare_input_tensors</code>。<code>ModelRunner</code> 不负责修正逻辑，它只是把修正后的元数据喂进 input metadata 构造。</p>
+<p>常见错误答案：说「ZOS 消除了所有同步」。它消除的是「等采样结果」这个同步点，但采样结果最终还是要用来修正下一步的输入，只是修正发生在 GPU 上、不阻塞 CPU。</p>
+<hr />
+<h2>下一章</h2>
+<p>到这里，<code>ModelRunner</code> 的三个动作都看过了：备菜、开火、装盘。但有一件事我们一直绕着走——那份「食材清单」<code>InputMetadata</code> 里到底有什么？<code>input_ids</code> 和 <code>positions</code> 为什么要分成两条？<code>slot_mapping</code> 里的 <code>-1</code> 是什么意思？<code>kv_ca_index</code> 为什么按压缩率分桶？</p>
+<p>这些字段不是随便起的名字，每一个都对应一个 kernel 的访存模式。下一章，我们把 <code>InputMetadata</code> 这张清单摊开，逐项看它为什么长这样。</p>
+<nav class="bottom"><span><a href="06_worker.html">← Worker</a></span><span><a href="08_inputmetadata.html">InputMetadata →</a></span></nav>
+</body>
+</html>

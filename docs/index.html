@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Infra 推理框架源码巡览</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="index.html">← 源码巡览总览</a></nav>
+
+<div class="hero">
+<h1>AI Infra 推理框架源码巡览</h1>
+<p class="meta">用《Crack Any Codebase with AI》的 codebase-tour 方法生成的 HTML 版教材 ·
+78 章 · 9 个框架 · 全部由 <code>deepseek-flash</code> 生成</p>
+<p class="meta">每篇含架构图、按学习顺序排列的章节、源码地图、设计取舍和面试视角。Markdown 原文在 Obsidian
+<code>30-Learning/AI-Infra/源码巡览/</code>。</p>
+</div>
+<table>
+<thead><tr><th>框架</th><th>定位</th><th>章节</th><th>上游源码</th></tr></thead>
+<tbody><tr><td><a href="vLLM/index.html"><strong>vLLM</strong></a></td><td>通用高吞吐 LLM serving 引擎；PagedAttention + continuous batching</td><td>10</td><td><a href="https://github.com/vllm-project/vllm">vllm-project/vllm</a> @ <code>d9c1672</code></td></tr><tr><td><a href="SGLang/index.html"><strong>SGLang</strong></a></td><td>共享前缀/Agent 负载见长；RadixAttention + 结构化生成</td><td>10</td><td><a href="https://github.com/sgl-project/sglang">sgl-project/sglang</a> @ <code>0d311f2</code></td></tr><tr><td><a href="TensorRT-LLM/index.html"><strong>TensorRT-LLM</strong></a></td><td>NVIDIA 编译式推理栈；图编译 + 融合 kernel + FP8</td><td>10</td><td><a href="https://github.com/NVIDIA/TensorRT-LLM">NVIDIA/TensorRT-LLM</a> @ <code>20046a0b</code></td></tr><tr><td><a href="TGI/index.html"><strong>TGI</strong></a></td><td>HuggingFace 官方推理服务；Rust router + Python model server</td><td>8</td><td><a href="https://github.com/huggingface/text-generation-inference">huggingface/text-generation-inference</a> @ <code>b4adbf2</code></td></tr><tr><td><a href="llama.cpp/index.html"><strong>llama.cpp</strong></a></td><td>C/C++ 本地推理；GGUF 量化 + CPU/GPU/Metal 后端</td><td>8</td><td><a href="https://github.com/ggml-org/llama.cpp">ggml-org/llama.cpp</a> @ <code>786da85</code></td></tr><tr><td><a href="Ollama/index.html"><strong>Ollama</strong></a></td><td>本地模型管理与 API；runner 复用 llama.cpp</td><td>8</td><td><a href="https://github.com/ollama/ollama">ollama/ollama</a> @ <code>d227b7e</code></td></tr><tr><td><a href="LMDeploy/index.html"><strong>LMDeploy</strong></a></td><td>上海 AI Lab；TurboMind + persistent batching + W4A16</td><td>8</td><td><a href="https://github.com/InternLM/lmdeploy">InternLM/lmdeploy</a> @ <code>3d6f0bb</code></td></tr><tr><td><a href="Triton-Server/index.html"><strong>Triton-Server</strong></a></td><td>NVIDIA 模型服务层；多后端 + ensemble + dynamic batching</td><td>8</td><td><a href="https://github.com/triton-inference-server/server">triton-inference-server/server</a> @ <code>5e29eea</code></td></tr><tr><td><a href="DeepInfer/index.html"><strong>DeepInfer</strong></a></td><td>DeepSeek 官方高性能大规模推理框架；面向 DeepSeek 模型的推理引擎</td><td>8</td><td><a href="https://github.com/deepseek-ai/DeepInfer">deepseek-ai/DeepInfer</a> @ <code>a679bb8</code></td></tr></tbody>
+</table>
+<p class="meta">提示：架构图由 Mermaid 在浏览器端渲染，需要能访问 jsDelivr CDN。</p>
+
+</body>
+</html>

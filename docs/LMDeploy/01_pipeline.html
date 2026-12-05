@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pipeline</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 1: Pipeline</h1>
+<p>假设你在 Notebook 里写下这一行：</p>
+<pre><code class="language-python">from lmdeploy import pipeline
+
+pipe = pipeline('Qwen/Qwen2.5-7B-Instruct')
+resp = pipe('你好')
+print(resp.text)
+</code></pre>
+<p>你看到的是一个函数调用，但在这行代码背后，至少发生了三件事：<code>pipeline(...)</code> 创建了一个有状态的前台对象；<code>pipe('你好')</code> 把一句自然语言、默认生成参数和一次隐式会话打包成引擎请求；最后，引擎吐出的 token 流被重新组装成 <code>Response</code> 端回给你。</p>
+<p>如果把推理系统比作餐厅，<code>Pipeline</code> 就是前台：它接单、确认客人是不是回头客、把点单写成后厨能看的单子、在出餐口把菜端给客人。真正决定“怎么炒菜”的，是后厨 <a href="02_asyncengine.html">AsyncEngine</a>，再往下才是 <a href="03_engine.html">Engine</a>、<a href="04_turbomind.html">TurboMind</a>、<a href="05_scheduler.html">Scheduler</a> 和 <a href="06_cacheengine.html">CacheEngine</a>。本章只盯前台：它到底替你做了什么，又刻意不做什么。</p>
+<h2>1. 从工厂函数到前台对象</h2>
+<p>你平时调用的 <code>lmdeploy.pipeline</code> 并不是 <code>Pipeline</code> 类本身，而是一个薄薄的工厂函数。它把参数原样转交给 <code>Pipeline</code> 构造函数，最后 <code>return Pipeline(...)</code>（<code>lmdeploy/api.py:75</code>）。真正的对象在 <code>lmdeploy/pipeline.py:33</code> 定义。</p>
+<p>构造函数里最关键的几步是：</p>
+<pre><code class="language-python">backend, backend_config = autoget_backend_config(model_path, backend_config,
+                                                 trust_remote_code=trust_remote_code)
+_, pipeline_class = get_task(backend, model_path,
+                             trust_remote_code=trust_remote_code,
+                             backend_config=backend_config)
+self.async_engine = pipeline_class(model_path, backend=backend,
+                                   backend_config=backend_config, ...)
+</code></pre>
+<p>这段代码做了两件事。第一，根据模型路径和你的 <code>backend_config</code> 自动判断该用 <code>turbomind</code> 还是 <code>pytorch</code> 后端；第二，根据任务类型拿到对应的引擎类，并创建 <code>self.async_engine</code>（<code>lmdeploy/pipeline.py:81</code>）。也就是说，<code>Pipeline</code> 不自己加载权重、不自己管理 KV cache，它只是把后厨搭起来，然后站在前台。</p>
+<p>紧接着，它创建了一个后台事件循环线程：</p>
+<pre><code class="language-python">self.internal_thread = _EventLoopThread(daemon=True)
+self.session_mgr = self.async_engine.session_mgr
+self.backend_config = self.async_engine.backend_config
+self.async_engine.start_loop(self.internal_thread.loop, use_async_api=False)
+</code></pre>
+<p><code>async_engine</code> 是异步的，而你在脚本里调用 <code>pipe(...)</code> 是同步的。<code>Pipeline</code> 用 <code>_EventLoopThread</code> 在自己的内部线程里跑事件循环，再把异步引擎挂到这个循环上（<code>lmdeploy/pipeline.py:90</code> 到 <code>lmdeploy/pipeline.py:94</code>）。这就像前台专门留了一部电话，后厨有事就打这部电话，客人不需要知道电话线路怎么走。</p>
+<h2>2. 一次调用的完整路径</h2>
+<p>先看一张时序图。参与者只有五个：你、前台、会话管理器、后厨和最终回复。</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant P as Pipeline
+    participant S as SessionMgr
+    participant E as AsyncEngine
+    participant R as Response
+
+    U->>P: call front desk with prompt and config
+    P->>P: format prompt into messages
+    P->>S: get or reuse chat session
+    P->>E: send preprocess request
+    E-->>P: return tokenized request
+    P->>E: request streaming generation
+    E-->>P: stream engine outputs
+    P->>R: convert outputs to final reply
+    P-->>U: return result or stream
+</pre>
+<p>这张图对应 <code>Pipeline</code> 的四个动作：</p>
+<ol>
+<li><strong>归一化输入</strong>：把字符串、tuple、dict、list 统一成 OpenAI message 格式。</li>
+<li><strong>准备会话</strong>：如果本次调用需要 session，就从 <code>session_mgr</code> 里取一个，或者复用调用方传进来的 session。</li>
+<li><strong>组装请求</strong>：把 <code>session_id</code>、<code>messages</code>、<code>gen_config</code> 以及其他参数打包成 dict，逐个交给 <code>_infer</code>。</li>
+<li><strong>桥接异步引擎</strong>：在内部事件循环里调用 <code>AsyncEngine.preprocess</code> 和 <code>AsyncEngine.generate</code>，把异步输出放进队列，再同步地交回调用方。</li>
+</ol>
+<p>这里最容易误会的是第 1 步。<code>Pipeline</code> 会把 prompt 统一成 message 列表，但它不负责 tokenization。真正的 chat template 渲染、多模态预处理、tokenizer 调用都在 <code>AsyncEngine.preprocess</code> 里完成，也就是下一章 <a href="02_asyncengine.html">AsyncEngine</a> 的主场。</p>
+<h2>3. Prompt 不是一种东西</h2>
+<p><code>Pipeline</code> 的 <code>prompts</code> 参数类型很长：</p>
+<pre><code class="language-python">prompts: list[str] | str | list[dict] | list[list[dict]] | tuple | list[tuple]
+</code></pre>
+<p>这不是为了吓人，而是因为用户真的会这样传：</p>
+<pre><code class="language-python">pipe('你好')
+pipe(['你好', '讲个笑话'])
+pipe([{'role': 'user', 'content': '你好'}])
+pipe([('描述这张图', [image])])
+</code></pre>
+<p><code>infer</code> 一开始就调用 <code>MultimodalProcessor.format_prompts(prompts)</code>（<code>lmdeploy/pipeline.py:118</code>），把这些形态归一化成统一的 message 列表。<code>stream_infer</code> 也在入口处做同样的事（<code>lmdeploy/pipeline.py:166</code>）。所以后面 <code>_request_generator</code> 拿到的 <code>messages</code> 已经是“对话消息列表”，而不是原始字符串。</p>
+<p>聊天接口更特殊。<code>chat</code> 不只是把当前 prompt 转成 message，它还要把历史对话拼进去。<code>_history_to_messages</code> 会遍历 <code>session.history</code>，把每一轮的用户消息和助手回复依次追加，最后再追加本轮 prompt（<code>lmdeploy/pipeline.py:182</code>）。这就是为什么 <code>chat</code> 能记住上一轮说了什么：历史在 <code>Pipeline</code> 层被展开成 message 列表，再交给引擎。</p>
+<h2>4. GenerationConfig 与请求组装</h2>
+<p><code>GenerationConfig</code> 是前台的“点单备注”：要不要采样、温度多少、最多生成多少 token、要不要返回 logprobs。<code>Pipeline</code> 允许你传一个配置给所有 prompt，也允许你传一个列表，每个 prompt 一份配置。</p>
+<p><code>_request_generator</code> 负责这件事（<code>lmdeploy/pipeline.py:338</code>）。如果 <code>gen_config</code> 是 <code>None</code>，它会为每个 prompt 创建默认的 <code>GenerationConfig()</code>；如果传入的是单个对象，就复制给每个 prompt；如果传入列表，就要求长度和 prompt 数量一致。长度不一致会直接抛 <code>ValueError</code>，不会悄悄截断。</p>
+<p>组装出来的请求长这样：</p>
+<pre><code class="language-python">yield dict(session_id=session, messages=prompt,
+           gen_config=gen_cfg, **kwargs)
+</code></pre>
+<p>这一行在 <code>lmdeploy/pipeline.py:372</code>。它很关键，因为它定义了 <code>Pipeline</code> 和 <code>AsyncEngine</code> 之间的契约：引擎不需要理解你传进来的是字符串、tuple 还是图片，它只看到 <code>session_id</code>、<code>messages</code>、<code>gen_config</code> 和额外参数。注释里还特意说明，<code>session_id</code> 这个名字是为了向后兼容，<code>AsyncEngine.preprocess</code> 接受的就是它。</p>
+<p>这里还有一个容易忽略的点：<code>stream_response</code> 不是在这里消费的，而是被放进 <code>_infer</code> 的请求 dict，最后在 <code>_infer</code> 里被 pop 出来，再传给 <code>AsyncEngine.generate</code>。所以“流不流式”是前台和引擎之间的协议，而不是 prompt 格式的一部分。</p>
+<h2>5. Session：连续对话的账本</h2>
+<p><code>chat</code> 是 <code>Pipeline</code> 最像“前台”的方法。它的核心逻辑是：</p>
+<pre><code class="language-python">if session is None:
+    session = self.session_mgr.get()
+session.update(prompt=prompt, response=None)
+messages = self._history_to_messages(session.history, prompt)
+generator = self.stream_infer(prompts=messages, sessions=session, ...)
+</code></pre>
+<p>这段在 <code>lmdeploy/pipeline.py:220</code> 附近。没有 session 就新建一个；有 session 就更新本轮 prompt；然后把历史展开成 messages，再走 <code>stream_infer</code>。</p>
+<p>生成结束后，如果一切正常，<code>_gen()</code> 会把最终回复写回 session：</p>
+<pre><code class="language-python">session.response = resp
+session.history.append((session.prompt, resp.text))
+</code></pre>
+<p>这行在 <code>lmdeploy/pipeline.py:244</code>。从这一刻起，下一轮 <code>chat</code> 就能在 <code>session.history</code> 里看到这一轮对话。你可以把 <code>Session</code> 想成前台的预订本：它记的不是 KV cache，而是“这位客人之前点了什么、后厨回了什么”。真正的 KV cache 和序列生命周期在引擎侧，由 <a href="05_scheduler.html">Scheduler</a> 和 <a href="06_cacheengine.html">CacheEngine</a> 管理。</p>
+<p><code>chat</code> 还有一个细节：如果 <code>stream_response=False</code>，它不会直接把生成器返回给你，而是用 <code>closing(_gen())</code> 把生成器跑完，然后返回更新后的 session。如果生成过程中抛异常，它会调用 <code>session.async_abort()</code> 中止会话，再把异常抛出去。这保证了“失败的一轮”不会悄悄污染历史。</p>
+<h2>6. 同步外壳怎样包住异步后厨</h2>
+<p><code>Pipeline</code> 最像“胶水”的地方是 <code>_infer</code>（<code>lmdeploy/pipeline.py:379</code>）。它内部定义了一个 <code>_sync_resp</code>，核心只有四行：</p>
+<pre><code class="language-python">request = await self.async_engine.preprocess(**req)
+input_token_len = request.input_token_len
+async for out in self.async_engine.generate(request, stream_response=stream_response):
+    que.put(out.to_response(idx))
+</code></pre>
+<p>这是 <code>lmdeploy/pipeline.py:386</code> 到 <code>lmdeploy/pipeline.py:389</code>。<code>preprocess</code> 把 message 列表变成引擎请求；<code>generate</code> 异步地吐出 <code>GenOut</code>；<code>to_response(idx)</code> 把它转成带批次下标的 <code>Response</code>；最后 <code>que.put</code> 把结果放进同步队列。</p>
+<p><code>infer</code> 这一侧则把队列里的输出聚合成最终回复：</p>
+<pre><code class="language-python">for g in self._infer(requests, multiplex=False, pbar=pbar):
+    res = None
+    for out in g:
+        res = res.extend(out) if res else out
+    outputs.append(res)
+</code></pre>
+<p>这段在 <code>lmdeploy/pipeline.py:128</code> 附近。<code>infer</code> 会等所有输出到齐，再把它们合并成一个 <code>Response</code>。如果输入是单个 prompt，它返回单个 <code>Response</code>；如果输入是 batch，它返回 <code>Response</code> 列表。</p>
+<p><code>stream_infer</code> 则相反：它把 <code>_infer(requests, multiplex=True)</code> 直接返回给你，所以你拿到的是生成器，可以边生成边消费。<code>chat(stream_response=True)</code> 也是走这条路，只不过它在生成器外面又包了一层 <code>_gen()</code>，用来在结束时更新 session。</p>
+<h2>7. 三种入口，三种使用姿势</h2>
+<table>
+<thead>
+<tr>
+<th>入口</th>
+<th>你给它什么</th>
+<th>它给你什么</th>
+<th>适合场景</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>infer</code> / <code>__call__</code></td>
+<td>单个 prompt 或 batch</td>
+<td>一个 <code>Response</code> 或 <code>Response</code> 列表</td>
+<td>脚本、离线批量推理</td>
+</tr>
+<tr>
+<td><code>stream_infer</code></td>
+<td>prompt、session、<code>GenerationConfig</code></td>
+<td><code>Response</code> 生成器</td>
+<td>需要边生成边展示</td>
+</tr>
+<tr>
+<td><code>chat</code></td>
+<td>当前 prompt、可选 session</td>
+<td>更新后的 session 或流式生成器</td>
+<td>多轮对话</td>
+</tr>
+</tbody>
+</table>
+<p><code>__call__</code> 只是 <code>infer</code> 的语法糖（<code>lmdeploy/pipeline.py:309</code>）。所以 <code>pipe('你好')</code> 等价于 <code>pipe.infer('你好')</code>。如果你不需要多轮会话，也不需要流式输出，直接用 <code>infer</code> 最省心。</p>
+<h2>8. 错误、关闭和资源</h2>
+<p><code>Pipeline</code> 不会让所有异常都直接炸到调用方。<code>_infer</code> 里会捕获 <code>RequestError</code>，也会捕获通用异常，然后把错误包装成 <code>Response</code> 放回队列（<code>lmdeploy/pipeline.py:390</code>）。这意味着在一个 batch 里，某个请求失败不一定导致整个 batch 抛异常；你会在对应的 <code>Response</code> 里看到 <code>finish_reason='error'</code>、<code>error_code</code> 和 <code>error_message</code>。</p>
+<p>这很方便，但也有代价：如果你只检查 <code>resp.text</code>，不检查 <code>finish_reason</code>，可能会把错误当成空回复。写生产代码时，至少要看一眼错误字段。</p>
+<p>最后，<code>Pipeline</code> 是有资源的对象：它持有后台线程和 <code>AsyncEngine</code>。<code>close()</code> 会先关闭内部线程，再关闭引擎（<code>lmdeploy/pipeline.py:178</code>）。所以更稳妥的写法是：</p>
+<pre><code class="language-python">with pipeline('Qwen/Qwen2.5-7B-Instruct') as pipe:
+    resp = pipe('你好')
+</code></pre>
+<p><code>__enter__</code> 和 <code>__exit__</code> 已经在类里实现好了，退出时会自动调用 <code>close()</code>。</p>
+<h2>设计取舍</h2>
+<p><code>Pipeline</code> 选择做“薄前台”，而不是把 tokenization、调度、KV cache 全塞进自己这里。这样做的好处是边界清楚：API server 可以直接使用 <a href="02_asyncengine.html">AsyncEngine</a>，脚本用户则使用 <code>Pipeline</code>，两边共享同一套预处理和生成逻辑。代价是入口不止一个，<code>Pipeline</code> 和 API server 在默认参数、错误包装、session 管理上可能出现细微差异；读代码时必须分清“前台行为”和“引擎行为”。</p>
+<p>第二个取舍是同步桥接。<code>Pipeline</code> 用后台事件循环线程和队列，把异步引擎包装成同步 API。对 Notebook 和脚本来说，这非常顺手；但它也意味着每次 <code>Pipeline</code> 调用都多了一层线程和队列的协调。高并发服务不应该靠创建大量同步 <code>Pipeline</code> 来堆吞吐，而应该让 API server 直接在事件循环里驱动 <code>AsyncEngine</code>。这就是为什么生产部署通常走 <code>lmdeploy serve</code>，而不是在 Web 框架里反复 <code>pipe(...)</code>。</p>
+<p>第三个取舍是 session 的归属。<code>Pipeline</code> 持有 <code>session_mgr</code>，但真正的序列生命周期在引擎侧。<code>Pipeline</code> 的 session 更像“对话历史账本”，引擎的 session 更像“运行时资源句柄”。两者用同一个 <code>session_id</code> 串起来，注释里也承认这是向后兼容的命名（<code>lmdeploy/pipeline.py:370</code>）。好处是接口简单，坏处是读代码时容易把“聊天历史”和“KV cache 生命周期”混为一谈。</p>
+<p>第四个取舍是错误处理。把异常包装成 <code>Response</code> 能让 batch 更健壮，但也可能掩盖程序错误。<code>_infer</code> 对通用异常记日志后返回内部错误，调用方如果只读文本，就会错过真正的失败原因。这是一个典型的“可用性优先于调试便利”的选择。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>Pipeline</code> 和 <code>AsyncEngine</code> 的边界是什么？为什么 <code>Pipeline</code> 不直接调度 token？</strong></p>
+<p>回答骨架：<code>Pipeline</code> 是用户接口层，负责 prompt 归一化、session 管理、请求组装、同步/异步桥接和 <code>Response</code> 聚合；<code>AsyncEngine</code> 负责预处理、chat template、tokenizer、生成循环和引擎生命周期。把调度放在 <code>Pipeline</code> 会让 API server 无法复用同一套逻辑，也会让前台越来越胖。边界清晰的代价是两层之间要维护请求契约，比如 <code>session_id</code>、<code>messages</code>、<code>gen_config</code> 这些字段。常见错误是回答“<code>Pipeline</code> 负责 batch 调度和 KV cache 管理”，那其实是 <a href="05_scheduler.html">Scheduler</a> 和 <a href="06_cacheengine.html">CacheEngine</a> 的职责。</p>
+<p><strong>Q2：为什么 <code>Pipeline</code> 要自己开一个后台事件循环线程？</strong></p>
+<p>回答骨架：<code>AsyncEngine</code> 的接口是异步的，而多数脚本用户希望同步调用。<code>Pipeline</code> 用 <code>_EventLoopThread</code> 启动内部循环，把 <code>AsyncEngine</code> 挂上去，再通过队列把异步输出桥接回同步迭代器。好处是用户不需要写 <code>async/await</code>，坏处是多了一个线程和队列，极端高并发下不如直接在服务端事件循环里跑。常见错误是说“Python 的 GIL 会让同步调用自动变成异步”，这跟事实无关。</p>
+<p><strong>Q3：<code>chat</code> 里的 session 和引擎里的 session 是一回事吗？</strong></p>
+<p>回答骨架：不完全是。<code>Pipeline</code> 的 session 主要保存对话历史、当前 prompt 和最终 response，用来构造下一轮的 message 列表；引擎侧的 session 关联序列生命周期、调度状态和资源。<code>Pipeline</code> 把 session 对象作为 <code>session_id</code> 传给 <code>AsyncEngine.preprocess</code>，让引擎找到对应的运行时状态。这样设计让聊天接口简单，但命名容易误导。常见错误是直接说“session 就是 KV cache 的 id”，这只说对了一部分，而且忽略了历史账本这一层。</p>
+<p><strong>Q4：一个 batch 里某个请求失败，<code>Pipeline</code> 会怎么处理？</strong></p>
+<p>回答骨架：<code>_infer</code> 会捕获 <code>RequestError</code> 和通用异常，把错误包装成带 <code>finish_reason='error'</code> 的 <code>Response</code> 放回队列。这样其他请求还能继续完成，调用方拿到的是逐项结果，而不是整个 batch 抛出异常。代价是错误可能被当成空回复，所以生产代码要检查 <code>error_code</code> 和 <code>finish_reason</code>。常见错误是回答“一个失败整个 batch 回滚”，这不符合 <code>_infer</code> 的实际行为。</p>
+<p><strong>Q5：生产环境应该直接用 <code>Pipeline</code> 吗？</strong></p>
+<p>回答骨架：<code>Pipeline</code> 适合脚本、Notebook、离线批量和需要同步接口的场景；它的后台线程和队列桥接是为了开发体验。高并发服务通常让 API server 直接驱动 <code>AsyncEngine</code>，避免同步外壳带来的额外协调。<code>Pipeline</code> 不是性能最高的入口，但它是理解整个系统请求契约的最好入口。常见错误是把“最容易调用”当成“最适合高并发”。</p>
+<p>现在你已经知道前台如何接单、写单、端菜。下一章 <a href="02_asyncengine.html">AsyncEngine</a> 会走进后厨：看它如何把 message 列表变成 token、如何管理生成循环，以及它和真正干活的 <a href="03_engine.html">Engine</a> 之间如何分工。</p>
+<nav class="bottom"><span></span><span><a href="02_asyncengine.html">AsyncEngine →</a></span></nav>
+</body>
+</html>

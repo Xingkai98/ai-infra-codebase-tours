@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CacheEngine</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 6: CacheEngine</h1>
+<p>上午十点，200 个并发请求打进来。第 5 章的 <a href="05_scheduler.html">Scheduler</a> 刚刚做完决定：</p>
+<pre><code>seq 7  →  逻辑块 12, 13, 14
+seq 9  →  逻辑块 15
+seq 12 →  先 swap 出去，腾出 3 个块
+</code></pre>
+<p>看起来一切都很完美。但这里有个问题被 Scheduler 巧妙地跳过了：<strong>「逻辑块 12」到底是什么？</strong></p>
+<p>它在显存的哪个地址？它有多大？它里面装的是第 3 层的 K 还是第 3 层的 V？如果第 12 个块正好被两条序列共享，谁负责在其中一个写的时候拆一份出来？如果显存实在不够，要把它挪到内存里，谁来搬？如果这是一套 PD 分离的部署，prefill 机器算完的 KV 要交给 decode 机器，谁来打包发货？</p>
+<p>Scheduler 是停车场管理员，它只发车位号。<strong>真正管货架、管搬运、管发货的，是本章的主角 <code>CacheEngine</code>。</strong></p>
+<p>用仓库打比方：Scheduler 在门口说「7 号车停 12、13、14 号位」，<code>CacheEngine</code> 是那个拿着叉车的人——他得知道 12 号位在哪个货架第几层，得在货架满了的时候把货搬到地下仓库，得在隔壁仓库来调货的时候把托盘打包送过去。注意力的 kernel 是来取货的顾客，它只认「12 号位」这个编号，剩下的事都归仓库管理员。</p>
+<h2>1. 先搞清楚「一块」有多大</h2>
+<p><code>CacheEngine</code> 的一切都建立在**分页（paging）**这个概念上。它不是给每条序列预分配 <code>max_seq_len</code> 那么长的连续显存，而是把显存切成一格一格的固定大小块，按需发放。</p>
+<p>三行代码就能说清楚分页的全部参数（<code>lmdeploy/pytorch/config.py</code>，<code>CacheConfig</code>，行号待核）：</p>
+<pre><code class="language-python">block_size = 64          # 一个块装 64 个 token 的 KV
+num_gpu_blocks = 2048    # 显存里一共切出 2048 块
+num_cpu_blocks = 512     # 内存里留 512 块做 swap 后备
+</code></pre>
+<p>于是显存能容纳的 KV 总量是 <code>64 × 2048 = 131072</code> 个 token 槽位。这个数字被 <a href="03_engine.html">Engine</a> 拿去算 <code>max_session_len</code>——<code>_get_max_session_len()</code> 里就是这个乘法，还要先减去 <code>num_reserved_gpu_blocks</code> 留出的安全余量（<code>lmdeploy/pytorch/engine/engine.py</code>，行号待核）。</p>
+<p>这里立刻出现一个关键分裂：</p>
+<ul>
+<li><strong>逻辑块号</strong>：Scheduler 视角。seq 7 拿到 12、13、14，看起来是连续的。</li>
+<li><strong>物理块号</strong>：<code>CacheEngine</code> 视角。12 号逻辑块可能真的落在第 1873 号物理位置，13 号落在第 4 号，完全不连续。</li>
+</ul>
+<p>这跟操作系统的虚拟内存是同一套思路。好处是：逻辑块可以连续地描述一条序列，而物理块可以随意复用、交换、共享，上层完全不用关心碎片。分页的代价是每块末尾可能浪费——一条 100 token 的序列占 2 个块（128 槽位），浪费 28 个槽位，约 22%。vLLM 的 PagedAttention 论文报过账：朴素预分配的浪费率在 60%~80%，分页之后降到 4% 以下——因为浪费只发生在每条序列的<strong>最后一块</strong>，而不是整条序列。</p>
+<p>还有一个小细节：一个「调度块」不一定等于一个「kernel 页」。<code>block_cache_plan.kernel_blocks_per_logical_block</code> 记录了这个倍数。当注意力 kernel 要求的物理形状和调度粒度对不上时，一个逻辑块会被拆成多个 kernel 页。<code>CacheEngine</code> 的搬运代码全程带着这个倍数在算（<code>lmdeploy/pytorch/engine/cache_engine/engine.py</code>，<code>_swap</code> 里 <code>block * pages_per_block + page</code>，行号待核）。</p>
+<h2>2. 施工图和施工队：BlockCachePlan</h2>
+<p>一个新手最容易犯的错，是以为 <code>CacheEngine</code> 自己决定「K cache 长什么样」。它不决定。</p>
+<p><code>CacheEngine.__init__</code> 的签名里有个强制关键字参数（<code>lmdeploy/pytorch/engine/cache_engine/engine.py:67</code>）：</p>
+<pre><code class="language-python">def __init__(
+    self,
+    cache_config: CacheConfig,
+    rank: int = 0,
+    tp_rank: int = 0,
+    cache_stream: torch.cuda.Stream | None = None,
+    *,
+    block_cache_plan: BlockCachePlan,
+) -&gt; None:
+</code></pre>
+<p><code>block_cache_plan</code> 是必填的、只走关键字。这个设计不是随手写的，它在说一件事：<strong>仓库管理员不画图纸，图纸由工程师给。</strong></p>
+<p><code>BlockCachePlan</code>（<code>lmdeploy/pytorch/engine/cache_engine/plan.py</code>，行号待核）里装着三类信息：</p>
+<ol>
+<li><code>tensor_specs</code>——要开哪几块 tensor，每块什么 dtype、什么形状。CUDA 后端默认是 <code>[block_size, num_heads, head_size]</code>（<code>lmdeploy/pytorch/backends/cuda/op_backend.py</code> 的 <code>get_k_block_shape</code>），但 MLA、SSM 状态、量化 KV cache 的形状完全不同。</li>
+<li><code>model_cache_indices</code>——这些 tensor 按什么顺序排，才能变成模型层要的 <code>past_key_value</code>。</li>
+<li><code>kernel_blocks_per_logical_block</code>——上面说的那个倍数。</li>
+</ol>
+<p>为什么要拆出这一层？因为形状是<strong>后端 + 模型 + 量化策略</strong>三者的函数，而搬运逻辑是<strong>通用</strong>的。如果把形状判断塞进 <code>CacheEngine</code>，每支持一个新模型就得改一遍搬运代码。拆开之后，<code>CacheEngine</code> 只做一件事：<code>allocate(num_logical_blocks, device)</code>。</p>
+<h2>3. 构造：四步把仓库建好</h2>
+<p><code>__init__</code> 里真正干活的只有四行（<code>lmdeploy/pytorch/engine/cache_engine/engine.py:87</code>）：</p>
+<pre><code class="language-python">self.local_gpu_cache = self.allocate_gpu_cache()
+self.local_cpu_cache = self.allocate_cpu_cache()
+self._build_swap_pairs()
+self._build_block_copy()
+</code></pre>
+<p>按顺序看。</p>
+<p><strong>第一步，开显存。</strong> <code>allocate_gpu_cache</code> 只有六行，但浓缩了整个设计（<code>lmdeploy/pytorch/engine/cache_engine/engine.py:122</code>）：</p>
+<pre><code class="language-python">def allocate_gpu_cache(self):
+    self.gpu_allocation = self.block_cache_plan.allocate(
+        num_logical_blocks=self.cache_config.num_gpu_blocks,
+        device='cuda',
+    )
+    caches = self.gpu_allocation.tensor_views
+    self._block_caches = self._build_block_cache_view(caches)
+    return self._build_model_layer_cache(caches)
+</code></pre>
+<p><code>allocate</code> 一次性把<strong>所有层</strong>的 K/V cache 都开出来，放进 <code>gpu_allocation</code>，返回一堆 <code>tensor_views</code>。注意 <code>device='cuda'</code> 是硬编码的——注释解释了原因：非 CUDA 的设备集成会在到达这一层之前，把「cuda」这个设备路径 patch 掉，所以这里保持统一写法。</p>
+<p><strong>第二步，把 tensor 摆成模型要的样子。</strong> <code>_build_model_layer_cache</code> 三行（<code>lmdeploy/pytorch/engine/cache_engine/engine.py:117</code>）：</p>
+<pre><code class="language-python">def _build_model_layer_cache(self, caches):
+    caches = [caches[index] for index in self.block_cache_plan.model_cache_indices]
+    return list(zip(*caches))
+</code></pre>
+<p>假设模型有 32 层，<code>caches</code> 里按 pool 顺序躺着 64 个 tensor（每层 K 一个、V 一个，或者 MLA 的合并版）。<code>model_cache_indices</code> 把它重排成层优先的顺序，<code>zip(*caches)</code> 再把它组成 <code>[(k0, v0), (k1, v1), ...]</code>。</p>
+<p>这个形状正好对上第 3 章看过的模型代码——<code>LlamaModel.forward</code> 里那句 <code>past_key_value = past_key_values[idx]</code>，然后 <code>LlamaAttention</code> 用 <code>past_key_value[0]</code> 当 k_cache、<code>past_key_value[1]</code> 当 v_cache（<code>lmdeploy/pytorch/models/llama.py</code>，行号待核）。<strong>仓库的货架编号，最终是由模型代码的索引方式倒推出来的。</strong></p>
+<p><strong>第三步，校验 swap 配对。</strong> <code>_build_swap_pairs</code> 把 CPU allocation 和 GPU allocation 的 pool 一一比对：<code>entry_axis</code> 必须相同、dtype 必须相同、去掉搬运轴之后的 payload shape 必须相同。任何一条不符就当场 <code>raise RuntimeError</code>。</p>
+<p>这是典型的<strong>早期失败</strong>策略。等到真的要 swap 的时候才发现 dtype 对不上，那时候离崩溃只差一次 <code>index_copy_</code>，而调用栈已经深到看不出是谁的错。</p>
+<p><strong>第四步，建块内复制器。</strong> <code>_build_block_copy</code> 只有两行，但它把活儿转交给了后端：</p>
+<pre><code class="language-python">cache_backend = get_backend().get_cache_backend()
+self._block_copy = cache_backend.build_block_copy(
+    self.gpu_allocation,
+    num_logical_blocks=self.cache_config.num_gpu_blocks,
+    pages_per_block=pages_per_block,
+)
+</code></pre>
+<p>CUDA 上这个 backend 是 <code>CudaCacheBackend</code>（<code>lmdeploy/pytorch/backends/cuda/cache.py</code>，由 <code>op_backend.py</code> 的 <code>get_cache_backend</code> 返回）。复用同一套后端抽象，意味着将来换硬件时，<code>CacheEngine</code> 一行都不用改。</p>
+<h2>4. 同一堆显存，三种看法</h2>
+<p>建好之后，这些 tensor 会被三拨不同的调用者用三种方式访问。这是初学者最容易绕晕的地方，值得单独说清楚。</p>
+<p><strong>看法一：<code>gpu_cache</code>（模型层视角）</strong>。返回 <code>self.local_gpu_cache</code>，就是上面那个 <code>[(k0,v0), (k1,v1), ...]</code> 列表。模型的每一层直接按索引取，完全不知道分页的存在。</p>
+<p><strong>看法二：<code>block_caches</code>（算子视角）</strong>。返回一个 <code>Mapping[str, torch.Tensor]</code>，按名字（比如 <code>'kv_cache'</code>、<code>'ssm_state'</code>）索引。如果某些 tensor 有特殊的消费者行布局，会返回 <code>NamedCacheView</code> 而不是普通 dict（<code>lmdeploy/pytorch/engine/cache_engine/engine.py</code> 的 <code>_build_block_cache_view</code>，行号待核）。第 8 章的注意力算子就走这条路——它按名要 cache，按 <code>block_offsets</code> 找位置。</p>
+<p><strong>看法三：<code>connector_kv_caches</code>（网络视角）</strong>。这个最讲究。它返回的 <code>MappingProxyType</code> 里，每个 value 是「一个物理 pool 的一整行」，key 形如 <code>cache_pool.0.row.3</code>。代码里有两条硬性约束（<code>lmdeploy/pytorch/engine/cache_engine/engine.py</code>，<code>connector_kv_caches</code>，行号待核）：</p>
+<ul>
+<li><code>pool.entry_axis</code> 必须是 1，否则直接报错——外部 KV connector 只支持 row-major 的块池，因为只有这样才能稳定算出一页的字节偏移。</li>
+<li>返回的 mapping 是<strong>结构只读</strong>的，并且调用方不能把这些临时行视图留到 <code>CacheEngine</code> 生命周期之后。</li>
+</ul>
+<p>为什么同一个东西要有三种看法？因为三类消费者的心智模型不同，强行统一只会让每一边都变复杂。模型想的是「第几层」，算子想的是「哪个 cache 的哪个块」，网络想的是「哪段连续内存」。给每个人一副他们能看懂的地图，比逼所有人学同一张地图便宜。</p>
+<h2>5. swap：显存和内存之间的叉车</h2>
+<p>现在进入正题。当 Scheduler 决定把 seq 12 赶出去时，它会产出一个 <code>swap_out_map</code>，本质是 <code>dict[int, int]</code>——源块号到目标块号的映射。这个 map 一路传到 worker，最后落到 <code>CacheEngine.swap_out</code>（<code>lmdeploy/pytorch/engine/cache_engine/engine.py:288</code> 附近）：</p>
+<pre><code class="language-python">def swap_in(self, src_to_dst: dict[int, int]) -&gt; None:
+    self._swap(self._swap_in_pairs, src_to_dst)
+
+def swap_out(self, src_to_dst: dict[int, int]) -&gt; None:
+    self._swap(self._swap_out_pairs, src_to_dst)
+</code></pre>
+<p>两个方法的差别只有一行：<code>_swap_in_pairs</code> 是 <code>(cpu, gpu, axis)</code>，<code>_swap_out_pairs</code> 在构造时被翻成了 <code>(gpu, cpu, axis)</code>。同一个 <code>_swap</code> 函数，方向反一下就能双向跑。</p>
+<p><code>_swap</code> 的核心循环（<code>lmdeploy/pytorch/engine/cache_engine/engine.py</code>，行号待核）：</p>
+<pre><code class="language-python">with torch.cuda.stream(self.cache_stream):
+    for scache, dcache, entry_axis in cache_pairs:
+        for idx in range(0, num_entries, entries_per_copy):
+            sidx = src_idx[idx:idx + entries_per_copy]
+            didx = dst_idx[idx:idx + entries_per_copy]
+            sdata = scache.index_select(entry_axis, sidx)
+            dcache.index_copy_(entry_axis, didx, sdata.to(dcache.device))
+    self.swap_event.record(stream=self.cache_stream)
+</code></pre>
+<p>这里有三个值得停下来看的设计。</p>
+<p><strong>第一，<code>torch.cuda.stream(self.cache_stream)</code>。</strong> 搬运跑在一条专用 stream 上，不是计算 stream。原因很直白：GPU 在算第 N 步的时候，叉车可以同时把第 N+1 步要用的块搬进来。如果共用计算 stream，swap 就会成为一个必须串行等待的同步点，整个 pipeline 的吞吐会掉一个台阶。</p>
+<p><strong>第二，<code>self.swap_event.record()</code>。</strong> 独立 stream 的代价是正确性要自己保证。搬完之后必须在 <code>cache_stream</code> 上记一个 event，后续真正要用这块数据的地方得先 <code>wait_event</code>。这是典型的「用一小段同步代码，换一大段并行时间」。</p>
+<p><strong>第三，<code>LOGICAL_BLOCKS_PER_COPY = 2</code>。</strong> 这个常量限制每次 <code>index_select</code> 最多处理 2 个逻辑块（乘上 <code>pages_per_block</code> 就是实际的 kernel 页数）。为什么不一次性全搬？因为 <code>index_select</code> 会产生一个<strong>临时的 device tensor</strong>——搬 500 个块就是 500 块的额外显存峰值，本来显存就紧张，这一下可能直接 OOM。分片搬把峰值压到 2 块，代价是多几次 kernel launch。这是个非常显存的取舍：<strong>显存是硬约束，launch 开销是软成本。</strong></p>
+<p>还有一个细节藏在 <code>_swap</code> 开头：</p>
+<pre><code class="language-python">if not cache_pairs or not src_to_dst:
+    return
+</code></pre>
+<p>空 map 直接返回，连 stream 都不进。Scheduler 在 decode 阶段每步都会传 <code>swap_in_map</code> 和 <code>swap_out_map</code>，绝大多数时候是空的。这个 early return 让「没有 swap」的常见路径几乎是零成本的。</p>
+<h2>6. copy：不是搬家，是复印</h2>
+<p>swap 是「从 A 库房搬到 B 库房」。还有一种操作是<strong>原地复印</strong>：把某个物理块的内容复制到另一个物理块，源块可能还要留着。</p>
+<p>什么时候需要？前缀缓存。当两条序列共享同一个 prompt 前缀时，它们指向同一批物理块——省显存，也省了重复计算。但一旦其中一条要往这个块里写新 token，就不能直接写了，得先复制一份出来。这就是写时复制（copy-on-write）。</p>
+<p><code>copy_logical_blocks(copy_plan)</code> 干这件事（<code>lmdeploy/pytorch/engine/cache_engine/engine.py</code>，行号待核）：</p>
+<pre><code class="language-python">if copy_plan.size(1) == 0:
+    return
+block_copy.copy(copy_plan[0], copy_plan[1])
+</code></pre>
+<p><code>copy_plan</code> 是个形状 <code>[2, num_pairs]</code> 的 <code>torch.long</code> tensor，两行分别是源和目标。方法体里有三道校验（必须是 tensor、必须二维且第一维为 2、必须 long），然后才转发给后端。</p>
+<p>注意它跟 swap 的一个关键差别：<strong>这里没有 <code>cache_stream</code>。</strong> 注释写得很清楚——「Copy complete scheduler-sized blocks on the current stream」。因为写时复制是<strong>计算的前置条件</strong>：复制没完成，这一步的 attention 就不能算。放到别的 stream 上反而要加同步，得不偿失。</p>
+<p>另一个差别：源和目标的索引是作为 <strong>device tensor</strong> 传进来的，全程不回读到 host。注释原话是「this device path never reads index values back to the host」。这是为了避免一次 GPU→CPU 同步——在这种每步都调的热路径上，一次同步可能就是几十微秒。</p>
+<h2>7. PD 分离：把 KV 当包裹发出去</h2>
+<p>前面说的都是单机内部的搬运。PD 分离（Prefill-Decode Disaggregation）是另一回事：prefill 机器算完 prompt 的 KV，把整块 cache 通过网络交给 decode 机器，decode 机器接着往下生成。</p>
+<p>对 <code>CacheEngine</code> 来说，这是一次跨机器的物流。分三个阶段。</p>
+<p><strong>阶段一：<code>p2p_initialize</code>。</strong> 本地 <code>CacheEngine</code> 先确认自己的货物能被描述清楚——<code>_resolve_pd_cache_pools()</code> 会做一道硬检查：</p>
+<pre><code class="language-python">def _resolve_pd_cache_pools(self):
+    if self.cache_config.block_size != self.cache_config.kernel_block_size:
+        raise RuntimeError('PD migration does not support block_size != kernel_block_size.')
+    return self.gpu_allocation.pools
+</code></pre>
+<p>为什么必须有这条限制？因为迁移是按「块」算偏移的。如果调度块和 kernel 页大小不一致，两端的块边界就对不齐，接收方拿到一段字节流也不知道该往哪个逻辑块里塞。这里选择<strong>直接拒绝</strong>，而不是做复杂的换算——换算逻辑一旦出错，表现是「生成结果变成乱码」，极难排查。</p>
+<p>检查通过后，<code>describe_cache_pools</code> 把每个 pool 的形状、dtype、字节数打包成 <code>DistServeCachePoolInfo</code>，然后通过 <code>migration_backend_impl</code> 注册每一块显存的内存区域（memory region），返回一个 endpoint 描述。</p>
+<p><strong>阶段二：<code>p2p_connect</code>。</strong> 拿到远端的 pool 描述，<code>validate_cache_pool_layouts</code> 逐项比对。如果远端没给描述（老版本兼容），会走 <code>infer_remote_pool_without_metadata</code> 做推断。校验通过后缓存在 <code>_remote_pd_cache_pool_infos[remote_engine_id]</code> 里，后续迁移直接用。</p>
+<p><strong>阶段三：<code>migrate</code>。</strong> 真正的发货。输入是一批 <code>(remote_engine_id, [(src_block, dst_block), ...])</code>，先按远端引擎分组，再把「逻辑块对」翻译成「pool 级 assignment」——因为一个逻辑块可能横跨多个 pool（K 一个 pool、V 一个 pool、SSM 状态又一个 pool）。翻译完交给 <code>p2p_migrate</code> 异步执行。</p>
+<p>整个链路长这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant E as Engine
+    participant C as CacheEngine
+    participant B as MigrationBackend
+    participant R as Remote Engine
+    E->>C: Initialize PD link for remote engine
+    C->>B: Build backend and register memory regions
+    B-->>C: Return endpoint info and cache pools
+    C-->>E: Return local endpoint description
+    E->>C: Connect to remote endpoint
+    C->>C: Validate local and remote pool layouts
+    E->>C: Migrate finished prefill blocks
+    C->>C: Group block pairs by remote engine
+    C->>B: Send pool level assignment batch
+    B->>R: Transfer KV pages over network
+    R-->>E: Decode continues with migrated cache
+</pre>
+<h2>8. 它和 Scheduler 到底怎么分工</h2>
+<p>到这儿可以画一条清晰的分界线了。第 5 章的 <a href="05_scheduler.html">Scheduler</a> 产出的 <code>SchedulerOutput</code> 里有三个 map（<code>lmdeploy/pytorch/paging/scheduler.py</code>，<code>SchedulerOutput</code> dataclass，行号待核）：</p>
+<table>
+<thead>
+<tr>
+<th>字段</th>
+<th>含义</th>
+<th>谁来执行</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>swap_in_map</code></td>
+<td>内存块 → 显存块</td>
+<td><code>CacheEngine.swap_in</code></td>
+</tr>
+<tr>
+<td><code>swap_out_map</code></td>
+<td>显存块 → 内存块</td>
+<td><code>CacheEngine.swap_out</code></td>
+</tr>
+<tr>
+<td><code>copy_map</code></td>
+<td>显存块 → 显存块（写时复制）</td>
+<td><code>CacheEngine.copy_logical_blocks</code></td>
+</tr>
+</tbody>
+</table>
+<p>Scheduler 决定「做什么」，<code>CacheEngine</code> 决定「怎么做」。Scheduler 只认逻辑块号，<code>CacheEngine</code> 负责把它变成物理字节。这条边界非常硬——Scheduler 里没有一行代码知道 <code>block_size</code> 对应的显存形状是什么，<code>CacheEngine</code> 里也没有一行代码知道谁该被换出去。</p>
+<p>顺便说一句，<code>CacheEngine</code> 还负责 <code>block_offsets</code> 这类元数据的物理侧准备——但那是第 8 章 <a href="08_attentionimpl.html">AttentionImpl</a> 的地盘，这里先按下不表。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么逻辑块和物理块要分开？</strong>
+收益是三个能力：前缀共享（两个逻辑块指向同一个物理块）、swap（物理块可以整体挪走而逻辑编号不变）、按需增长（序列变长时才申请新物理块）。代价是所有下游都要多一跳翻译——attention kernel 拿到的 <code>block_offsets</code> 是物理块号表，取 K/V 时要先查表再算地址。这一跳在 kernel 里是几行整数运算，几乎免费。如果强行用连续物理块，就回到了预分配时代，60%~80% 的显存浪费。</p>
+<p><strong>为什么 swap 用独立 stream？</strong>
+收益是 swap 能和计算重叠，长上下文场景下吞吐能提升一个可观的比例。代价是正确性要自己维护：<code>swap_event</code> 必须被正确 wait，漏一处就是「偶尔读到旧数据」这种最恶心的 bug——它能跑通 99% 的测试，然后在线上偶发胡言乱语。另一个代价是临时显存峰值，所以才有了 <code>LOGICAL_BLOCKS_PER_COPY = 2</code> 的分片。</p>
+<p><strong>为什么 swap pairs 在构造期就校验？</strong>
+收益是运行期零分支——<code>_swap</code> 里不需要 <code>if dtype 对不上</code>，直接 <code>index_copy_</code>。代价是构造期的失败无法降级：一旦 layout 不匹配，整个引擎起不来。这是个「宁可起不来，也不要跑出错结果」的立场，在推理系统里基本是共识。</p>
+<p><strong>为什么 CacheEngine 不自己算形状？</strong>
+收益是多后端、多模型、多量化策略不需要动 <code>CacheEngine</code> 一行代码。代价是多了一层 <code>BlockCachePlan</code> 的间接，读代码时要多跳一次才能知道「K cache 到底长什么样」。这个代价对新读者不友好，但对维护者友好——加一个新模型只需要写一份 plan，不用碰搬运逻辑。</p>
+<p><strong>PD 迁移为什么要求 <code>block_size == kernel_block_size</code>？</strong>
+牺牲了灵活性，换布局一致性。如果允许两者不等，迁移时要做跨块拼接，接收方还得处理「半个逻辑块」的中间状态。这个复杂度换来的收益微乎其微——真要调 <code>block_size</code>，部署时统一调就好了。</p>
+<p><strong>CPU cache 全量预分配的问题在哪？</strong>
+<code>num_cpu_blocks</code> 在构造时就定死，<code>allocate_cpu_cache</code> 一次 <code>pin</code> 住全部内存。好处是 swap 时不会有分配失败的风险（这是一条不能失败的路径）。坏处是即使一条序列都没被换出，这块内存也一直占着——在容器内存限额紧张的部署里，这是个真实的成本。如果你发现服务启动就吃掉了几个 GB 的 host 内存，多半是这里。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：KV cache 为什么要分页，而不是给每条序列预分配 <code>max_seq_len</code>？</strong></p>
+<p>答：预分配按最大长度给每条序列留连续显存，实际生成长度往往只有最大长度的零头，浪费率 60%~80%。分页把显存切成固定大小的块（常见 64 token），按需发放，浪费只发生在每条序列的最后一块，PagedAttention 论文报告能压到 4% 以下。分页还顺带解锁了两个能力：前缀共享（多个逻辑块指向同一物理块）和 swap（物理块可以整体挪走而逻辑编号不变）。代价是 attention kernel 要多一次块表查找，以及块内碎片无法避免。</p>
+<p>陷阱：很多人只答「省显存」，却答不出「分页之后 attention 怎么算」。追问到 <code>block_offsets</code> 是什么、kernel 怎么定位 K/V，就露馅了。</p>
+<p><strong>Q2：swap 为什么放在独立的 CUDA stream 上？怎么保证正确性？</strong></p>
+<p>答：放独立 stream 是为了让搬运和计算重叠——第 N 步在算的时候，第 N+1 步要用的块已经在搬了。如果共用计算 stream，swap 会变成一个必须串行等待的同步点。正确性靠 event：搬运结束后在 <code>cache_stream</code> 上 <code>swap_event.record()</code>，后续真正要读这块数据的地方必须先 <code>wait_event</code>。另外 swap 是分片执行的（每批 2 个逻辑块），因为 <code>index_select</code> 会产生临时 device tensor，一次性搬太多会导致显存峰值暴涨。</p>
+<p>陷阱：只答「用独立 stream 更快」，不提 event 同步。独立 stream 不加同步是数据竞争，不是优化。</p>
+<p><strong>Q3：前缀缓存命中时两个序列共享物理块，怎么防止互相写坏？</strong></p>
+<p>答：写时复制。共享状态下两个序列的 <code>block_offsets</code> 指向同一个物理块，只读没问题。一旦某条序列要往这个块追加 token，<code>CacheEngine.copy_logical_blocks</code> 先把这个块复制到新的物理位置，然后修改这条序列的块表指向新块，源块留给另一条序列继续用。这个复制必须在<strong>当前计算 stream</strong> 上同步完成——它是本步 attention 的前置条件，不能异步。索引是 device tensor，不回读 host，避免 GPU→CPU 同步。</p>
+<p>陷阱：说成「加锁保护」。GPU 上没有这种锁，正确的机制是复制而不是互斥。</p>
+<p><strong>Q4：PD 分离里，为什么不让网络层直接读显存，而要让 CacheEngine 参与？</strong></p>
+<p>答：三个原因。第一，网络层不知道显存布局——一个逻辑块可能横跨 K pool、V pool、SSM 状态 pool 三处，只有 <code>CacheEngine</code> 手上有 <code>pools</code> 的完整描述。第二，注册内存区域（memory region）必须由持有显存的一侧做，这是 RDMA 的前提。第三，两端布局必须校验一致，<code>validate_cache_pool_layouts</code> 比对的是 pool 级的形状和 dtype，网络层做不到这件事。所以 <code>CacheEngine</code> 在这里的角色是「报关行」：它把本地货物翻译成对方能看懂的单据。</p>
+<p>陷阱：说「CacheEngine 负责传输」。它不传输，它负责描述、校验、翻译；真正的传输在 <code>migration_backend_impl</code> 里。</p>
+<p><strong>Q5：<code>block_size</code> 怎么选？大了小了各有什么问题？</strong></p>
+<p>答：<code>block_size</code> 是碎片和开销的权衡。小了（比如 16），块内碎片小，但块数变多——块表变长、kernel 里的间接寻址次数变多、swap 的元数据开销变大。大了（比如 256），块表短、kernel 效率高，但每条序列最后一块的浪费变大：block_size 为 256 时，一条 300 token 的序列占 2 块（512 槽位），浪费 41%。常见取值是 64，因为它在两边都还过得去。另外 <code>block_size</code> 还会和 kernel 的实现绑定——比如某些 FlashAttention 变体要求块大小是 64 的倍数，PD 迁移更是直接要求 <code>block_size == kernel_block_size</code>。</p>
+<p>陷阱：只从「显存利用率」一个维度答。真实系统里 kernel 效率、swap 元数据开销、迁移布局约束，都会反过来限制这个值。</p>
+<h2>下一章</h2>
+<p>到这儿，仓库已经建好了：货架按逻辑块和物理块两套编号摆好，叉车能在显存和内存之间来回搬，跨机器的发货通道也通了。<code>CacheEngine</code> 保证了「货在正确的位置」。</p>
+<p>但还有最后一个问题没回答：<strong>谁来取货？</strong></p>
+<p>注意力计算要拿到某一层的 K cache、V cache，加上当前的 query，算出 softmax。这一坨计算可以有很多种实现——Triton 写的 paged attention、FlashAttention 的 varlen 版本、FlashMLA 的稀疏版本、还有各种量化 KV 的专用 kernel。选哪个？什么时候选？同一个模型的不同层能不能用不同实现？</p>
+<p>这就是下一章 <a href="07_opsbackend.html">OpsBackend</a> 要回答的问题：谁来决定「这一层用哪把刀」。</p>
+<nav class="bottom"><span><a href="05_scheduler.html">← Scheduler</a></span><span><a href="07_opsbackend.html">OpsBackend →</a></span></nav>
+</body>
+</html>

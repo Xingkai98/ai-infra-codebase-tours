@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — DeepInfer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — DeepInfer</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（deepinfer/worker/runtime_config.py, deepinfer/model_executor/layers/<strong>init</strong>.py, deepinfer/model_executor/layers/tilelang_ops/<strong>init</strong>.py, deepinfer/model_executor/layers/tilelang_ops/asc/<strong>init</strong>.py, deepinfer/model_executor/layers/tilelang_ops/cuda/<strong>init</strong>.py, deepinfer/model_config_loader.py, csrc/engine/pybind_scheduler.cpp, csrc/engine/scheduler.hpp…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<blockquote>
+<p>生成失败：No text block in response (thinking-only response)</p>
+</blockquote>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p><strong><code>deepinfer/worker/model_runner.py</code>：每个 step 把一批请求变成一次模型 forward 的执行器</strong></p>
+<p>这是 worker 每处理一个 step 都会经过的“执行台”：对用户来说，它决定同一个请求在 prefill（预填 prompt）和 decode（逐 token 生成）时能不能顺利变成一次模型 forward。它先准备输入元数据，再决定走 eager 还是 CUDA Graph（把固定形状的计算录成图后复用），最后把采样需要的上下文交给下一层。它押注的数据结构是 <code>InputMetadata</code>：这一步所有张量形状、序列位置和缓存块索引都记在这张清单里；<code>CudaGraphData</code> 只是可复用的图输入缓存。真正的控制流在 driver/follower 两条路径：driver 构造并广播，follower 只接收。</p>
+<pre><code class="language-text"># deepinfer/worker/model_runner.py:160-181
+        if run_cuda_graph:
+            graph_size, cuda_graph_used = self.cuda_graph_runner.select(total_q)
+            self._prepare_input_tensors(
+                seq_metadata_list + self.cuda_graph_runner.padding_seq_metadata_list[: graph_size - total_q],
+                out_dict=cuda_graph_used.input_metadata_source.to_dict(),
+                metadata_zos=metadata_zos,
+            )
+            input_metadata = self._graph_input_metadata(cuda_graph_used, num_reqs)
+        else:
+            graph_size, cuda_graph_used = 0, None
+            input_metadata = self._prepare_input_tensors(
+                seq_metadata_list,
+                metadata_zos=metadata_zos,
+            )
+            input_metadata = input_metadata.recursive_fn(lambda x: x.cuda(non_blocking=True))
+
+        if PG.context_parallel_group().size() &gt; 1:
+            with cpu_timer.record(&quot;broadcast_input_metadata&quot;):
+                input_metadata_dict = {
+                    &quot;is_prompt&quot;: is_prompt,
+                    &quot;type&quot;: type(input_metadata),
+                    &quot;run_cuda_graph&quot;: run_cuda_graph,
+                    &quot;total_q&quot;: total_q,
+                    &quot;num_reqs&quot;: num_reqs,
+                }
+</code></pre>
+<p>这段就是“本 step 输入从哪来、走不走 CUDA Graph、要不要跨 CP rank 广播”的三岔口。重点看：<code>deepinfer/worker/model_runner.py</code>、<code>deepinfer/model_executor/input_metadata/input_metadata.py</code>、<code>deepinfer/worker/cuda_graph_runner.py</code>。</p>
+<hr />
+<p><strong><code>csrc/engine/scheduler.hpp</code> + <code>pybind_scheduler.cpp</code>：请求上车/下车的总闸门</strong></p>
+<p>从 worker 的执行台往下一层，先要有人决定这一轮 batch 里放哪些请求——这由 C++ 调度器接管，worker 自己不做这个决定。它是 Python 引擎背后的请求总闸门，维护 waiting/running/prompted 队列，配合 block/state 管理器决定谁上车、谁被抢占、谁结束。用户看到的首 token 延迟、吞吐和显存压力，很大程度由这里的 batching 决定。它押注的数据结构是 <code>SchedulerOutputs</code>：本 step 的 seq 列表、token 数、完成列表以及 clone/zero 状态都从这里交给 Python；底层还有 <code>BlockManager</code> 和 <code>SequenceMetadataPool</code>。</p>
+<pre><code class="language-text">// csrc/engine/pybind_scheduler.cpp:19-39
+py::class_&lt;SchedulerOutputs&gt;(engine, &quot;SchedulerOutputs&quot;)
+    .def_readonly(&quot;scheduled_seqs&quot;, &amp;SchedulerOutputs::scheduled_seqs)
+    .def_readonly(&quot;prompt_run&quot;, &amp;SchedulerOutputs::prompt_run)
+    .def_readonly(&quot;num_batched_tokens&quot;, &amp;SchedulerOutputs::num_batched_tokens)
+    .def_readonly(&quot;finished_seqs&quot;, &amp;SchedulerOutputs::finished_seqs)
+    .def_readonly(&quot;sum_seqlen_qxk&quot;, &amp;SchedulerOutputs::sum_seqlen_qxk)
+    .def_readonly(&quot;max_seqlen_k&quot;, &amp;SchedulerOutputs::max_seqlen_k)
+    .def_readonly(&quot;min_seqlen_k&quot;, &amp;SchedulerOutputs::min_seqlen_k)
+    .def_readonly(&quot;attn_tflops&quot;, &amp;SchedulerOutputs::attn_tflops)
+    .def_readonly(&quot;total_tflops&quot;, &amp;SchedulerOutputs::total_tflops)
+    .def_readonly(&quot;num_cached_tokens_gpu&quot;, &amp;SchedulerOutputs::num_cached_tokens_gpu)
+    .def_property_readonly(
+        &quot;clone_states&quot;,
+        [](const SchedulerOutputs &amp;self) {
+            return self.clone_states.empty()
+                       ? py::array_t&lt;int&gt;(std::vector&lt;ssize_t&gt;{0, 2})
+                       : py::array_t&lt;int&gt;({ssize_t(self.clone_states.size() / 2), ssize_t(2)},
+                             {ssize_t(2 * sizeof(int)), ssize_t(sizeof(int))}, self.clone_states.data(), py::capsule([]() {}));
+        },
+        &quot;[n, 2] int32 的 (src, dst) state 克隆对。零拷贝借用 Scheduler 的内部存储，&quot;
+        &quot;下一次 schedule() 会清空复用：须在此之前消费完，禁止跨 step 持有。&quot;)
+</code></pre>
+<p>pybind 把本 step 的调度结果固定成只读结构和零拷贝数组，Python 侧必须在本次 step 内消费完。重点看：<code>csrc/engine/scheduler.hpp</code>、<code>csrc/engine/pybind_scheduler.cpp</code>、<code>csrc/engine/block_manager.hpp</code>。</p>
+<hr />
+<p><strong><code>deepinfer/worker/cache_engine.py</code>：KV cache 和 recurrent state 的物理内存管理员</strong></p>
+<p>调度器只发“车票”，真正给每个 token 分配 KV/state 内存的是 cache engine；它要接住前一张卡给出的 block/state 需求。这是 worker 启动时创建、运行时被查用的缓存管理员，把模型层需要的 KV cache（键值缓存）、压缩 attention cache、滑动窗口 cache 和 state ring 排成连续张量。用户能跑多长上下文、能并发多少请求、能否共享 KV 或落盘，最终都落到这里的张量布局。它押注的数据结构是 <code>KVCache</code>（ica/ca/swa 三类缓存）和 <code>StateBlock</code>（一个 seq 的 state 物理分区）。</p>
+<pre><code class="language-text"># deepinfer/worker/cache_engine.py:181-194
+@dataclass
+class KVCache:
+    ica_cache: torch.Tensor | None = None
+    &quot;&quot;&quot;index attn cache: [num_blocks, block_size // ratio, 1, index_bytes_per_token], uint8.&quot;&quot;&quot;
+    ica_state: torch.Tensor | None = None
+    &quot;&quot;&quot;index attn state: [num_state_seqs, ring_size, 2, index_dim], fp32.&quot;&quot;&quot;
+    ca_cache: torch.Tensor | None = None
+    &quot;&quot;&quot;compressed attn cache: [num_blocks, block_size // ratio, 1, bytes_per_token], uint8.
+    V41 stores [data | scale] per token: 288 bytes for per-16 FP4 or 528 for MXFP8.&quot;&quot;&quot;
+    ca_state: torch.Tensor | None = None
+    &quot;&quot;&quot;compressed attn state: [num_state_seqs, ring_size, 2, dim], fp32.&quot;&quot;&quot;
+    swa_cache: torch.Tensor | None = None
+    &quot;&quot;&quot;sliding window attn cache: [num_state_seqs, swa_block_size, 1, 528], uint8.
+    Each V41 token stores [512B FP8 data | 16B UE8M0 scale].&quot;&quot;&quot;
+</code></pre>
+<p><code>KVCache</code> 把不同 attention 形态压成命名张量，<code>StateBlock</code> 再把一个 seq 的 state 分区排布。重点看：<code>deepinfer/worker/cache_engine.py</code>、<code>deepinfer/model_executor/layers/tilelang_ops/state_cache.py</code>、<code>deepinfer/model_executor/layers/tilelang_ops/cache_common.py</code>。</p>
+<hr />
+<p><strong><code>deepinfer/model_executor/layers/sampler.py</code>：从 hidden states 到下一个 token 的采样控制台</strong></p>
+<p>缓存和 forward 准备好后，最后一步要把 hidden states 变成 token；这由 sampler 接管，而且它还要处理投机解码的验证。对用户来说，这就是“模型吐字”的那一层：算 logits、应用温度/top-k/top-p/结构化输出 mask，再采样。开启多 token 预测（MTP）时，它还验证上一轮 draft token 的接受/拒绝，并把新的 draft 写回池子。它押注的数据结构是 <code>SamplerInputs</code>（本 step 采样所需索引和分支输入）和 <code>MTPInfoPool</code>（跨 step 的 draft 存储）。</p>
+<pre><code class="language-text"># deepinfer/model_executor/layers/sampler.py:128-148
+        if driver_inputs is None:
+            if need_prompt_logprobs:
+                compute_prompt_logprobs(
+                    prompt_hidden_states,
+                    embedding,
+                    None,
+                    vocab_size=self.vocab_size,
+                    force_topk=self.force_topk,
+                )
+            if self.max_MTP_value &gt; 0 and not is_prompt:
+                mtp_module.decode_forward(
+                    main_input_metadata=main_input_metadata,
+                    nextn_kv_caches=nextn_kv_caches,
+                    decode_input=MTPDecodeInput(first_token_positions=decode_inputs.mtp_first_token_positions, driver=None),
+                )
+            return SamplerOutput(post_funcs=[])
+
+        if so_mask_ready is not None:
+            torch.cuda.current_stream().wait_event(so_mask_ready)
+
+        req_cnt = main_input_metadata.num_reqs
+        if self.decode_token_blacklist is not None:
+            logits.index_fill_(-1, self.decode_token_blacklist, -torch.inf)
+</code></pre>
+<p>这段先拦出 follower 分支，让 driver 才继续处理结构化输出 mask 和 token blacklist，然后进入 prompt/decode 采样。重点看：<code>deepinfer/model_executor/layers/sampler.py</code>、<code>deepinfer/model_executor/sampling_inputs.py</code>、<code>deepinfer/model_executor/layers/mtp_info_pool.py</code>。</p>
+<hr />
+<p><strong><code>deepinfer/model_executor/eplb/__init__.py</code>：MoE 专家负载均衡的周期控制器</strong></p>
+<p>单请求链路结束后，MoE（混合专家）模型还有一条周期性控制流：每隔若干 step 重新摆放专家权重，让各卡负载别偏；这是 EPLB。它每个 step 累计各 expert 的 token 数，按窗口统计，周期性重算 physical/logical 映射并 shuffle 权重。用户感受到的是高并发下不会因为某几张卡过热而整体变慢，代价是周期性的同步和权重搬移。它押注的数据结构是 <code>ExpertLoadBalancer</code> 里的 <code>physical_to_logical_map</code> / <code>logical_to_physical_map</code> / <code>logical_count</code> 三张映射表和 <code>_expert_count_window</code>。</p>
+<pre><code class="language-text"># deepinfer/model_executor/eplb/__init__.py:100-125
+    def step(self, is_prompt: bool) -&gt; None:
+        &quot;&quot;&quot;由 DeepseekForCausalLM.sample 每 step 调用，更新重排与负载统计。&quot;&quot;&quot;
+        if self._ep_group.size() &lt;= 1:
+            return
+
+        self._update_rearrangement(is_prompt)
+        self._update_load_balance_stats()
+        self.expert_count.zero_()
+
+    def _update_rearrangement(self, is_prompt: bool) -&gt; None:
+        if self._rearrangement_interval == 0:
+            return
+        if is_prompt and self._skip_rearrangement_on_prefill:
+            return
+
+        window_index = self._expert_count_window_index
+        self._expert_count_window[window_index].copy_(self.expert_count)
+        self._expert_count_window_index = (window_index + 1) % self._expert_count_window.size(0)
+
+        if is_prompt and self._schedule_rearrangement_after_prefill:
+            self._rearrangement_step = self._rearrangement_interval - 1
+            return
+
+        self._rearrangement_step += 1
+        if self._rearrangement_step &lt; self._rearrangement_interval:
+            return
+        self._rearrangement_step = 0
+        self._rearrange_experts()
+</code></pre>
+<p><code>step()</code> 是每个 step 的钩子，真正决定“何时重排”的是 <code>_update_rearrangement</code> 里的窗口计数和 interval 判断。重点看：<code>deepinfer/model_executor/eplb/__init__.py</code>、<code>deepinfer/model_executor/eplb/policy.py</code>、<code>deepinfer/model_executor/eplb/shuffle.py</code>。</p>
+<hr />
+<p><strong>收尾卡：其余模块是配置、算子、存储和导出，不掌握请求控制流</strong></p>
+<p>下面这些模块会被上面的控制流模块调用，但它们自己不做“这一 step 跑哪些请求、下一步谁先跑”的决定：</p>
+<ul>
+<li><code>deepinfer/worker/runtime_config.py</code>：worker 启动前设置环境变量和 kernel 开关（JIT cache、NCCL、确定性算法），押注的是进程环境，不是请求状态。</li>
+<li><code>deepinfer/model_config_loader.py</code>：只把 HF 的 <code>config.json</code> 读成 <code>AttrDict</code> 并校验 <code>vl_aligner</code>，是纯配置入口。</li>
+<li><code>deepinfer/model_executor/layer_utils.py</code>：遍历 attention 层、跳过 lm head 的小工具，不驱动调用顺序。</li>
+<li><code>deepinfer/model_executor/layers/attention_backend.py</code>：FlashMLA 的包装和 head padding，只服务单次 attention 调用。</li>
+<li><code>deepinfer/model_executor/layers/layernorm.py</code>、<code>linear.py</code>、<code>rotary_embedding.py</code>：分别是 RMSNorm、线性/FP8 GEMM、RoPE 的单层算子；押注的是 weight、FP8 scale、cos/sin cache 这些张量。</li>
+<li><code>deepinfer/model_executor/layers/mtp_info_pool.py</code>：MTP draft 的稳定 GPU 存储，被 sampler 读写，但不决定采样流程。</li>
+<li><code>deepinfer/model_executor/input_metadata/__init__.py</code> 和各 <code>__init__.py</code>（<code>engine</code>、<code>model_executor</code>、<code>worker</code>、<code>layers</code>、<code>tilelang_ops/*</code>）：空文件或纯导出，没有控制逻辑。</li>
+</ul>
+<p>一句话：这些文件让控制流模块能读配置、算算子、存张量，但它们本身不掌握请求/调用控制流。</p>
+<h2>3. Trace one real request through the modules</h2>
+<blockquote>
+<p>说明：抓取文件里没有 HTTP server、tokenizer 和 Python engine loop；行号按粘贴内容近似。下面选最核心、最常走的路径：<strong>单条纯文本补全请求，batch=1，无 MTP、无结构化输出、无 CP</strong>。所有生成请求都要经过“调度 → 前向 → 采样 → 提交 token”，所以这是主路径。</p>
+</blockquote>
+<h2>主路径：一条纯文本补全请求</h2>
+<p><strong>1. 请求先被收进等待队列</strong>（<code>csrc/engine/scheduler.hpp</code> L135-L142，C++ 调度器 / Tier 2）：用户提交 prompt 后，Python engine 先把 prompt 变成 <code>Sequence</code>，再通过 pybind 调 <code>Scheduler.add_sequence</code>。这里只做登记和预留，不跑模型。</p>
+<pre><code class="language-cpp">void add_sequence(std::shared_ptr&lt;Sequence&gt; seq) {
+    seq-&gt;request.arrival_time = get_timestamp_ms();
+    if (engine_type == EngineType::NORMAL) {
+        seq-&gt;reserve_output_tokens();
+        seq-&gt;cache.block_table.reserve(_block_table_capacity(*seq));
+    }
+    waiting.push_back(std::move(seq));
+}
+</code></pre>
+<p>这里 <code>block_table</code> 是后面 KV cache 的“页表”，先按最大生成长度预留容量；请求进入 <code>waiting</code>，用户侧看到的是“已接收”。</p>
+<p><strong>2. 跨过 Python/C++ 边界后，调度器决定这个 step 谁上 GPU</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> L92-L98，pybind 边界 / Tier 2）：<code>schedule()</code> 是本库的心跳，每个模型 step 调一次。它从 <code>waiting/running</code> 里挑 prompt 或 decode 请求，分配 KV cache 的 block/state，最后返回 <code>seq_metadata_list</code> 和 <code>SchedulerOutputs</code>。</p>
+<pre><code class="language-cpp">.def(&quot;add_sequence&quot;, &amp;Scheduler::add_sequence, py::arg(&quot;seq&quot;))
+.def(&quot;abort_sequence&quot;, &amp;Scheduler::abort_sequence, py::arg(&quot;request_ids&quot;))
+.def(&quot;has_unfinished_seqs&quot;, &amp;Scheduler::has_unfinished_seqs)
+.def(&quot;schedule&quot;, &amp;Scheduler::schedule, py::arg(&quot;sequence_metadata_pool&quot;),
+     &quot;调度一个 step，返回 (seq_metadata_list, scheduler_outputs)。&quot;)
+</code></pre>
+<p><code>SchedulerOutputs</code> 里带 <code>scheduled_seqs</code>、<code>seqlens_q</code>、<code>clone_states/clone_blocks</code> 等；这些就是下一步模型执行器的输入清单。</p>
+<p><strong>3. 调度结果离开 C++ 后，进入 worker 的模型执行器</strong>（<code>deepinfer/worker/model_runner.py</code> L120-L146，ModelRunner / Tier 3）：<code>_prepare_input_tensors()</code> 把调度器给的 <code>SequenceMetadata</code> 变成 <code>InputMetadata</code>，包括 token 位置、序列长度、block table、SWA 窗口等。</p>
+<pre><code class="language-python">is_prompt = seq_metadata_list[0].is_prompt
+input_metadata_dict = self.model.model_metadata.prepare_inputmetadata_dict(
+    self.block_size,
+    seq_metadata_list,
+    out_dict,
+    max_num_blocks=self.max_num_blocks,
+    window_size=self.window_size,
+    swa_block_size=self.swa_block_size,
+    metadata_zos=metadata_zos,
+)
+</code></pre>
+<p><code>InputMetadata</code> 可以理解成“这一 step 模型要读的地址簿”：哪些 token、从哪些 cache block 读、每条序列多长。用户不感知，但它决定后面 GPU kernel 的 shape 和寻址。</p>
+<p><strong>4. 元数据还在 CPU 上，下一步跨到 GPU 设备边界</strong>（<code>deepinfer/worker/model_runner.py</code> L171-L198，ModelRunner / Tier 3）：普通 prefill 不走 CUDA graph，<code>run_cuda_graph</code> 为 false；<code>recursive_fn(lambda x: x.cuda(...))</code> 把嵌套张量逐个搬到 GPU。</p>
+<pre><code class="language-python">if run_cuda_graph:
+    graph_size, cuda_graph_used = self.cuda_graph_runner.select(total_q)
+    ...
+else:
+    graph_size, cuda_graph_used = 0, None
+    input_metadata = self._prepare_input_tensors(
+        seq_metadata_list,
+        metadata_zos=metadata_zos,
+    )
+    input_metadata = input_metadata.recursive_fn(lambda x: x.cuda(non_blocking=True))
+</code></pre>
+<p>如果开了 context parallel，driver rank 还会把 <code>input_metadata</code> 广播给 follower rank；普通单卡/单机路径到这里 GPU 输入就准备好了。</p>
+<p><strong>5. GPU 输入准备的同时，采样侧也要把索引准备好</strong>（<code>deepinfer/worker/model_runner.py</code> L232-L248，ModelRunner / Tier 3）：<code>prepare_sampler_inputs()</code> 是 C++ helper，提前算出“哪些位置要采样”。prefill 通常只采样每条 prompt 的最后一个 token；decode 则采样每个 decode 位置。</p>
+<pre><code class="language-python">sampler_inputs = prepare_sampler_inputs(
+    seq_metadata_list,
+    self.nextn,
+    yoco_prefill_truncation_mode,
+    envs.DEEPINFER_YOCO_PREFILL_KEEP_TOKENS,
+)
+</code></pre>
+<p>这样模型前向和采样索引准备可以重叠，减少等待。<code>nextn=0</code> 表示不走 MTP 投机采样。</p>
+<p><strong>6. 现在真正进入 Transformer 层，先做 RMSNorm</strong>（<code>deepinfer/model_executor/layers/layernorm.py</code> L39-L52，模型层 / Tier 4）：每一层先把 hidden state 做归一化，再送进线性层。<code>RMSNorm</code> 让数值尺度稳定，后面的矩阵乘才不容易溢出。</p>
+<pre><code class="language-python">return norm(
+    x,
+    self.weight,
+    residual=residual,
+    eps=self.variance_epsilon,
+    out=out,
+    **fp8_cast_params,
+    extra_sf_layout=extra_sf_layout,
+    extra_sf_out=extra_sf_out,
+)
+</code></pre>
+<p>这里的 <code>norm</code> 是 tilelang kernel；如果开启 FP8，还会顺手做量化/缩放，减少显存带宽。</p>
+<p><strong>7. 归一化后的张量进入线性层，做矩阵乘</strong>（<code>deepinfer/model_executor/layers/linear.py</code> L~154-L165，模型层 / Tier 4）：<code>ReplicatedLinear</code> 把 hidden state 投影成 Q/K/V 或 MLP 中间结果。核心是 <code>deep_gemm</code> 的 FP8/FP4 GEMM。</p>
+<pre><code class="language-python">if isinstance(x, torch.Tensor):
+    x = tile_kernels.quant.per_token_cast(x, **get_fp8_cast_params())
+
+weight = (self.weight, self.weight.sf)
+out_shape = x[0].shape[:-1] + (self.weight.shape[0],)
+out = self._allocate_output(out_shape, torch.bfloat16, x[0].device)
+deep_gemm.fp8_fp4_gemm_nt(x, weight, out, out_acc, recipe=(1, 1, get_fp8_casting_granularity()))
+</code></pre>
+<p><code>GEMM</code> 就是通用矩阵乘；FP8 把权重/激活压成 8 bit，换更高的吞吐。输出按 32 字节对齐分配，方便后续 kernel 读。</p>
+<p><strong>8. 线性层产出 Q/K 后，下一步给它们注入位置信息</strong>（<code>deepinfer/model_executor/layers/rotary_embedding.py</code> L~96-L108，模型层 / Tier 4）：RoPE 把 token 的位置编码进 Q/K。没有它，模型只知道“有哪些 token”，不知道“谁在前谁在后”。</p>
+<pre><code class="language-python">apply_rotary(
+    query,
+    self.cos_sin_cache,
+    key,
+    positions=positions,
+    interleaved=not self.is_neox_style,
+    conjugate=conjugate,
+)
+</code></pre>
+<p><code>apply_rotary()</code> 是原地操作，直接改 <code>query</code>/<code>key</code>；<code>cos_sin_cache</code> 是预先算好的旋转表，避免每 step 重算三角函数。</p>
+<p><strong>9. 位置编码完成后，注意力层从 KV cache 里读历史并算上下文</strong>（<code>deepinfer/model_executor/layers/attention_backend.py</code> L~50-L58，模型层 / Tier 4）：prefill 把当前 prompt 的 K/V 写进 cache，同时算 attention；decode 则从 paged KV cache 里按索引读历史。</p>
+<pre><code class="language-python">output, _max_logits, lse = flash_mla_sparse_fwd(
+    query,
+    kv_a_with_mqa,
+    index_topk.unsqueeze(1),
+    sm_scale=softmax_scale,
+    attn_sink=attn_sink,
+    topk_length=index_length,
+)
+</code></pre>
+<p><code>flash_mla_sparse_fwd</code> 是 prefill 的稀疏 FlashMLA；decode 会走 <code>decode_mla_mqa_sparse</code>，用 <code>flash_mla_with_kvcache</code> 和 <code>indices_in_kvcache</code> 从 cache 里取历史。<code>KV cache</code> 可以理解成模型把算过的 K/V 存成“页”，下一步不用重算。</p>
+<p><strong>10. 所有层跑完，hidden state 到达采样器，采样器选下一个 token</strong>（<code>deepinfer/model_executor/layers/sampler.py</code> L~105-L145，Sampler / Tier 5）：采样器只取需要采样的行，算 <code>logits</code>，再按 temperature/top-k/top-p 等规则采样。<code>logits</code> 是模型给每个 token 的原始分数。</p>
+<pre><code class="language-python">hidden_states = gather(hidden_states, selected_token_indices)
+logits = get_logits(hidden_states, embedding, self.vocab_size)
+...
+prefill_tokens = self._prefill_golden_gen(logits, driver_inputs)
+...
+output = SamplerOutput(
+    sampled_token=prefill_tokens,
+    prompt_logprobs=None,
+    so_status=so_status,
+    post_funcs=[],
+)
+</code></pre>
+<p>prefill 路径通常只采最后一个 prompt token，得到第一个输出 token；之后进入 decode 循环，重复调度、前向、采样。</p>
+<p><strong>11. 采样得到 token id 后，跨回 C++ 调度器提交结果</strong>（<code>csrc/engine/pybind_scheduler.cpp</code> L109-L111，pybind 边界 / Tier 2）：<code>process_outputs()</code> 把本 step 的 accepted token 追加到序列，检查 EOS/停止条件，返回 finished seqs 和首 token 延迟。</p>
+<pre><code class="language-cpp">.def(&quot;process_outputs&quot;, &amp;Scheduler::process_outputs, py::arg(&quot;scheduler_outputs&quot;), py::arg(&quot;accepted_token_ids&quot;),
+     py::arg(&quot;output_token_ids&quot;), py::arg(&quot;so_status&quot;),
+     &quot;提交本 step 的模型输出，返回 (first_token_latencies float64[n], pushed_tokens_before_finish int32[n])。&quot;
+     &quot;两个数组零拷贝借用进程级静态缓冲，下一次 process_outputs 会覆写：须在此之前消费完，禁止跨 step 持有。&quot;)
+</code></pre>
+<p>如果序列没结束，engine 会回到第 2 步再 schedule 一个 decode step；如果结束，<code>finished_seqs</code> 被取走。用户看到的流式文本，就是在这一步之后由外层 engine 解 token 并推出去的。</p>
+<p><strong>12. 最后离开库：token id 变成用户字节</strong>（未在抓取文件中，API/tokenizer 边界 / Tier 6）：抓到的源码到 <code>process_outputs</code> 为止。再往外是未提供的 tokenizer 和 HTTP/SSE 层：<code>tokenizer.decode(output_token_ids)</code> 把 token id 解成文本，API server 再序列化成 JSON 或 SSE 字节写回连接。库内最后可见的值是 <code>SamplerOutput.sampled_token</code> 和 <code>Scheduler.process_outputs</code> 提交的 token id 数组。</p>
+<h2>变体请求：哪些 step 会亮得不一样</h2>
+<ul>
+<li><strong>Decode step（拿到首 token 后继续生成）</strong>：第 3-4 步会走 CUDA graph，<code>run_cuda_graph = not is_prompt and self.use_cuda_graph and bool(self.cuda_graph_runner.graphs)</code>，输入写进预分配 buffer；第 9 步从 <code>prefill_attn_varlen_sparse</code> 切到 <code>decode_mla_mqa_sparse</code>，从 paged KV cache 读历史；第 10 步走 decode sampling / <code>_verification</code>，而不是 prefill 的 <code>_prefill_golden_gen</code>。</li>
+<li><strong>长 prompt / chunked prefill</strong>：第 2 步 <code>schedule()</code> 会按 <code>chunked_prefill</code> 和 <code>prompt_limit</code> 把长 prompt 切成多个 chunk；第 3 步 <code>seqlens_q</code> 只覆盖当前 chunk；第 9 步每次只算当前 chunk 的 attention，KV cache 逐步累积，多个 prefill step 后才进入 decode。</li>
+<li><strong>多模态图片 prompt</strong>：第 2 步会调用 <code>_is_inside_image_pad_region()</code> 检查切点是否落在 <code>MM_TOKEN_IMAGE + MM_TOKEN_IMAGE_PAD*N</code> 的图片内部，再用 <code>_adjust_chunk_size()</code> 前移或后移切点，避免把一张图切成两半；第 3 步 InputMetadata 会带 image token 区域，模型层走视觉/投影额外路径（不在抓取文件里）。</li>
+<li><strong>Context Parallel（CP &gt; 1）</strong>：第 4 步 driver rank 通过 <code>broadcast_tensor_dict()</code> 广播 <code>input_metadata</code>，follower 走 <code>_prepare_input_follower()</code>；第 5 步 sampler inputs 也在 driver 准备后广播。只有 driver 采样，其他 rank 参与分片前向。</li>
+<li><strong>MTP / speculative decoding</strong>：第 10 步 <code>Sampler.forward</code> 会调 <code>_verification()</code>，读 <code>MTPInfoPool</code> 里上一轮 DFlash 写入的 draft token，接受/拒绝后重采样；再调 <code>mtp_module.decode_forward()</code> 写下一轮 draft。第 11 步 <code>process_outputs()</code> 只把 accepted token 追加进最终输出，draft 不直接给用户。</li>
+<li><strong>Structured Output（JSON schema）</strong>：第 10 步会先 <code>_get_so_mask()</code> 异步准备 bitmask，再用 <code>XGrammarUtils.apply_vocab_mask_by_step_inplace()</code> 把非法 token 的 logits 置成 <code>-inf</code>，采样只在合法 token 集合里发生。</li>
+</ul>
+
+</body>
+</html>

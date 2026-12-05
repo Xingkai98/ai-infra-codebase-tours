@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — LMDeploy</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — LMDeploy</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（docker/build.sh, .github/workflows/docker.yml, .github/workflows/docker_dev.yml, .github/workflows/docker_nightly.yml, .github/workflows/test_docker.yml, builder/manywheel/build_all_lmdeploy_builders.sh, builder/manywheel/build_lmdeploy_builder.sh, lmdeploy/monitoring/docker-compose.yaml…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<h2>先给定位</h2>
+<p>这个仓库是 <strong>LMDeploy 推理服务/工具链仓库</strong>，不是“给别人部署应用”的部署平台。<br />
+所以它的基础设施地图明显偏向 <strong>(A) 跑平台自己的配置</strong>：构建、测试、发镜像、发包。<br />
+<strong>(B) 平台跑起来部署一个 app 的代码</strong> 很薄，只有一份示例 <code>k8s/deployment.yaml</code>。</p>
+<p><strong>最短回答：</strong></p>
+<ul>
+<li><strong>配置在哪？</strong><br />
+主要在 <code>.github/workflows/*.yml</code>（触发条件、矩阵、镜像 tag、secrets）、<code>docker/install.sh</code> 与 <code>docker/prepare_3rdparty_wheel.sh</code>（镜像内依赖/编译）、<code>builder/manywheel/*.sh</code>（builder 镜像参数）、<code>lmdeploy/monitoring/docker-compose.yaml</code>（监控栈）、<code>k8s/deployment.yaml</code>（示例 app 工作负载）。密钥不在仓库里，走 GitHub Secrets 和 k8s env 占位符。</li>
+<li><strong>部署逻辑在哪跑？</strong><br />
+构建/测试/发布在 <strong>GitHub Actions</strong> 里跑；镜像推到 Docker Hub，Python 包推到 PyPI，nightly 还会同步到内部 registry。<br />
+<strong>真正的生产部署逻辑不在仓库里</strong>：没有 deploy job、Terraform、Ansible、Helm；<code>k8s/deployment.yaml</code> 需要人或外部 CD 手动 <code>kubectl apply</code>。</li>
+</ul>
+<h2>五问地图</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>代表文件</th>
+<th>最鲜明计数</th>
+<th>读法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>跑什么服务/进程</td>
+<td><code>lmdeploy/monitoring/docker-compose.yaml</code></td>
+<td>2 个服务：<code>prometheus</code>、<code>grafana</code>；host 网络</td>
+<td><strong>(A)</strong> 平台自带的可选监控栈</td>
+</tr>
+<tr>
+<td>1</td>
+<td>跑什么 app 工作负载</td>
+<td><code>k8s/deployment.yaml</code></td>
+<td>1 个 Deployment、1 副本、1 容器、1 GPU；端口 <code>23333</code>；2 个 volume</td>
+<td><strong>(B)</strong> 示例 app 工作负载，不是平台自己执行</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像/构建</td>
+<td><code>docker/build.sh</code>、<code>docker/install.sh</code>、<code>docker/prepare_3rdparty_wheel.sh</code>、<code>builder/manywheel/build_lmdeploy_builder.sh</code>；CI 引用 <code>docker/Dockerfile*</code></td>
+<td>1 个 Python wheel 构建；1 个运行时安装脚本；约 7 类第三方 wheel/deb；builder tag 如 <code>manylinux_2_28-cuda12.8</code>；至少 5 个 Dockerfile 路径被引用但内容未提供</td>
+<td><strong>(A)</strong> 平台镜像/包构建；产出的 <code>openmmlab/lmdeploy:*</code> 被 k8s 示例拿去跑</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI</td>
+<td><code>.github/workflows/*.yml</code></td>
+<td>15 个 workflow；<code>test_docker.yml</code> 有 10 个 job 实例（8 矩阵 + Ascend + Jetson）；<code>pypi.yml</code> 有 11 个 job 实例</td>
+<td><strong>(A)</strong> 平台自身的 CI</td>
+</tr>
+<tr>
+<td>4</td>
+<td>发布/部署</td>
+<td><code>.github/workflows/docker.yml</code>、<code>docker_dev.yml</code>、<code>docker_nightly.yml</code>、<code>pypi.yml</code></td>
+<td>3 个 Docker 发布 workflow + 1 个 PyPI 发布 + 1 个内部 registry 同步；0 个生产 deploy job / Terraform / Ansible / Helm</td>
+<td><strong>(A)</strong> 制品发布；不是生产部署</td>
+</tr>
+<tr>
+<td>4</td>
+<td>应用部署入口</td>
+<td><code>k8s/deployment.yaml</code></td>
+<td>1 个手写 manifest；无 Helm chart、无控制器、无自动 rollout</td>
+<td><strong>(B)</strong> 需要人/外部 CD 手动 apply</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置与密钥</td>
+<td>workflow <code>env</code>/<code>inputs</code>、<code>k8s/deployment.yaml</code>、compose volumes</td>
+<td>约 10 个自定义 GitHub Secrets（Docker Hub、内部 registry、PyPI、飞书）；<code>vars.OFFLINE_REQUIREMENTS</code>；k8s 里 <code>HUGGING_FACE_HUB_TOKEN</code> 是占位符；没有 <code>.env</code> 文件</td>
+<td><strong>(A)</strong> CI 密钥在 GitHub；<strong>(B)</strong> app 环境变量在 manifest</td>
+</tr>
+</tbody>
+</table>
+<h2>两读法拆开看</h2>
+<h3>(A) 跑平台自己的配置</h3>
+<p>这是仓库里最重的一侧：</p>
+<ul>
+<li><strong>镜像构建与发布</strong>：<code>docker.yml</code>、<code>docker_dev.yml</code>、<code>docker_nightly.yml</code></li>
+<li><strong>镜像测试</strong>：<code>test_docker.yml</code></li>
+<li><strong>Python 包发布</strong>：<code>pypi.yml</code></li>
+<li><strong>原生扩展构建</strong>：<code>linux_x64_gpu.yml</code></li>
+<li><strong>长期测试/评测</strong>：<code>api_eval.yml</code>、<code>benchmark.yml</code>、<code>daily_ete_test*.yml</code>、<code>mllm_api_eval.yml</code>、<code>pr_ete_test.yml</code></li>
+<li><strong>代码质量与仓库维护</strong>：<code>lint.yml</code>、<code>stale.yml</code>、<code>.github/scripts/check_lmdeploy.py</code></li>
+<li><strong>可选监控栈</strong>：<code>lmdeploy/monitoring/docker-compose.yaml</code></li>
+<li><strong>构建脚本</strong>：<code>docker/build.sh</code>、<code>docker/install.sh</code>、<code>docker/prepare_3rdparty_wheel.sh</code>、<code>builder/manywheel/*.sh</code></li>
+</ul>
+<p>一句话：它主要是在“造 LMDeploy 这个产品”，不是在“给用户部署 app”。</p>
+<h3>(B) 平台跑起来部署 app 的代码</h3>
+<p>只有一处明显入口：</p>
+<ul>
+<li><code>k8s/deployment.yaml</code></li>
+</ul>
+<p>它干的事很简单：用 <code>openmmlab/lmdeploy:latest</code> 镜像跑：</p>
+<pre><code class="language-text">lmdeploy serve api_server internlm/internlm2-chat-7b --server-port 23333
+</code></pre>
+<p>然后给 1 张 GPU、16 CPU、64Gi 内存，挂 Hugging Face 缓存和 <code>/dev/shm</code>，配 readiness/liveness probe。</p>
+<p>但注意：<strong>这个文件不是 LMDeploy 平台执行的部署代码</strong>。它是一份示例 Kubernetes 清单，需要人或外部 CD 系统去 <code>kubectl apply</code>。仓库里没有控制器、没有 Helm、没有自动 rollout。</p>
+<p><code>lmdeploy/intern_decision_encoding.py</code> 是业务推理代码，不是基础设施，不纳入 A/B 表。</p>
+<h2>缺什么，意味着什么</h2>
+<ul>
+<li><strong>没有 Dockerfile 内容</strong>：工作流引用了 <code>docker/Dockerfile</code>、<code>Dockerfile_dev</code>、<code>Dockerfile_ascend_a3</code>、<code>Dockerfile.jetson</code> 等，但这次抓取里没有文件正文。意味着镜像基础层、CUDA 版本、安全更新策略无法从现有材料完整判断，需要补读 Dockerfile。</li>
+<li><strong>没有生产部署脚本</strong>：没有 <code>deploy.sh</code>、<code>deploy.yml</code>、Terraform、Ansible、Helm。意味着“推镜像/发包”不等于“上线”；上线是手动或外部系统完成的。</li>
+<li><strong>没有 <code>.env</code> 或 secrets manager 配置</strong>：密钥走 GitHub Secrets、内部 registry 凭据、k8s 环境变量占位符。意味着仓库本身不保存明文密钥，这是好事，但也说明部署配置不完整可复现。</li>
+<li><strong>没有主 app 的 Compose/Procfile/systemd</strong>：<code>docker-compose.yaml</code> 只管监控，不管 LMDeploy 主服务。主服务示例走 k8s manifest。</li>
+<li><strong>(B) 侧没有“部署平台”代码</strong>：LMDeploy 是推理运行时，不是替用户做部署编排的 PaaS。</li>
+</ul>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（当前运行）：<code>k8s/deployment.yaml</code> 定义 1 个 1 副本的模型服务；<code>lmdeploy/monitoring/docker-compose.yaml</code> 另有 2 个监控服务。</strong><br />
+从清单看，实际要跑的是 GPU 推理服务：Deployment 叫 <code>internlm2-chat-7b</code>，<code>replicas: 1</code>（L8），容器镜像 <code>openmmlab/lmdeploy:latest</code>（L20），启动命令是 <code>lmdeploy serve api_server internlm/internlm2-chat-7b --server-port 23333</code>（L25），并申请 1 张 <code>nvidia.com/gpu</code>（L37）。监控不在 k8s 里，<code>lmdeploy/monitoring/docker-compose.yaml</code> 用 <code>prometheus</code> 和 <code>grafana</code> 两个服务做指标采集与看板（L4、L14），且用 <code>network_mode: host</code> 直接占宿主网络（L7、L17）。这说明团队把“模型服务”和“监控栈”分开管理，服务定义还靠 hostPath 把宿主机 Hugging Face 缓存挂进容器（L59-L67），更像单机/手工运维的推理部署，而不是自带完整平台编排的微服务集群。</p>
+<p><strong>2（镜像/构建）：<code>docker/install.sh</code> 组装镜像并强制 4 个预编译 wheel；<code>docker/build.sh</code> 负责 1 个 lmdeploy wheel。</strong><br />
+镜像怎么造出来，是这张卡要回答的新问题；抓取清单里没有 Dockerfile 正文，但脚本已经把安装顺序写死。<code>docker/install.sh</code> 先按 <code>CUDA_VERSION_SHORT</code> 选 <code>cuda-minimal-build-12-6/12-8/13-0</code>（L47-L52），再用 <code>PYTORCH_CUDA_VERSION</code> 从 PyTorch 官方索引装 <code>torch</code>/<code>torchvision</code>（L72-L77），最后强制检查 <code>deep_ep</code>、<code>deep_gemm</code>、<code>flash_attn_3</code>、<code>lmdeploy_router</code> 四个 wheel 必须存在（L88-L94），并用 Python 断言校验 torch CUDA 与 NCCL 版本匹配（L122-L154）。<code>docker/build.sh</code> 只做一件事：按 CUDA 大版本装 <code>nvidia-nccl-cu13</code> 或 <code>nvidia-nccl-cu12</code>（L5-L9），然后 <code>python3 -m build</code> 产出 lmdeploy wheel（L11）。<code>docker/prepare_3rdparty_wheel.sh</code> 则从 GitHub 源码构建 DeepEP、DeepGEMM、FlashMLA、fast_hadamard_transform、flash_attn_3、router wheel 和 GDRCopy deb，说明这是高度 CUDA 相关的产品，团队最怕的是二进制兼容性和构建环境漂移，而不是普通 Python 包安装。</p>
+<p><strong>3（构建与发布）：<code>.github/workflows/docker.yml</code> 发 3 种镜像变体；<code>.github/workflows/pypi.yml</code> 发 10 个 wheel 构建。</strong><br />
+镜像造好后由谁搬到 registry，是这张卡的新问题。<code>.github/workflows/docker.yml</code> 用 <code>matrix</code> 同时构建 <code>cu130</code> 和 <code>cu128</code> 两个 CUDA 变体（L41-L46），把镜像发到 <code>openmmlab/lmdeploy:latest-${tag_suffix}</code>（L50-L51），构建命令直接引用 <code>docker/Dockerfile</code> 并执行 <code>docker push</code>（L94-L95），另有一个 <code>publish_ascend_docker_image</code> job 构建 <code>openmmlab/lmdeploy:ascend</code> 的 ARM64 镜像（L111、L157-L158）。发布链还包括 <code>docker_nightly.yml</code> 的 <code>nightly-cu12.8</code>/<code>nightly-test-cu12.8</code>（L20-L21）和 <code>docker_dev.yml</code> 的 <code>dev-cu12.8</code>，以及 <code>pypi.yml</code> 在 Linux/Windows 各 5 个 Python 版本上构建 wheel 后 <code>twine upload</code>（L16、L64、L117）。这说明团队提供的不止一个镜像，而是 CUDA 版本、Ascend、nightly、dev、PyPI 多通道发布；CI 是真正的发布入口，且用 <code>environment: 'prod'</code> 和 Docker Hub/PyPI secrets 控制上线权限。</p>
+<p><strong>4（部署执行）：没有 deploy 脚本；只有 <code>k8s/deployment.yaml</code> 这 1 份静态清单。</strong><br />
+发布之后由谁把新版本真正推到运行环境，是这张卡的新问题；答案基本是空白。仓库里没有 <code>deploy.sh</code>、Helm chart、Argo CD/Flux、Terraform 或 <code>kubectl apply</code> 步骤；<code>docker.yml</code> 到 <code>docker push</code> 就结束了（L94-L95、L157-L158），<code>k8s/deployment.yaml</code> 只是静态清单，镜像还写死为 <code>openmmlab/lmdeploy:latest</code>（L20）。这意味着从“镜像已发布”到“线上 pod 更新”之间靠人工或仓库外系统完成，没有版本提升、健康检查后的回滚，也没有按环境分层的部署参数；对读者来说，这个 repo 更像构建与测试仓库，不是完整 CD 仓库。</p>
+<p><strong>5（配置与密钥）：<code>k8s/deployment.yaml</code> 注入 1 个模型 token；CI 至少依赖 3 类 GitHub secrets。</strong><br />
+运行和发布都绕不开配置与密钥，这是最后一张卡。<code>k8s/deployment.yaml</code> 只暴露一个模型下载变量 <code>HUGGING_FACE_HUB_TOKEN</code>，而且值是 <code>&quot;{{HUGGING_FACE_HUB_TOKEN}}&quot;</code> 占位符（L26-L28），说明真实 token 在 apply 前由外部替换。CI 里则直接读 GitHub secrets：Docker Hub 用 <code>DOCKERHUB_USERNAME</code>/<code>DOCKERHUB_TOKEN</code>（<code>docker.yml</code> L83-L84），PyPI 用 <code>pypi_password</code>（<code>pypi.yml</code> L117），nightly 内网同步用 <code>INNER_DOCKER_REGISTRY</code>、<code>CLUSTER_DOCKERHUB_USERNAME</code>、<code>CLUSTER_DOCKERHUB_TOKEN</code>（<code>docker_nightly.yml</code> L90-L91、L96）。没有 <code>.env</code> 文件、没有 Vault/Secrets Manager 的引用；配置主要靠环境变量和 CI secret 注入，简单直接，但也意味着密钥轮换和审计依赖 GitHub 与集群操作流程。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>我选这个仓库最常走的部署路径：向 <code>main</code> 推送非文档/非测试代码后，触发 <code>publish-docker</code>，构建并发布 CUDA Docker 镜像。需要先说明一个关键事实：仓库里的 <code>k8s/deployment.yaml</code> 只声明了生产期望状态，<strong>没有</strong>在 CI 里自动执行 <code>kubectl apply</code> / rollout 的脚本；所以最后一跳是消费侧行为，不是 CI 自动完成的，这也是这条流水线最值得注意的断点。</p>
+<ul>
+<li>
+<p><strong>Hop 1（触发推送）</strong>：一次普通的 <code>git push</code> 先决定“有没有新版本需要发布”。<code>on.push.branches: main</code> 和 <code>on.push.tags: v*.*.*</code> 让 GitHub 接收推送 webhook，路径过滤放行 <code>&quot;**&quot;</code> 但排除 <code>docs/**</code>、<code>tests/**</code>、<code>k8s/**</code> 等（<code>.github/workflows/docker.yml:3-21</code>），触及 <code>CI</code>。</p>
+</li>
+<li>
+<p><strong>Hop 2（启动受保护构建并检出代码）</strong>：现在 CI 要把这次提交变成一次可重复的生产构建，并拿到与这次推送对应的代码。工作流进入 <code>publish_docker_image</code> 的矩阵任务，<code>environment: 'prod'</code> 让它走生产环境保护/密钥，<code>actions/checkout@v4</code> 按 <code>repo_ref</code> 拉代码（<code>.github/workflows/docker.yml:36-56</code>），触及 <code>CI</code>。</p>
+</li>
+<li>
+<p><strong>Hop 3（准备 runner 并登录镜像仓库）</strong>：构建要能跑起来，先得有足够磁盘、CUDA 编译所需交换区和 Docker Hub 凭据。流程执行 <code>free-disk-space</code>、<code>sudo swapon /swapfile-lmdeploy-build</code>、<code>docker info</code>，然后用 <code>docker/login-action@v2</code> 登录 Docker Hub（<code>.github/workflows/docker.yml:57-87</code>），触及 <code>CI</code> 和 <code>config</code>。</p>
+</li>
+<li>
+<p><strong>Hop 4（并行构建 CUDA 镜像）</strong>：对用户来说，这一步决定最终能不能拿到可运行的 GPU 镜像；CI 现在按 CUDA 版本把代码烤成两个镜像。矩阵展开为 <code>cu130 -&gt; cu13.0</code> 和 <code>cu128 -&gt; cu12.8</code>，执行 <code>docker build . -f docker/Dockerfile -t ${TAG} --build-arg CUDA_VERSION=${CUDA_BUILD_TARGET}</code>，其中 <code>TAG</code> 是 <code>openmmlab/lmdeploy:latest-${tag_suffix}</code>（<code>.github/workflows/docker.yml:41-51,94-97</code>），触及 <code>image</code>。</p>
+</li>
+<li>
+<p><strong>Hop 5（推送版本化镜像标签）</strong>：构建产物要离开 runner，进入所有部署环境都能拉取的镜像仓库。两个矩阵任务分别执行 <code>docker push $TAG</code>，即推送 <code>openmmlab/lmdeploy:latest-cu13.0</code> 和 <code>openmmlab/lmdeploy:latest-cu12.8</code>（<code>.github/workflows/docker.yml:98</code>），触及 <code>image</code>。</p>
+</li>
+<li>
+<p><strong>Hop 6（提升 <code>latest</code> 指针并处理发布标签）</strong>：真正让默认部署入口切到新版本的是标签提升，而不是单次 push。只有 <code>endsWith(env.TAG, 'latest-cu12.8')</code> 时，才执行 <code>docker tag $TAG openmmlab/lmdeploy:latest</code> 并 <code>docker push openmmlab/lmdeploy:latest</code>；如果是 <code>v*.*.*</code> tag push，还会额外推 <code>RELEASE_TAG</code>（<code>.github/workflows/docker.yml:99-112</code>），触及 <code>image</code> 和 <code>deploy</code>。</p>
+</li>
+<li>
+<p><strong>Hop 7（Kubernetes 拉取新镜像并启动新 Pod）</strong>：现在进入消费侧，集群要把镜像变成真正提供推理服务的进程。<code>k8s/deployment.yaml</code> 声明 <code>image: openmmlab/lmdeploy:latest</code>，容器启动命令是 <code>lmdeploy serve api_server internlm/internlm2-chat-7b --server-port 23333</code>（<code>k8s/deployment.yaml:20,25</code>），触及 <code>deploy</code>。但 Docker Hub 推送不会自动触发 Kubernetes 滚动更新；必须有外部 rollout、<code>kubectl apply</code> 或 Pod 重建，仓库本身没有这段自动化。</p>
+</li>
+<li>
+<p><strong>Hop 8（健康检查通过，旧 Pod 退休）</strong>：新版本不能立刻接流量，必须先证明自己能响应端口。<code>readinessProbe</code> 用 <code>tcpSocket: port main</code>，<code>initialDelaySeconds: 400</code>；<code>livenessProbe</code> 的 <code>initialDelaySeconds</code> 是 <code>900</code>（<code>k8s/deployment.yaml:42-57</code>），触及 <code>deploy</code> 和 <code>config</code>。新 Pod 通过 readiness 后，Deployment 才会终止旧 Pod；如果外部没有显式触发 rollout，所谓“新版本 live”只会在下次 Pod 重建时偶然发生。</p>
+</li>
+</ul>
+<p>这段 trace 揭示的核心架构问题是：CI 把“构建并发布镜像”做得很完整，但生产部署的最后一公里没有放进仓库，<code>openmmlab/lmdeploy:latest</code> 这个可变标签又把“发布镜像”和“切换线上版本”解耦了。结果是一次成功的 GitHub Actions 只证明镜像已进仓库，不证明生产已经滚动到新版本；真正要可靠上线，还需要显式的 rollout 触发、版本固定和回滚策略。</p>
+
+</body>
+</html>

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SharedMemoryManager</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 3: SharedMemoryManager</h1>
+<p>假设你写了一个图像分类客户端，一张 4K 图片大约 24MB。每发一次推理请求，HTTP body 里装 24MB，Triton 的 HTTP 前端把它读进用户态缓冲区，再通过 <code>TRITONSERVER_InferenceRequestAppendInputData</code> 告诉 core「数据在这」，core 为了喂给 GPU 又把它拷到 pinned memory，再拷到显存。一次请求，24MB 被搬了三遍。GPU 算完，输出还要反向搬回来。</p>
+<p>有没有可能让客户端和 Triton 事先约定一块内存，双方都能直接读写？客户端把图片放进去，Triton 直接从那块内存读，响应也写回同一块内存，全程零拷贝。</p>
+<p>这就是 <code>SharedMemoryManager</code> 干的事。像快递柜：双方约定好格口号，快递员把包裹放进 N 号格，收件人凭 N 号格取件，不必每次见面交接。格口号就是 region name，格子就是那块共享内存。</p>
+<p>本章沿着「注册 → 查找 → 使用 → 注销」四条路径，把 <code>SharedMemoryManager</code> 拆开。行号基于本仓库当前快照，版本升级后可能有几行漂移。</p>
+<h2>它在启动流程里的位置</h2>
+<p>回顾 <a href="01_tritonserver_server.html">TRITONSERVER_Server</a> 里 <code>src/main.cc</code> 的骨架。在 <code>TRITONSERVER_ServerNew</code> 之后、<code>StartEndpoints</code> 之前，有一行不起眼但很关键的代码：</p>
+<pre><code class="language-cpp">// Manager for shared memory blocks.
+auto shm_manager = std::make_shared&lt;triton::server::SharedMemoryManager&gt;(
+    g_triton_params.allow_client_shm_);
+</code></pre>
+<p>（<code>src/main.cc:536</code> 附近）</p>
+<p><code>allow_client_shm_</code> 来自命令行 <code>--allow-client-shm</code>。默认关闭——<code>src/common.h</code> 里的 <code>kClientShmDisabledErrorStr</code> 写得很直白：「Client shared memory is disabled. Start the server with <code>--allow-client-shm=true</code> to enable.」</p>
+<p>然后 <code>StartEndpoints(server, trace_manager, shm_manager)</code> 把这个 <code>shared_ptr</code> 传给 HTTP、gRPC、SageMaker、Vertex AI 各个 service。第 <a href="05_httpserver.html">HTTPServer</a> 章会看到每个 <code>HTTPAPIServer::Create</code> 的第三个参数就是它。这个指针的生命周期必须覆盖所有 frontend 的所有在途请求，所以用 <code>shared_ptr</code> 而不是栈对象或裸指针。</p>
+<p>main 结束时，<code>~SharedMemoryManager()</code> 会调用 <code>UnregisterAll(TRITONSERVER_MEMORY_CPU)</code> 和 <code>UnregisterAll(TRITONSERVER_MEMORY_GPU)</code>，把所有映射拆掉。</p>
+<h2>登记表：SharedMemoryInfo</h2>
+<p>打开 <code>src/shared_memory_manager.h:66</code>（约），核心结构体长这样：</p>
+<pre><code class="language-cpp">struct SharedMemoryInfo {
+  std::string name_;
+  std::string shm_key_;
+  size_t offset_;
+  size_t byte_size_;
+  void* mapped_addr_;
+  TRITONSERVER_MemoryType kind_;
+  int64_t device_id_;
+  bool awaiting_unregister_;
+};
+</code></pre>
+<p>逐字段解释：</p>
+<ul>
+<li><code>name_</code>：逻辑名，客户端后续用这个名字引用 region。注册表的主键。</li>
+<li><code>shm_key_</code>：POSIX 共享内存对象名（比如 <code>/my_shm</code>），只有 CPU region 才有。GPU region 走 CUDA IPC，不经过文件系统。</li>
+<li><code>offset_</code> 和 <code>byte_size_</code>：在共享内存对象内的窗口。一个大的 shm 文件可以被切成多个 region，各自登记。</li>
+<li><code>mapped_addr_</code>：mmap 或 cudaIpcOpenMemHandle 返回的进程内虚拟地址。这是真正要交给 core 的指针。</li>
+<li><code>kind_</code>：<code>TRITONSERVER_MEMORY_CPU</code>、<code>CPU_PINNED</code> 或 <code>GPU</code>。</li>
+<li><code>device_id_</code>：GPU 编号，CPU region 恒为 0。</li>
+<li><code>awaiting_unregister_</code>：标记「有人想删，但还有人在用」，后面引用计数那一节会展开。</li>
+</ul>
+<p>GPU 版本 <code>CUDASharedMemoryInfo</code> 在 <code>src/shared_memory_manager.h:91</code>（约）继承它，多存一个 <code>cudaIpcMemHandle_t cuda_ipc_handle_</code>——这个 handle 是给 backend 用的，让 backend 能直接打开客户端的 GPU 内存。</p>
+<p>整个 manager 的存储就是一个带互斥锁的 <code>std::map</code>：</p>
+<pre><code class="language-cpp">using SharedMemoryStateMap =
+    std::map&lt;std::string, std::shared_ptr&lt;SharedMemoryInfo&gt;&gt;;
+SharedMemoryStateMap shared_memory_map_;
+std::mutex mu_;
+</code></pre>
+<h2>注册：从 POSIX 名字到进程内地址</h2>
+<p><code>RegisterSystemSharedMemory(name, shm_key, offset, byte_size)</code> 是 CPU region 的入口。它做四件事。</p>
+<p>第一步，校验 key 前缀。<code>src/common.h</code> 里定义了 <code>kTritonSharedMemoryRegionPrefix = &quot;triton_python_backend_shm_region_&quot;</code>，这是 Triton 内部给 Python backend 预留的命名空间，客户端不许占用，否则可能覆盖内部 region。</p>
+<p>第二步，加锁、查重：</p>
+<pre><code class="language-cpp">std::lock_guard&lt;std::mutex&gt; lock{mu_};
+if (shared_memory_map_.find(name) != shared_memory_map_.end()) {
+  return TRITONSERVER_ErrorNew(
+      TRITONSERVER_ERROR_ALREADY_EXISTS,
+      std::string(&quot;shared memory region '&quot; + name + &quot;' already in manager&quot;)
+          .c_str());
+}
+</code></pre>
+<p>（<code>src/shared_memory_manager.cc:373</code> 附近）</p>
+<p>第三步，打开文件、校验大小、映射：</p>
+<pre><code class="language-cpp">RETURN_IF_ERR(OpenSharedMemoryRegion(shm_key, &amp;shm_fd));
+RETURN_IF_ERR(
+    CheckSharedMemoryRegionSize(name, shm_key, shm_fd, offset, byte_size));
+TRITONSERVER_Error* err_mmap =
+    MapSharedMemory(shm_fd, offset, byte_size, &amp;mapped_addr);
+TRITONSERVER_Error* err_close = CloseSharedMemoryRegion(shm_fd);
+</code></pre>
+<p><code>OpenSharedMemoryRegion</code> 用 <code>shm_open(shm_key.c_str(), O_RDWR, S_IRUSR | S_IWUSR)</code>。<code>CheckSharedMemoryRegionSize</code> 用 <code>fstat</code> 拿文件真实大小，检查 <code>offset + byte_size &lt;= shm_region_size</code>，防止客户端谎报。<code>MapSharedMemory</code> 用 <code>mmap(NULL, byte_size, PROT_WRITE | PROT_READ, MAP_SHARED, shm_fd, offset)</code>。</p>
+<p>这里有个容易忽略的细节：<strong>mmap 之后立刻 close fd</strong>。映射已经建立，文件描述符不再需要，早关早释放。很多手写 shm 代码会忘记这一步，导致 fd 泄漏。</p>
+<p>第四步，插入 map。注意传入的 <code>shm_fd</code> 是已经 close 过的值，只是留档，后续不会再用。这是代码里的一点信息冗余，不影响正确性。</p>
+<p>GPU 版本 <code>RegisterCUDASharedMemory(name, cuda_shm_handle, byte_size, device_id)</code> 流程类似，但用 <code>cudaIpcOpenMemHandle</code> 打开客户端传来的 <code>cudaIpcMemHandle_t</code>，得到 <code>mapped_addr</code>；再用 <code>GetCudaSharedMemoryRegionSize</code>（底层通过 <code>cuMemGetAddressRange</code>）验证 <code>byte_size</code> 没越界。它存的 <code>shm_key_</code> 为空，<code>offset_</code> 为 0，因为没有文件系统概念。</p>
+<h2>查找：GetMemoryInfo</h2>
+<p>这是最热的路径。HTTP 和 gRPC 每解析一个带 <code>shared_memory</code> 字段的输入或输出，都会调一次。</p>
+<p>函数签名在 <code>src/shared_memory_manager.h:145</code>（约）：</p>
+<pre><code class="language-cpp">TRITONSERVER_Error* GetMemoryInfo(
+    const std::string&amp; name, size_t offset, size_t byte_size,
+    void** shm_mapped_addr, TRITONSERVER_MemoryType* memory_type,
+    int64_t* device_id, std::shared_ptr&lt;const SharedMemoryInfo&gt;* shm_info);
+</code></pre>
+<p>四道校验，顺序很重要：</p>
+<ol>
+<li><strong>查表</strong>：找不到返回 <code>TRITONSERVER_ERROR_NOT_FOUND</code>。</li>
+<li><strong>offset 越界</strong>：<code>offset &gt;= shm_region_size</code> 返回 <code>INVALID_ARG</code>。</li>
+<li><strong>整数溢出</strong>：<code>byte_size &gt; SIZE_MAX - offset</code> 返回 <code>INVALID_ARG</code>。这一步必须在 <code>offset + byte_size</code> 之前做，否则加法回绕会让越界检查失效。</li>
+<li><strong>总和越界</strong>：<code>offset + byte_size &gt; shm_region_size</code> 返回 <code>INVALID_ARG</code>。</li>
+</ol>
+<p>通过后返回两样东西：</p>
+<pre><code class="language-cpp">if (shm_info != nullptr) {
+  *shm_info = std::static_pointer_cast&lt;const SharedMemoryInfo&gt;(it-&gt;second);
+}
+*shm_mapped_addr = (void*)((uint8_t*)it-&gt;second-&gt;mapped_addr_ + offset);
+</code></pre>
+<p>（<code>src/shared_memory_manager.cc:500</code> 附近）</p>
+<p>注意 <code>mapped_addr_</code> 是 region 起点的映射地址，<code>+ offset</code> 才是客户端要的那个窗口起点。客户端注册时传了 offset，请求时又传了一次 offset，两次都相对于 shm 文件起点。</p>
+<p><code>shm_info</code> 是一个 <code>shared_ptr&lt;const SharedMemoryInfo&gt;</code>，调用者持有它会增加引用计数。这就是整个生命周期保护的支点。</p>
+<h2>引用计数与「延迟注销」</h2>
+<p>这是最容易出 bug 的地方。</p>
+<p>设想：客户端发了一个推理请求，用 region <code>A</code>。请求在 GPU 上跑 500ms。与此同时客户端调 <code>unregister(A)</code>。如果立刻 <code>munmap</code>，GPU 还在读这块内存，进程直接 segfault。</p>
+<p>解决方案是三层配合：</p>
+<p><strong>第一层</strong>，<code>GetMemoryInfo</code> 返回 <code>shared_ptr&lt;const SharedMemoryInfo&gt;</code>，调用方把每个用到的 region 的 shared_ptr 存起来。HTTP 侧在 <code>src/http_server.h:230</code> 附近的 <code>InferRequestClass</code> 里：</p>
+<pre><code class="language-cpp">std::vector&lt;std::shared_ptr&lt;const SharedMemoryManager::SharedMemoryInfo&gt;&gt;
+    shm_regions_info_;
+</code></pre>
+<p>每个使用 shm 的输入或输出，调完 <code>GetMemoryInfo</code> 后 <code>AddShmRegionInfo</code> 塞进这个 vector。</p>
+<p><strong>第二层</strong>，<code>Unregister</code> 不直接 <code>munmap</code>。它从 <code>shared_memory_map_</code> 里 erase，让新请求找不到它，同时把 <code>awaiting_unregister_</code> 设为 true。如果还有 shared_ptr 在外面，实际内存不释放。</p>
+<p><strong>第三层</strong>，请求结束、<code>InferRequestClass</code> 析构时，vector 清空，引用计数归零。<code>~InferRequestClass</code> 里有一段补偿逻辑：</p>
+<pre><code class="language-cpp">while (!shm_regions_info_.empty()) {
+  auto shm_name = shm_regions_info_.back()-&gt;name_;
+  auto shm_memory_type = shm_regions_info_.back()-&gt;kind_;
+  auto awaiting_unregister =
+      shm_regions_info_.back()-&gt;awaiting_unregister_;
+  shm_regions_info_.pop_back();
+  if (awaiting_unregister) {
+    auto err = shm_manager_-&gt;Unregister(shm_name, shm_memory_type);
+    ...
+  }
+}
+</code></pre>
+<p>（<code>src/http_server.h:245</code> 附近）</p>
+<p>含义是：如果这个 region 在请求进行中被标记了 unregister，那么请求结束时再调一次 <code>Unregister</code>。此时引用计数已经降到只此一个（或零），这次可以真正 <code>munmap</code>。</p>
+<p><code>awaiting_unregister_</code> 这个 flag 加 shared_ptr 的组合，是一个简化的 RCU 思路。头文件和实现里都有 <code>TODO (DLIS-7620): avoid explicit flag and use smart pointers</code> 的注释，说明作者也认为可以做得更干净。</p>
+<h2>一次推理请求的完整路径</h2>
+<p>把上面的碎片拼起来，看 mermaid 图：</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant F as HTTP Frontend
+    participant S as SharedMemoryManager
+    participant T as Triton Core
+    participant B as Backend
+    C->>F: Register region with a name and size
+    F->>S: Register system shared memory
+    S->>S: Open mmap close fd and record info
+    S-->>F: Region registered
+    C->>F: Infer request referencing region name
+    F->>S: Get memory info for name and offset
+    S-->>F: Return mapped address and memory type
+    F->>T: Submit request with shared buffer pointer
+    T->>B: Run model reading from shared buffer
+    B-->>T: Write output into shared buffer
+    T-->>C: Response with data already in region
+</pre>
+<p>对 GPU region，<code>GetMemoryInfo</code> 之后还要多一步 <code>GetCUDAHandle</code> 拿 <code>cudaIpcMemHandle_t</code>，然后 <code>TRITONSERVER_BufferAttributesSetCudaIpcHandle</code> 把 handle 传给 core。这样 backend 能直接打开客户端的显存，不需要经过 CPU 中转。</p>
+<h2>错误处理清单</h2>
+<p>代码里散落着几类典型错误，值得背下来：</p>
+<table>
+<thead>
+<tr>
+<th>场景</th>
+<th>错误码</th>
+<th>出处</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>未开 <code>--allow-client-shm</code></td>
+<td><code>UNSUPPORTED</code> 或 <code>UNAVAILABLE</code></td>
+<td><code>src/common.h:55</code> 的 <code>kClientShmDisabledErrorStr</code></td>
+</tr>
+<tr>
+<td>没有 shm_manager（in-process Python）</td>
+<td><code>UNAVAILABLE</code></td>
+<td><code>src/common.h:60</code> 的 <code>kSharedMemoryManagerUnavailableErrorStr</code></td>
+</tr>
+<tr>
+<td>重名注册</td>
+<td><code>ALREADY_EXISTS</code></td>
+<td><code>src/shared_memory_manager.cc:375</code> 附近</td>
+</tr>
+<tr>
+<td>名字不存在</td>
+<td><code>NOT_FOUND</code></td>
+<td><code>GetMemoryInfo</code>、<code>Unregister</code></td>
+</tr>
+<tr>
+<td>offset 或 byte_size 越界</td>
+<td><code>INVALID_ARG</code></td>
+<td><code>GetMemoryInfo</code></td>
+</tr>
+<tr>
+<td>整数溢出</td>
+<td><code>INVALID_ARG</code></td>
+<td><code>GetMemoryInfo</code>，错误信息带 <code>SIZE_MAX</code></td>
+</tr>
+<tr>
+<td>Windows 平台</td>
+<td><code>UNSUPPORTED</code></td>
+<td><code>src/shared_memory_manager.cc</code> 前半段全是 Windows stub</td>
+</tr>
+</tbody>
+</table>
+<p>「没有 shm_manager」这条值得单说。in-process Python frontend 是通过 <code>tritonfrontend</code> 包在 Python 进程里起 HTTP/gRPC 服务，没有 C++ 的 <code>main.cc</code>，所以 <code>shm_manager</code> 传的是 <code>nullptr</code>。gRPC 的 <code>InferGRPCToInput</code> 里专门有判断：</p>
+<pre><code class="language-cpp">if (shm_manager == nullptr) {
+  return TRITONSERVER_ErrorNew(
+      TRITONSERVER_ERROR_UNAVAILABLE,
+      kSharedMemoryManagerUnavailableErrorStr);
+}
+</code></pre>
+<p>（<code>src/grpc/infer_handler.cc:425</code> 附近）</p>
+<p>这也是为什么 <a href="02_tritonserver_serveroptions.html">TRITONSERVER_ServerOptions</a> 里那些开关在 in-process 模式下有不同表现——整个 C++ 前端的生命周期管理被绕过了。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用 <code>std::map</code> 而不是 <code>unordered_map</code>？</strong> <code>GetStatus</code> 遍历时输出顺序稳定，便于人读和测试。代价是 O(log n) vs O(1)，但一个进程里活跃 region 通常个位数到几十，log n 可以忽略。真正的成本在全局 <code>mu_</code> 上，不在容器的选择。</p>
+<p><strong>为什么用 <code>shared_ptr</code> 做引用计数，而不是显式 refcount？</strong> RAII 不容易漏，异常路径自动清理。代价是 <code>awaiting_unregister_</code> 这个补丁 flag 和复杂的析构路径，以及 <code>use_count()</code> 这种弱语义的间接判断。DLIS-7620 的 TODO 就是想把这块做干净。</p>
+<p><strong>为什么全局锁？</strong> 正确性优先。<code>mu_</code> 保护整个 map 和每个 <code>SharedMemoryInfo</code> 的字段。高并发下这是潜在瓶颈，但每次 <code>GetMemoryInfo</code> 只做 map 查找和几次整数比较，临界区极短。真正的风险是 <code>Unregister</code> 里的 <code>munmap</code> 如果放锁内，会阻塞所有查找；当前实现把 munmap 延迟到引用计数归零，已经规避了这一点。</p>
+<p><strong>为什么 Windows 不支持？</strong> POSIX <code>shm_open</code> 和 Windows 命名共享内存语义不同，CUDA IPC 在两边的行为也有差异，维护成本高于收益。代码里直接整段 stub 返回 <code>UNSUPPORTED</code>。</p>
+<p><strong>安全边界在哪？</strong> 共享内存是进程间契约，Triton 只验证「offset + byte_size 不越界」，不验证客户端是否真的把正确数据放进了那块内存。越界检查是防崩溃，不是防恶意。一个恶意客户端完全可以注册一块 region 然后在推理进行中改写数据——共享内存的隔离性依赖操作系统，不依赖这个 manager。</p>
+<p><strong>它省掉了什么，又没省掉什么？</strong> 省掉的是 HTTP body 的序列化/反序列化和一次用户态拷贝；没省掉的是注册时的 <code>mmap</code> 系统调用，以及查找时的锁。对 GPU 路径，还省掉了一次 H2D 拷贝，但前提是 backend 支持 <code>cudaIpcMemHandle</code>。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：SharedMemoryManager 如何保证 unregister 时不会出现 use-after-free？</strong></p>
+<p>答案骨架：<code>GetMemoryInfo</code> 返回 <code>shared_ptr&lt;const SharedMemoryInfo&gt;</code>，请求侧持有它；<code>Unregister</code> 从 map erase 并标记 <code>awaiting_unregister_</code>，但不立即 <code>munmap</code>；最后一个 shared_ptr 析构时才真正释放。HTTP 侧的 <code>~InferRequestClass</code> 会检查 flag 并补一次 <code>Unregister</code>。边界：如果客户端绕过 manager 直接 <code>munmap</code> 自己的 shm，Triton 无法防护。</p>
+<p>常见错误答案：只说「加锁」。锁保护的是 map 结构，不保护已经映射出去的内存的读写生命周期。真正的机制是引用计数。</p>
+<p><strong>Q2：为什么 <code>GetMemoryInfo</code> 要先检查 <code>byte_size &gt; SIZE_MAX - offset</code>，再检查 <code>offset + byte_size</code>？</strong></p>
+<p>答案骨架：防止 size_t 无符号溢出导致越界检查失效。如果先算 <code>offset + byte_size</code>，攻击者传 <code>offset = SIZE_MAX - 1</code>、<code>byte_size = 100</code>，和会回绕成一个小值，轻松通过 <code>&lt;= region_size</code> 的检查。先做减法判断是标准的防溢出套路。</p>
+<p>常见错误答案：「编译器会处理溢出」——无符号溢出在 C++ 里是定义良好的回绕，不是 UB，编译器不会帮你拦。</p>
+<p><strong>Q3：system shared memory 和 CUDA shared memory 的注册流程有什么本质差异？</strong></p>
+<p>答案骨架：system 走 POSIX 文件接口——<code>shm_open</code>、<code>fstat</code> 校验大小、<code>mmap</code> 建立映射、<code>close</code> 释放 fd；CUDA 走 IPC handle——<code>cudaIpcOpenMemHandle</code> 打开客户端传来的 <code>cudaIpcMemHandle_t</code>，再用 <code>cuMemGetAddressRange</code> 验证大小。前者共享物理页，后者共享 GPU 虚拟地址映射。GPU 路径还多存一个 handle 给 backend 用。</p>
+<p>常见错误答案：以为 CUDA 也要 <code>mmap</code>。CUDA IPC 是驱动层的地址映射，不经过文件系统。</p>
+<p><strong>Q4：为什么 SharedMemoryManager 用 <code>shared_ptr</code> 在 main 和各 frontend 之间共享？</strong></p>
+<p>答案骨架：它的生命周期必须覆盖所有 frontend 的所有在途请求，而 frontend 的启动点和 main 的局部作用域不同；异步请求可能在 main 的栈变量销毁后还在跑。<code>shared_ptr</code> 让「最后一个持有者负责析构」这件事自动化。析构时 <code>UnregisterAll</code> 清理所有映射。引用计数的原子操作顺带保证线程安全，但那是副产物，主要目的是生命周期。</p>
+<p>常见错误答案：「因为线程安全」——<code>shared_ptr</code> 的引用计数原子性确实线程安全，但这里解决的是生命周期问题，不是数据竞争。</p>
+<p><strong>Q5：如果要支持一种新的内存类型（比如 RDMA 注册内存），需要改哪些地方？</strong></p>
+<p>答案骨架：加 <code>RegisterXXX</code> 方法、扩展 <code>SharedMemoryInfo</code> 或加子类、在 <code>GetMemoryInfo</code> 里根据 <code>kind_</code> 分支、在 HTTP/gRPC 的请求解析里加新字段、在 core 侧让 <code>TRITONSERVER_MemoryType</code> 认识新类型。代价是每个前端都要改，这正是当前「注册」和「查找」分离的设计价值——前端只依赖 <code>GetMemoryInfo</code> 的统一接口。</p>
+<p>常见错误答案：只改 <code>SharedMemoryManager</code>，忘了 frontend 的解析层和 core 的 memory type 枚举。</p>
+<h2>下一章</h2>
+<p>现在你知道输入输出怎么绕过拷贝了。但一次推理除了数据，还有个同样重要的问题：时间到底花在哪？排队多久、kernel 跑多久、拷贝多久、哪个请求拖慢了整体 P99？下一个抽象 <code>TraceManager</code> 就是干这个的——它像给每个请求贴一张带时间戳的快递单，记录它经过的每一个驿站。翻到 <a href="04_tracemanager.html">TraceManager</a> 看看它是怎么把这些时间戳串起来的。</p>
+<nav class="bottom"><span><a href="02_tritonserver_serveroptions.html">← TRITONSERVER_ServerOptions</a></span><span><a href="04_tracemanager.html">TraceManager →</a></span></nav>
+</body>
+</html>

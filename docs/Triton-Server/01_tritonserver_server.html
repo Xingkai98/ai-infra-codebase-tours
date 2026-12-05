@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TRITONSERVER_Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 1: TRITONSERVER_Server</h1>
+<p>你在终端敲下 <code>tritonserver --model-repository=/models</code>，几秒后日志里冒出 <code>Started HTTPService</code>。然后你用 curl 发一个 JSON 到 <code>/v2/models/resnet50/infer</code>，几百毫秒后拿到一组分类概率。</p>
+<p>问题来了：HTTP 层只是把 JSON 翻译成结构体而已，它凭什么知道 resnet50 在哪个 GPU 上、输入张量该塞到哪里、要排多久的队？中间那个「知道一切」的东西，就是 <code>TRITONSERVER_Server</code>。</p>
+<p>把它想成餐厅厨房：前台（HTTP/gRPC 服务员）把订单递进去，厨房负责找食材（模型）、安排灶台（模型实例）、按顺序出菜（调度），最后把菜装盘端出来（响应）。前台不需要知道后厨有几个灶，后厨也不关心客人是堂食还是外卖。</p>
+<h2>一个不透明句柄，一个进程级对象</h2>
+<p>打开 <code>src/main.cc</code>，你不会看到 <code>TRITONSERVER_Server</code> 的结构体定义。你只会看到一个指针：</p>
+<pre><code class="language-cpp">// Create the server...
+TRITONSERVER_Server* server_ptr = nullptr;
+FAIL_IF_ERR(
+    TRITONSERVER_ServerNew(&amp;server_ptr, triton_options.get()),
+    &quot;creating server&quot;);
+
+std::shared_ptr&lt;TRITONSERVER_Server&gt; server(
+    server_ptr, TRITONSERVER_ServerDelete);
+</code></pre>
+<p>（<code>src/main.cc:511-518</code>）</p>
+<p>这就是 C API 的经典手法：<strong>不透明指针（opaque pointer）</strong>。头文件 <code>triton/core/tritonserver.h</code> 里只有 <code>typedef struct TRITONSERVER_Server_Object TRITONSERVER_Server;</code> 之类的声明，真实字段藏在 core 库内部（具体类名待核，不在本仓库中）。对外你只能通过 <code>TRITONSERVER_ServerNew</code>、<code>TRITONSERVER_ServerStop</code> 这类函数操作它。</p>
+<p>好处很直接：库可以随便改内部结构，只要你重新链接；Python 包装（<code>python/openai/openai_frontend/main.py</code> 里的 <code>tritonserver.Server</code>）、pybind 前端（<code>src/python/tritonfrontend/_c/tritonfrontend_pybind.cc</code>）都能直接拿到同一个 <code>TRITONSERVER_Server*</code> 指针。</p>
+<p>注意第二行：创建完之后立刻交给 <code>std::shared_ptr</code>，删除器是 <code>TRITONSERVER_ServerDelete</code>。这个细节很关键，后面会讲。</p>
+<h2>它到底封装了什么</h2>
+<p>官方描述是「模型加载、请求调度、响应返回」。拆开看：</p>
+<p><strong>模型加载。</strong> server 创建时（<code>TRITONSERVER_ServerNew</code>）就会去扫描 <code>--model-repository</code> 指定的目录，把每个模型的 <code>config.pbtxt</code> 读进来、加载后端、分配显存。之后如果开了轮询，主循环会定时戳它：</p>
+<pre><code class="language-cpp">while (!triton::server::signal_exiting_) {
+  if (g_triton_params.repository_poll_secs_ &gt; 0) {
+    TRITONSERVER_ServerPollModelRepository(server_ptr);
+  }
+  // ... 等一个条件变量，最多等 poll 间隔
+}
+</code></pre>
+<p>（<code>src/main.cc:535</code> 附近，行号待核）</p>
+<p>这就是模型热更新的全部秘密——没有文件监听、没有 inotify，只有一个定时器在轮询。</p>
+<p><strong>请求调度。</strong> 每个前端把收到的请求翻译成 <code>TRITONSERVER_InferenceRequest</code>，加上输入张量、请求的输出名、优先级、超时，然后调用 <code>TRITONSERVER_ServerInferAsync</code>。注意是 <strong>Async</strong>：调用立刻返回，结果通过回调送回来。HTTP 线程把请求丢进去就可以去处理下一个连接了，这正是 Triton 能扛住大量并发请求的前提。</p>
+<p><strong>响应返回。</strong> 计算完了，模型需要一块内存写输出。谁来给？由调用方注册的 <strong>Response Allocator</strong> 决定。<code>src/simple.cc</code> 里的 <code>ResponseAlloc</code> / <code>ResponseRelease</code> 是最小示例，<code>src/http_server.h</code> 里的 <code>AllocPayload</code>、<code>InferResponseComplete</code> 是 HTTP 版本。如果请求用了共享内存，allocator 会直接把客户端注册的地址返回给模型——数据零拷贝地写进那块内存，网络层再从那里发给客户端。</p>
+<h2>一次推理的完整链路</h2>
+<p>把上面三段串起来：</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant F as Frontend
+    participant S as Server
+    participant M as Model
+    participant A as Allocator
+    C->>F: 发送推理请求
+    F->>S: 翻译并异步提交
+    S->>M: 入队并调度到模型实例
+    M->>A: 请求输出缓冲区
+    A-->>M: 返回内存地址
+    M-->>S: 计算完成
+    S-->>F: 触发响应回调
+    F-->>C: 序列化为 JSON 返回
+</pre>
+<p>画成图才发现，「前台」和「后厨」之间只有两次真正的交互：一次是提交请求，一次是收响应。中间所有的事情——批处理合并、GPU stream 分配、KV cache 复用——都被 server 挡在门后了。</p>
+<h2>生命周期：为什么处处是 shared_ptr</h2>
+<p>回到 <code>src/main.cc</code>，创建完 server 之后发生的事，顺序是有讲究的：</p>
+<pre><code class="language-cpp">auto shm_manager = std::make_shared&lt;triton::server::SharedMemoryManager&gt;(...);  // 508
+TRITONSERVER_ServerNew(&amp;server_ptr, triton_options.get());                       // 513
+StartTracing(&amp;trace_manager);                                                    // 521
+triton::server::RegisterSignalHandler();                                         // ~525
+StartEndpoints(server, trace_manager, shm_manager);                              // ~530
+</code></pre>
+<p>（<code>src/main.cc</code>，部分行号待核）</p>
+<p><code>shm_manager</code> 先于 server 建好；<code>trace_manager</code> 在 server 创建后启动，但 <strong>server 必须先于 endpoint 存在</strong>——因为 <code>StartHttpService</code> 的签名就是 <code>const std::shared_ptr&lt;TRITONSERVER_Server&gt;&amp; server</code>（<code>src/main.cc:130-136</code>）。HTTP 服务器、gRPC 服务器、metrics 服务器内部都各存一份 <code>shared_ptr</code> 副本。</p>
+<p>为什么？因为这些 endpoint 跑在独立的线程池里，可能在你按下 Ctrl-C、主线程开始拆房子的时候，还有一个请求正卡在 <code>InferResponseComplete</code> 里。引用计数保证：最后一个持有者释放时，server 才真正析构。</p>
+<p>退出流程也印证了这一点：</p>
+<pre><code class="language-cpp">StopEndpoints(&amp;exit_timeout_secs);
+TRITONSERVER_ServerSetExitTimeout(server_ptr, exit_timeout_secs);
+TRITONSERVER_Error* stop_err = TRITONSERVER_ServerStop(server_ptr);
+</code></pre>
+<p>（<code>src/main.cc</code> 接近文件末尾，行号待核）</p>
+<p>先停前端（不再收新请求），把超时时间告诉 server，再让 server 排空在途请求。顺序反过来的话，前端可能还在往一个已经不收请求的调度器里塞东西。</p>
+<h2>和其它组件的关系</h2>
+<p><code>TRITONSERVER_Server</code> 是这八章里唯一一个「什么都沾一点」的对象，所以它周围的组件最好一次性认清：</p>
+<ul>
+<li><a href="02_tritonserver_serveroptions.html">TRITONSERVER_ServerOptions</a> 是它的<strong>构造参数</strong>，在 <code>ServerNew</code> 之前建好，用完立刻删（<code>src/simple.cc</code> 里那套 <code>ServerOptionsNew</code> / <code>ServerOptionsDelete</code>）。</li>
+<li><a href="03_sharedmemorymanager.html">SharedMemoryManager</a> 管的是「盘子」——客户端注册的共享内存块，让输出不用经过 CPU 中转。</li>
+<li><a href="04_tracemanager.html">TraceManager</a> 记录每个请求在各阶段的耗时。</li>
+<li><a href="05_httpserver.html">HTTPServer</a> / <a href="06_httpapiserver.html">HTTPAPIServer</a> 是它的 HTTP 前台。</li>
+<li><a href="07_triton_server_grpc_server.html">triton::server::grpc::Server</a> 是 gRPC 前台。</li>
+<li><a href="08_llmengine.html">LLMEngine</a> 活在 Python 层，通过 <code>tritonserver</code> 包装间接持有同一个 server 指针。</li>
+</ul>
+<p>看 <code>src/main.cc</code> 就会发现，<code>main()</code> 其实只做三件事：建 server、拉起一堆 endpoint、然后在一个 <code>while</code> 里等信号。真正的业务逻辑一行都没有。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么是 C API + 不透明指针？</strong> Triton 要能被 C++、Python、Go、Rust 同时调用，还要保证 ABI 稳定（升级 libtritonserver.so 不用重编客户端）。代价是：错误只能通过 <code>TRITONSERVER_Error*</code> 返回值传递，忘了 <code>TRITONSERVER_ErrorDelete</code> 就泄漏；没有异常、没有 RAII，所有资源都得手动配对。<code>src/main.cc:512-518</code> 那三行 <code>shared_ptr</code> 就是在给 C API 补 C++ 的 RAII。</p>
+<p><strong>为什么一个进程只有一个 server？</strong> 模型只加载一次，GPU 显存不重复占用，所有前端共享同一个批处理队列——这是吞吐的来源。代价是<strong>没有租户隔离</strong>：HTTP 前端被打满时，gRPC 前端的请求也得在同一个调度队列里排队。要继续扩，只能靠多进程或者 priority 参数（<code>TRITONSERVER_InferenceRequestSetPriorityUInt64</code>，见 <code>src/grpc/infer_handler.cc</code> 里 <code>priority</code> 参数的解析）。</p>
+<p><strong>为什么是异步 + 回调？</strong> 同步接口意味着「一个 HTTP 线程 = 一个在途请求」，线程数就是并发上限。异步接口让一个线程挂起成百上千个请求，CPU 只负责搬运数据，等待发生在调度器里。代价是回调地狱：<code>src/http_server.h</code> 里的 <code>InferRequestClass</code> 必须手动维护 <code>shm_regions_info_</code> 的生命周期，请求结束前不能让共享内存被注销。</p>
+<p><strong>代价什么时候会咬人？</strong> 在途请求数暴涨时，每个请求都持有一份 <code>shared_ptr&lt;TRITONSERVER_Server&gt;</code> 和若干 <code>shared_ptr&lt;SharedMemoryInfo&gt;</code>，引用计数的原子操作会成为热点；同时 <code>ServerStop</code> 的等待时间等于最长的那一个在途请求，所以 <code>SetExitTimeout</code> 是硬性保护，不是可选项。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>TRITONSERVER_Server</code> 为什么设计成不透明指针，而不是暴露一个 C++ 类？</strong></p>
+<p>先讲机制：头文件只声明不定义，客户端拿到的永远是指针，所有操作走 <code>TRITONSERVER_ServerXxx</code> 函数。再讲取舍：这样 ABI 稳定、能跨语言绑定（Python / Go 都只认 C 符号），内部实现随便改。最后讲边界：失去类型安全和 RAII，错误码、内存释放全靠调用方自觉；真要用得舒服，得像 <code>src/main.cc:517</code> 那样自己包一层 <code>shared_ptr</code>。
+<em>常见误区</em>：答成「为了隐藏实现细节 / 封装性」。封装只是副产品，真正的驱动力是 <strong>ABI 兼容和语言无关性</strong>——同一个 <code>.so</code> 要让 5 种语言的客户端都能链接。</p>
+<p><strong>Q2：一个 HTTP 推理请求从进来到返回，经过哪些层？</strong></p>
+<p>按顺序说：evhtp 收到请求 → <code>HTTPAPIServer::Handle</code> 解析协议、校验参数 → 构造 <code>TRITONSERVER_InferenceRequest</code> 并挂上 allocator 回调 → <code>TRITONSERVER_ServerInferAsync</code> 提交给调度器 → 调度器做动态批处理、派发到模型实例 → 模型通过 allocator 申请输出内存 → 完成后触发 <code>InferResponseComplete</code> → HTTP 层序列化成 JSON 写回 socket。关键点是<strong>提交之后调用线程就返回了</strong>，回调可能发生在完全不同的线程上。
+<em>常见误区</em>：说成「HTTP 线程一路同步算完再返回」。这会把整个异步调度模型误解成同步 RPC，也解释不了为什么需要引用计数保活。</p>
+<p><strong>Q3：为什么 endpoint 里存的是 <code>shared_ptr&lt;TRITONSERVER_Server&gt;</code> 而不是裸指针？</strong></p>
+<p>因为 server 的析构和 endpoint 的线程是并发的。<code>StopEndpoints</code> 先停前端（<code>src/main.cc</code> 的 <code>StopEndpoints</code> 重载），但已经在飞的请求可能还在回调里引用 server；共享所有权保证最后一个使用者退出后才真正 <code>TRITONSERVER_ServerDelete</code>。代价是每次拷贝 <code>shared_ptr</code> 都要动原子引用计数，高并发下是可见的开销。
+<em>边界</em>：如果 server 只被单线程使用，这套机制纯属浪费——这也是为什么 <code>src/simple.cc</code> 这种单线程示例只需要一个 <code>shared_ptr</code> 就够了。</p>
+<p><strong>Q4：模型仓库里有新模型，Triton 怎么发现？</strong></p>
+<p>不是文件监听，是<strong>轮询</strong>：<code>main()</code> 的等待循环里，只要 <code>repository_poll_secs_ &gt; 0</code> 就调用 <code>TRITONSERVER_ServerPollModelRepository</code>（<code>src/main.cc:535</code> 附近，行号待核），它内部比对各模型的版本目录，发现新增就加载、发现缺失就卸载。轮询间隔就是「模型上线延迟」的上界，也是磁盘 stat 调用的频率。间隔设成 0 就完全不轮询，只能靠显式 load/unload API。
+<em>常见误区</em>：说「inotify 监听到文件变化」。Triton 没有用 inotify，这也是为什么在 NFS 上也能工作。</p>
+<p><strong>Q5：Ctrl-C 之后，server 是怎么优雅退出的？</strong></p>
+<p>先由信号处理器置 <code>signal_exiting_</code> 唤醒主循环，然后 <code>StopEndpoints(&amp;exit_timeout_secs)</code> 让 HTTP 停止接新连接、gRPC 进入 graceful stop，同时把剩余超时时间算出来；<code>TRITONSERVER_ServerSetExitTimeout</code> 把这个期限交给 core，<code>TRITONSERVER_ServerStop</code> 开始排空在途请求，超时就强杀。排空失败（返回 error）时 <code>main</code> 直接 <code>exit(1)</code>，因为这时线程和状态可能已经不一致了。
+<em>常见误区</em>：以为 <code>TRITONSERVER_ServerStop</code> 是无条件立即停。它是有超时的，超时值正是从 <code>--exit-timeout-secs</code> 一路传下来的。</p>
+<hr />
+<p>现在你知道厨房长什么样了：一个对象，三个职责，一堆线程围着它转。但厨房的规矩——开几个灶、从哪里进货、要不要留样、允许谁进后门——并不写在厨房里，而是写在开业前递交的那张配置单上。下一章我们打开这张单子：<a href="02_tritonserver_serveroptions.html">TRITONSERVER_ServerOptions</a>，看看 <code>--model-repository</code>、<code>--load-model</code>、<code>--exit-timeout-secs</code> 这些参数最终是怎么变成 server 的行为的。</p>
+<nav class="bottom"><span></span><span><a href="02_tritonserver_serveroptions.html">TRITONSERVER_ServerOptions →</a></span></nav>
+</body>
+</html>

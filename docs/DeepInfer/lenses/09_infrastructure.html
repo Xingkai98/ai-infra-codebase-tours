@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — DeepInfer</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — DeepInfer</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：24 个（build.sh, scripts/build.sh, scripts/build_vendor.sh, Makefile, deepinfer/environ.py, doc/inference_deployment_qa.md, scripts/format_csrc.sh, scripts/gen_stub.sh…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<p>一句话：这个仓库不是一套 <code>docker compose up</code> 就能上线的服务，而是一台需要自己编译、自己接生产外围系统的推理引擎。仓库把“怎么把 DeepInfer 装起来、用哪些环境变量调它”写得很清楚；但“怎么把某个应用发布到生产集群”基本没有。<code>README.md</code> 也明确说，完整推理服务所需的 KV cache、VE/Prefill/Decode 拆分、负载均衡不包含在本发布里。</p>
+<h2>两种读法</h2>
+<h3>(A) 跑平台自身的配置与构建代码</h3>
+<p>这侧是“怎么把 DeepInfer 这台机器装起来”：</p>
+<ul>
+<li><code>build.sh</code>：总入口。必须设 <code>DEEPINFER_ACCELERATOR=nvidia|ascend</code>，安装对应 <code>requirements-*.txt</code>，NVIDIA 下额外把 NCCL 固定到 <code>2.32.3</code>，然后编 vendored 依赖和 DeepInfer 本体。</li>
+<li><code>scripts/build.sh</code>：真正编译 Python 扩展，把 <code>.so</code> 链到 <code>deepinfer/_so/&lt;platform&gt;/</code>，再 <code>compileall</code>。</li>
+<li><code>scripts/build_vendor.sh</code>：初始化 git submodule，编译 4 个 vendored 包：<code>DeepSelect</code>、<code>FlashMLA</code>、<code>DeepEP</code>、<code>DeepGEMM</code>，产出 wheel 后本地安装。</li>
+<li><code>setup.py</code>：定义 <code>deepinfer._C</code> C++ 扩展，按平台选 <code>CUDAExtension</code> 或 <code>NpuExtension</code>。</li>
+<li><code>Makefile</code>：7 个便捷目标：<code>build-nvidia</code>、<code>build-ascend</code>、<code>vendor-nvidia</code>、<code>vendor-ascend</code>、<code>clean</code>、<code>stubgen</code>、<code>format</code>。它是人工入口，不是 CI。</li>
+<li><code>requirements.txt</code> / <code>requirements-dev.txt</code> / <code>requirements-nvidia.txt</code> / <code>requirements-ascend.txt</code>：运行时、开发、NVIDIA、Ascend 依赖分层。</li>
+<li><code>pyproject.toml</code>：Python 3.12、setuptools 构建后端、pytest marker、ruff 配置。</li>
+<li><code>deepinfer/environ.py</code>：运行时配置的“注册表”，集中声明 59 个 <code>DEEPINFER_*</code> 环境变量，第一次访问时解析并缓存。</li>
+<li><code>scripts/format_csrc.sh</code>、<code>scripts/gen_stub.sh</code>、<code>CONTRIBUTING.md</code>：开发卫生和类型 stub，不是部署。</li>
+<li><code>doc/inference_deployment_qa.md</code>：描述生产架构，比如 E/P/D + 存储、EP/DP 规模、3FS、EPLB；但它只是文档，不是可执行编排。</li>
+</ul>
+<h3>(B) 平台跑起来后“部署应用”的代码</h3>
+<p>这侧要泼冷水：<strong>没有生产应用部署链路。</strong><br />
+没有 Compose、Kubernetes、Procfile、systemd、Terraform、Ansible、发布脚本。<code>eval/*/run.sh</code> 只是评测，不是上线。</p>
+<p>最接近 B 的是运行时构件，不是部署编排：</p>
+<ul>
+<li><code>deepinfer/model_executor/models/v4_modules/builder.py</code>：<code>V41Builder</code> 按 HF 配置组装 V4.1 模型、MoE block、MTP/DFlash head。它是“平台运行时怎么建模型”，不是“怎么发布服务”。</li>
+<li><code>deepinfer/structure_output/so_matcher_builder.py</code>：<code>SOMatcherBuilder</code> 用线程池异步编译 XGrammar matcher，属于请求时运行时逻辑。</li>
+<li><code>eval/aime/run.sh</code>、<code>eval/gpqa/run.sh</code>、<code>eval/hle/run.sh</code>：3 个评测脚本，调用 <code>eval/run_eval.py</code> 和 <code>eval/score.py</code>，不是生产部署。</li>
+</ul>
+<h2>五问映射</h2>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>回答文件</th>
+<th>最显眼的计数 / 结论</th>
+<th>阅读</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>运行哪些服务/进程？</td>
+<td><code>README.md</code>、<code>doc/inference_deployment_qa.md</code>；无 Compose/K8s/Procfile/systemd</td>
+<td>文档描述 4 类逻辑角色：VE / Prefill / Decode / Storage；可执行服务清单 <strong>0</strong>；离线入口 1 个；评测脚本 3 个</td>
+<td>(A) 只是运行说明，不是服务编排</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像/构建？</td>
+<td><code>build.sh</code>、<code>scripts/build.sh</code>、<code>scripts/build_vendor.sh</code>、<code>setup.py</code>、<code>Makefile</code>、<code>requirements-*.txt</code>、<code>pyproject.toml</code></td>
+<td>2 个加速器平台；4 个 vendored 包；1 个 C++ 扩展 <code>deepinfer._C</code>；3 个 requirements 层级；Dockerfile <strong>0</strong></td>
+<td>(A) 构建的是 Python 环境 + <code>.so</code> + wheel，不是容器镜像</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td>无 CI 文件；<code>Makefile</code>、<code>CONTRIBUTING.md</code> 是手动替代</td>
+<td>CI workflow <strong>0</strong>；Make 目标 7 个；测试命令 3 组：<code>ci</code>、<code>ci_npu</code>、全量 pytest</td>
+<td>(A) 缺失意味着自动构建/测试/发布无法从仓库确认，只能手工或外部 CI</td>
+</tr>
+<tr>
+<td>4</td>
+<td>部署/发布？</td>
+<td>无 deploy 脚本、Terraform、Ansible；<code>eval/*/run.sh</code> 只是评测</td>
+<td>生产部署脚本 <strong>0</strong>；评测脚本 3 个</td>
+<td>(B) 缺；仓库没有“把应用发到生产”的执行器</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置与密钥？</td>
+<td><code>deepinfer/environ.py</code>、<code>requirements-*.txt</code>、<code>README.md</code>、<code>eval/*/run.sh</code> 注释、<code>.gitignore</code></td>
+<td>集中运行时环境变量 <strong>59</strong> 个；仓库内 secret 文件 <strong>0</strong>；评测 judge 相关 env 名 3 个：<code>EVAL_JUDGE_BASE_URL</code>、<code>EVAL_JUDGE_API_KEY</code>、<code>EVAL_JUDGE_MODEL</code></td>
+<td>(A) 配置在代码定义的环境变量表里，密钥靠外部注入</td>
+</tr>
+</tbody>
+</table>
+<h2>缺失清单及含义</h2>
+<ul>
+<li><strong>无 Compose / K8s / systemd</strong>：这不是托管服务；要上线得自己写编排。</li>
+<li><strong>无 Dockerfile</strong>：没有现成容器镜像；要么自己写 Dockerfile，要么直接在 Python 3.12 虚拟环境里按 <code>build.sh</code> 编译。</li>
+<li><strong>无 CI 配置</strong>：不能从仓库确认自动构建、自动测试、自动发布；<code>Makefile</code> 和 <code>CONTRIBUTING.md</code> 只是人工入口。</li>
+<li><strong>无生产 deploy 脚本</strong>：没有发布链路；<code>eval/*/run.sh</code> 是跑 benchmark 和评分，不是部署。</li>
+<li><strong>无 secrets manager、无 <code>.env</code> 提交</strong>：<code>.gitignore</code> 忽略 <code>.env</code>，评测 judge 的 API key 只作为外部环境变量使用。</li>
+</ul>
+<h2>两个读者真正关心的问题</h2>
+<p><strong>配置在哪？</strong><br />
+不在一个 <code>.env</code> 或 YAML 里。构建期配置是 shell 环境变量，核心是 <code>DEEPINFER_ACCELERATOR=nvidia|ascend</code>；运行期配置集中在 <code>deepinfer/environ.py</code>，实际值从进程环境读取。依赖版本在 <code>requirements-*.txt</code>；模型路径在 <code>README.md</code> 里用 <code>DEEPINFER_HF_MODEL_DIR</code> 说明。密钥不落库，评测时由外部环境提供。</p>
+<p><strong>部署逻辑在哪跑？</strong><br />
+仓库内没有“部署执行器”。构建逻辑在 <code>build.sh</code> / <code>scripts/build.sh</code> / <code>scripts/build_vendor.sh</code>，由你在自己的 shell 或外部 CI 里执行；运行入口是 <code>README.md</code> 里的 <code>python examples/offline_inference.py</code>，评测入口是 3 个 <code>eval/*/run.sh</code>。生产发布、集群编排、KV cache 系统、E/P/D 拆分和负载均衡，都需要仓库外的系统补上。</p>
+<h2>2. Open each of the five files, in boot order</h2>
+<p><strong>1（当前运行什么）：<code>README.md</code> 显示 0 个服务定义、1 条离线推理入口。</strong> 对使用者来说，这个仓库现在交付的是可编译、可离线跑的推理框架，而不是一套能直接上线的微服务；输入里也没有 Compose、k8s 或 Procfile。<code>README.md:65-72</code> 给出的运行入口只有 <code>python examples/offline_inference.py</code>，而 <code>README.md:38-42</code> 明确说完整服务还需要 KV cache、VE/Prefill/Decode 拆解和 DP 负载均衡，这些不在本仓库里。构建产物本身是 <code>deepinfer._C</code> 原生扩展，<code>setup.py:41-42</code> 和 <code>setup.py:59-60</code> 分别定义了 Ascend 与 NVIDIA 两种编译目标。由此判断：团队开源了推理引擎能力，但把在线服务的调度、缓存和部署面留在了仓库外。</p>
+<p><strong>2（镜像/构建）：<code>build.sh</code> 用 1 个 <code>DEEPINFER_ACCELERATOR</code> 分流 2 个平台、串起 3 段构建。</strong> 构建问题由 <code>build.sh</code> 接管：它要求 <code>DEEPINFER_ACCELERATOR</code> 只能是 <code>nvidia</code> 或 <code>ascend</code>（<code>build.sh:5-11</code>），再安装对应的 <code>requirements-${DEEPINFER_ACCELERATOR}.txt</code>（<code>build.sh:14</code>）。NVIDIA 路径额外把 <code>nvidia-nccl-cu13</code> 钉到 <code>2.32.3</code>（<code>build.sh:16-18</code>），随后调用 <code>scripts/build_vendor.sh</code> 和 <code>scripts/build.sh build</code>（<code>build.sh:22-25</code>）。<code>scripts/build_vendor.sh</code> 每个平台编译 4 个随仓库源码一起构建的算子包（<code>scripts/build_vendor.sh:10-16</code>），<code>scripts/build.sh</code> 用 <code>python setup.py build</code> 生成 <code>.so</code> 并链接到 <code>deepinfer/_so</code>（<code>scripts/build.sh:18-28</code>）。<code>setup.py</code> 最终在 <code>NpuExtension</code> 与 <code>CUDAExtension</code> 之间二选一（<code>setup.py:38-70</code>），所以这里没有 Dockerfile，构建脚本本身就是“镜像配方”。</p>
+<p><strong>3（构建并发布）：<code>Makefile</code> 有 7 个本地目标，0 个 CI/publish 配置。</strong> 构建问题之后是发布问题：<code>Makefile</code> 只是本地开发快捷方式，不是 CI 流水线。它列了 7 个 <code>.PHONY</code> 目标（<code>Makefile:1</code>），其中 <code>build-nvidia</code>、<code>build-ascend</code>、<code>vendor-nvidia</code>、<code>vendor-ascend</code> 都只是调用前面的脚本（<code>Makefile:3-21</code>），<code>clean</code>、<code>stubgen</code>、<code>format</code> 也不 push 镜像或发 PyPI（<code>Makefile:23-34</code>）。输入里没有 <code>.github/workflows</code>、<code>.gitlab-ci.yml</code>、registry 登录或版本 tag 逻辑；<code>pyproject.toml:9-11</code> 只有 <code>name = &quot;deepinfer&quot;</code> 和 <code>version = &quot;0.1.0&quot;</code> 的包元数据。这个缺口意味着发布大概率在仓库外的人工流程或内部 CI 完成，开源仓库本身不保证“构建即可发布”。</p>
+<p><strong>4（部署时跑什么）：<code>eval/aime/run.sh</code> 只有 2 步离线评测，0 个发布/回滚动作。</strong> 部署问题由 <code>eval/aime/run.sh</code> 这类脚本部分回答：它们是评测作业，不是上线脚本。<code>eval/aime/run.sh:8-14</code> 用 <code>MODEL</code>、<code>EP</code>、<code>N_SAMPLE</code>、<code>REASONING_EFFORT</code> 组织一次评测，<code>eval/aime/run.sh:18-21</code> 跑 <code>eval/run_eval.py</code>，<code>eval/aime/run.sh:24-27</code> 再跑 <code>eval/score.py</code>；<code>eval/gpqa/run.sh</code> 和 <code>eval/hle/run.sh</code> 是同构的。这里没有滚动升级、健康检查、回滚或 Terraform/Ansible，也看不到“把新版本推到哪里”的动作。结合 <code>README.md:38-42</code> 的未开源组件清单，可以推断：生产部署由外部基础设施接管，本仓库只负责构建推理引擎和跑离线验证。</p>
+<p><strong>5（配置与密钥）：<code>deepinfer/environ.py</code> 集中了 59 个 <code>DEEPINFER_*</code> 环境变量，0 个密钥管理器。</strong> 配置问题由 <code>deepinfer/environ.py</code> 接管：它把运行期开关集中成环境变量，而不是散落在代码里。<code>envs</code> 类里定义了 59 个 <code>DEEPINFER_*</code> 变量（<code>deepinfer/environ.py:104-220</code>），包括平台选择 <code>DEEPINFER_ACCELERATOR</code>（<code>deepinfer/environ.py:108</code>）、通信 <code>DEEPINFER_NCCL_NUM_SMS</code> 与 <code>DEEPINFER_GLOO_TIMEOUT</code>（<code>deepinfer/environ.py:116-118</code>）、投机解码 <code>DEEPINFER_USE_NEXTN_DECODE</code>（<code>deepinfer/environ.py:137</code>）和批不变性 <code>DEEPINFER_BATCH_INVARIANT</code>（<code>deepinfer/environ.py:207</code>）。取值通过 <code>os.getenv(self.name)</code> 在首次访问时解析并缓存（<code>deepinfer/environ.py:57-63</code>），还提供 <code>rearm()</code>/<code>rearm_all()</code> 重新加载（<code>deepinfer/environ.py:223-231</code>），说明团队希望同一份二进制靠 env 调优和复现。这里没有 <code>.env</code> 加载器或 secrets manager；评测脚本只在注释里要求外部提供 <code>EVAL_JUDGE_API_KEY</code> 等变量（<code>eval/aime/run.sh:24</code>），所以密钥管理是仓库外的责任。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>先说明边界：给出的文件里没有 <code>Dockerfile</code>、Compose、CI workflow、K8s manifest 或真正的 deploy 脚本。因此这个仓库没有可从 <code>git push</code> 追到线上流量的生产部署；下面选 README 里最常见的 NVIDIA 源码构建作为“代表性部署”，它实际是原地替换运行时。</p>
+<ul>
+<li>
+<p><strong>Hop 1（触发与平台预检）</strong>: 用户/运维先决定“现在换掉正在跑的推理运行时”，但入口不是 webhook，而是仓库根目录的手工命令。<code>export DEEPINFER_ACCELERATOR=nvidia</code> 后执行 <code>./build.sh</code>（<code>README.md:61-62</code>），脚本随即用 <code>case &quot;${DEEPINFER_ACCELERATOR:-}&quot;</code> 只放行 <code>nvidia|ascend</code>，否则 <code>exit 1</code>（<code>build.sh:5</code>），touches deploy/config。</p>
+</li>
+<li>
+<p><strong>Hop 2（安装运行时依赖）</strong>: 上一跳只确认平台合法；这一跳新增的职责是把 Python 依赖钉到可编译、可跑的版本，避免用户拿到一个缺 <code>torch</code> 或 <code>flash-attn</code> 的半成品。<code>pip install -r &quot;requirements-${DEEPINFER_ACCELERATOR}.txt&quot;</code>（<code>build.sh:14</code>）在 NVIDIA 下会解析到 <code>torch==2.13.0+cu132</code>（<code>requirements-nvidia.txt:3</code>）和 <code>flash-attn-4==4.0.0b34</code>（<code>requirements-nvidia.txt:5</code>），touches config。</p>
+</li>
+<li>
+<p><strong>Hop 3（固定 NCCL 版本）</strong>: 依赖装好后，这一跳新增的职责是锁住多卡集合通信库，避免 NCCL 行为漂移让同一份代码在多卡机器上表现不一致。<code>pip install --no-deps --force-reinstall nvidia-nccl-cu13==2.32.3</code>（<code>build.sh:18</code>），touches config。</p>
+</li>
+<li>
+<p><strong>Hop 4（拉取 vendored kernel 源码）</strong>: 现在进入“代码到二进制”的构建链；这一跳把可复现的 kernel 源码拉齐。<code>bash ./scripts/build_vendor.sh</code>（<code>build.sh:22</code>）先执行 <code>git -C &quot;${REPO_ROOT}&quot; submodule update --init</code>（<code>scripts/build_vendor.sh:28</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 5（编译 vendored operator wheels）</strong>: 源码到位后，这一跳新增的职责是把 <code>DeepSelect</code>、<code>FlashMLA</code>、<code>DeepEP</code>、<code>DeepGEMM</code> 编成可安装的 wheel，而不是让运行时临时编译。<code>env &quot;${envs[@]}&quot; python setup.py bdist_wheel --dist-dir &quot;${WHEEL_DIR}&quot;</code>（<code>scripts/build_vendor.sh:48</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 6（安装 vendored operator wheels）</strong>: 编译产物需要进入当前 Python 环境，这一跳新增的职责是让后续 DeepInfer 扩展链接/导入到这些 kernel。<code>python -m pip install --no-deps --no-index --find-links &quot;${WHEEL_DIR}&quot; &quot;${INSTALL[@]}&quot;</code>（<code>scripts/build_vendor.sh:53</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 7（编译 DeepInfer C++/CUDA 扩展）</strong>: 轮到框架自己的桥接层；这一跳把 Python 包和 GPU kernel 连起来，用户最终调用的 <code>deepinfer._C</code> 在这里生成。<code>python setup.py build --build-base &quot;$BUILD_BASE&quot;</code>（<code>scripts/build.sh:18</code>），扩展由 <code>CUDAExtension(name=&quot;deepinfer._C&quot;, ...)</code>（<code>setup.py:59</code>）定义，并通过 <code>ext_modules=[deepinfer_extension]</code> 注册（<code>setup.py:89</code>），touches image。</p>
+</li>
+<li>
+<p><strong>Hop 8（链接新 <code>.so</code> 并刷新字节码）</strong>: 最后一跳新增的职责是让 Python import 指向新编译的 <code>.so</code>；这是本仓库里最接近“切流”的动作。<code>ln -fs ... &quot;$SO_DST/&quot;</code> 覆盖 <code>deepinfer/_so/&lt;platform&gt;</code> 下的符号链接（<code>scripts/build.sh:25</code>），随后 <code>python -m compileall deepinfer -j &quot;$MAX_JOBS&quot; -q</code> 刷新字节码（<code>scripts/build.sh:29</code>），touches deploy。旧进程不会被停止，只有下一次启动新进程时才会 import 新链接；旧 <code>.so</code> 文件本身也没有被清理。</p>
+</li>
+</ul>
+<p>这条 trace 暴露的是：DeepInfer 仓库交付的是“本地构建脚本”，不是“生产部署系统”。它把依赖、vendored kernel、C++/CUDA 扩展和符号链接串成可重复的源码构建，但没有镜像、注册表、健康检查、流量切换或旧进程回收；第 8 跳只是下一次进程启动时的原地替换。若要做到真正的“新版本 live、旧版本 retired”，必须外接 CI/CD 和编排层，而那部分不在爬到的仓库里。</p>
+
+</body>
+</html>

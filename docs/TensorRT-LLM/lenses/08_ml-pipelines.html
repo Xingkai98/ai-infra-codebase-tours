@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — TensorRT-LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — TensorRT-LLM</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（tensorrt_llm/_torch/kv_cache_compression/triattention/triattention_kernels.py, tensorrt_llm/_torch/modeling_v2/catalog/attention/load_paged_kv_cache_for_mla.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/attention/self_attn_indexer_k_norm_rope_fp8_cache_update.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/attention/self_attn_indexer_q_side_k_cache_fused.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/attention/self_attn_mla_rope_generation_h16_kv512_rope64_page32_mtp2_bf16_fp8.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/attention/self_attn_prefill_mha_kv_gather_mxf8.py, tensorrt_llm/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_103__tep4/kernels/attention/self_attn_prefill_mla_rope_append_fp8q_h16_kv512_rope64_bf16_fp8.py, tensorrt_llm/_torch/modeling_v2/models/kimi_k3_vl/ops/attention/load_chunked_kv_cache_for_mla.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<h2>一页图：一次 LLM 请求在 TensorRT-LLM 里怎么走</h2>
+<p>一句话：这是 <strong>decoder-only LLM 的推理服务管线</strong>，不是训练管线。输入是文本 prompt；真正“神经网络”是 Transformer 的 attention 和 MoE；大量源码是在做 KV cache 的分页、量化、搬运、选择和回退。它<strong>没有独立 encoder</strong>。</p>
+<p>主路径粗线：</p>
+<p><code>prompt bytes → token_ids → position/slot/block_table → 写 paged KV → context/prefill attention + MoE → decode attention（可选 TriAttention 稀疏选择 + 稀疏 KV fetch）+ MoE → logits → 采样/投机接受 → detokenize</code></p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>输入加载 / tokenization</td>
+<td><code>prompt bytes → token_ids [T]</code></td>
+<td>GLUE</td>
+<td>把文本切词留在服务层，CUDA 核只吃 <code>token_ids/position_ids</code> 数组；不在 GPU pipeline 里做 tokenizer。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>请求预处理与分页寻址</td>
+<td><code>token_ids [T] + seq_lens [B] + block_table [B,NB] → position_ids [T], slot_mapping [T], cu_seqlens [B+1], cos_sin [max_pos,64,2]</code></td>
+<td>GLUE</td>
+<td>采用显式 paged KV：<code>KVCacheIndex</code>/<code>KVBlockArray</code> 用 <code>block_table</code>、<code>slot_mapping</code>、<code>tokens_per_block=32/64</code> 把逻辑 token 映射到池页，而不是每请求一条连续 KV。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>新 token 写 KV cache</td>
+<td><code>indexer_k BF16 [T,128]</code> 或 <code>latent_cache [T,576] BF16</code> → <code>k_cache uint8 [num_blocks, block_size, 1, 132]</code> / FP8 latent <code>[blocks, block_size, 1, 576]</code>，并产出 <code>quant_q_buffer [T,16,576] E4M3</code></td>
+<td>GLUE</td>
+<td>把 LayerNorm + RoPE + E4M3 量化 + cache scatter 融成一个 CuTe kernel，直接写最终 cache 字节；GLM indexer 走 132B K cache（128 FP8 + ue8m0 scale），MLA 走 576B FP8 latent row。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>context/prefill 的 K/V 取数</td>
+<td><code>pool [P,576] u8 + latent_new [T,576] bf16 + block_table → a_k [T_k,576] u8 + sfa_k, a_v [T_k,512] u8 + sfa_v</code>；chunked MLA 输出 <code>compressed_kv [N,512], k_pe [N,64]</code></td>
+<td>THE NEURAL NET</td>
+<td>context 也读 MLA latent 行（512 latent + 64 rope），并直接产出 MXF8 的 A operand + e8m0 block scales，不先展开成完整 BF16 K/V。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>decode attention</td>
+<td><code>q [T,H_q,576] FP8 + paged FP8 latent KV [blocks, block_size, 1, 576] → attn_out [T,H_q,D] BF16</code></td>
+<td>THE NEURAL NET</td>
+<td>decode 用 XQA JIT 的 MLA 专用 kernel（<code>head_size=576</code>、<code>num_q_heads=128</code>、<code>num_kv_heads=1</code>）读 FP8 KV、输出 BF16；线性投机验证路径从 QGMMA 回退 HMMA 以保精度。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>TriAttention 稀疏选择 + 稀疏 KV fetch</td>
+<td><code>score_scratch + decode_lengths [B] → selection_scores [B, selection_rows, WIDTH]</code>；<code>selected [numRows, selectionWidth] → outSlot/inFlightSlot + SparseWorkList</code></td>
+<td>GLUE</td>
+<td>先按 KV head/层归约分数并在 TP rank 间 max-fold，再只把未命中的历史 unit 从 host 拉进稀疏 cache；不每个 decode step 扫全量 KV。</td>
+</tr>
+<tr>
+<td>7</td>
+<td>MoE 路由 / 专家混合</td>
+<td><code>hidden [T,H]（MiniMax 是 6144）→ router_partials [T,npart,E=128] → top-4 expert ids/weights [T,4]</code></td>
+<td>THE NEURAL NET</td>
+<td>把 router 与 post-norm、o_proj 离线折叠成 hoisted weights（<code>router_hoist_weights.py</code>），运行时按 per-CTA job table/blob 取专家权重；128 专家 top-4，route scale 2.0。</td>
+</tr>
+<tr>
+<td>8</td>
+<td>输出头 / LM head</td>
+<td><code>hidden [T,H] → logits [T,vocab]</code></td>
+<td>THE NEURAL NET</td>
+<td>把 LM head 留在未爬取的 modeling 层，保持本段源码只做 attention/MoE/cache 的 kernel 特化；没有把词表投影塞进这些核。</td>
+</tr>
+<tr>
+<td>9</td>
+<td>解码策略与输出 detokenize</td>
+<td><code>logits [T,vocab] + draft_tokens → token_ids [B] → text bytes</code></td>
+<td>GLUE</td>
+<td>投机解码时用 <code>updateKVBlockArrayDraftTokenLocation2D</code> 按接受/拒绝回写并 rewind KV，而不是坏猜测后整段重算；detokenize 留在服务层。</td>
+</tr>
+</tbody>
+</table>
+<p><strong>没有独立 encoder</strong>：GLM/Kimi/MiniMax 这些是 decoder-only LLM；<code>prefill/context</code> 只是 decoder 的一次批量前向，不是 encoder。也没有 label map；输出是 token 词表，最后由服务层 detokenize。</p>
+<p><strong>Checkpoint 在侧边，不是输入阶段</strong>：权重从 checkpoint 加载；<code>router_hoist_weights.py</code> 在加载时把 router/post_norm/o_proj 折叠、量化、重排并打包成 blob；<code>CompileEngine::compile()</code> 在启动时 JIT 编 XQA kernel。两者都发生在请求流之外。</p>
+<p><strong>缓存搬运旁路</strong>：<code>CopyEngine::transfer</code> 在 GPU/HOST/DISK 之间搬 KV；只有 offload/restore 或 sparse miss 时才进入主路径的时间线。<code>kvCachePartialCopy</code> 也是块级拷贝工具，不是神经网络层。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p><strong>Card 1（输入加载）：<code>load_paged_kv_cache_for_mla.py</code> 只做 gather，固定 R1 的 512+64 MLA 几何，page 32/64。</strong>
+用户请求进来时，系统不是重算历史，而是按 block table 从 paged MLA latent cache（把 KV 缓存切成固定大小页的池子）里把缓存前缀读出来。<code>LoadPagedKvCacheForMla.__call__</code> 接收 <code>num_contexts</code>、<code>cu_ctx_kv_lens</code>、<code>kv_cache_block_offsets</code> 和 pool 指针，输出 <code>compressed_kv [N, kv_lora_rank]</code> 与 <code>k_pe [N, qk_rope_head_dim]</code>；<code>load_chunked_kv_cache_for_mla.py:15</code> 的 chunked 版本则按 <code>cu_ctx_chunked_kv_lens</code> 把一个 chunk 拼成同样两段，并在 <code>is_valid</code> 里拒绝 <code>chunked_max_seq_len</code> 短于最长 chunk、或 <code>num_ctx_cached_tokens</code> 对不上的调用。硬编码在 <code>_R1</code>：<code>kv_lora_rank=512</code>、<code>qk_rope_head_dim=64</code>、<code>quant_mode=QM_FP8_KV_CACHE=128</code>（<code>load_paged_kv_cache_for_mla.py:15,34</code>）；page 大小覆盖 32 和 64（同文件 <code>CELLS</code>）。<code>kvCacheIndex.h:34</code> 用最高位区分 primary/secondary pool，<code>paged_kv_cache.h:33</code> 要求 <code>mTokensPerBlock</code> 是 2 的幂；<code>copyEngine.cpp</code> 的 <code>CopyEngine::transfer</code> 再把 KV 在 GPU/HOST/DISK 之间搬，GPU↔Disk 走 pinned-host 两跳。</p>
+<p><strong>Card 2（预处理）：indexer/MLA 的 K 缓存更新把 LayerNorm、RoPE、FP8/MXFP8 量化和 scatter 融成一次 launch。</strong>
+这一槽把投影出来的原始 key/query 变成 attention 内核可直接读的字节：indexer-K 从 BF16 <code>[T,128]</code> 经过 row LayerNorm、前 64 lane RoPE（旋转位置编码）、e4m3 量化，最后写进 <code>[num_blocks, block_size, 1, 132]</code> 的 uint8 cache；MLA generation 则把 Q/K 做 GPT-J RoPE、把 Q 量化、把 latent KV 写入 paged cache，并顺手建 FMHA scale/counter 与 sequence-prefix 元数据。关键常量包括 <code>_FUSED_CAT_HEAD_DIM=128</code>（64 PE + 64 NOPE）、<code>_FUSED_CAT_FP8_MAX=448.0</code>、<code>_INDEXER_K_NORM_EPS=1e-6</code>、<code>F32_INPUT_PITCH=160</code>（<code>self_attn_indexer_k_norm_rope_fp8_cache_update.py:45-60</code>），以及 MLA 的 <code>NUM_HEADS=16</code>、<code>KV_LORA_RANK=512</code>、<code>ROPE_DIM=64</code>、<code>TOKENS_PER_BLOCK=32</code>、<code>DEFAULT_PREDICTED_TOKENS_PER_SEQ=2</code>、<code>DEFAULT_MAX_BLOCKS_PER_SEQ=513</code>（<code>self_attn_mla_rope_generation_h16_kv512_rope64_page32_mtp2_bf16_fp8.py:78-93</code>）。prefill 侧还有 <code>WORK_GROUPS=153</code> 的 32-token tile 分解（<code>self_attn_prefill_mla_rope_append_fp8q_h16_kv512_rope64_bf16_fp8.py:84-99</code>），以及 MXF8 gather 的 <code>LAT=576</code>、<code>_ROWS_PER_CTA=4</code>、<code>_THREADS=288</code>、<code>_UNIT_CODE=127</code>、<code>_MIN_AMAX=1e-12</code>（<code>self_attn_prefill_mha_kv_gather_mxf8.py:62-69</code>）。<code>self_attn_indexer_q_side_k_cache_fused.py</code> 还把 q 侧 RoPE/FP8 pack 和 K 更新放进同一个 grid，减少两次短 kernel 的启动与 PDL 交接开销。改 page size、head dim 或 FP8 max 会直接改变 cache 字节和 attention 读到的数值。</p>
+<p><strong>Card 3（编码器/context attention）：paged FMHA 把 block table 当页表，context MLA 仍走 BF16，FP8 只开 generation。</strong>
+这里把 prefill/context attention 当作“编码器”阶段：模型要把整段 prompt 压成每层 hidden states，它按 <code>Kv_block_array</code>/<code>KVBlockArray</code> 的 <code>mTokensPerBlockLog2</code> 把 token 地址拆成 page + offset，再在页内做 causal attention。输入是 <code>[T, H]</code> hidden states 加 block table/序列长度，输出仍是 <code>[T, H]</code> 的 hidden states 给下一层，不是最终词表 logits。硬约束是 <code>tokens_per_block</code> 必须为 2 的幂（<code>cpp/kernels/fmha_v2/src/fmha/paged_kv_cache.h:33</code>，<code>kvCacheUtils.h</code> 的 <code>KVBlockArray</code> 同此约定）；MLA 的 head_size 是 576（512 latent + 64 rope），而 <code>fp8-mla-kv-cache.md:18-21</code> 明确 <code>mFP8GenerationMLA</code> 只在 SM90/100、且与 <code>mFP8ContextFMHA</code> 互斥，所以 context 路径保持 BF16、generation 路径才吃 FP8 KV。</p>
+<p><strong>Card 4（解码器/head）：decode attention 由 XQA JIT 按参数选 QGMMA/HMMA/MLA，MoE router 再把 token 分到 top-4 expert。</strong>
+生成阶段每个 token 的 hidden state 先进入 decode attention：<code>CompileEngine::compile()</code> 根据 SM、head 数、KV head 数、beam width、tokens per block、数据类型和 RoPE 类型编译一个 XQA kernel，MLA 分支甚至断言 <code>head_size==576 &amp;&amp; num_q_heads==128 &amp;&amp; num_kv_heads==1</code>、Q/KV 都是 E4M3、且 RoPE 已在外层做完（<code>compileEngine.cpp:116</code>）。attention 输出继续进 MoE router：<code>router_hoist_weights.py</code> 把 router 权重与 post norm、o_proj 折叠，运行时按 <code>TOP_K=4</code> 选专家，<code>H=6144</code>、<code>E=128</code>、<code>ROUTE_SCALE=2.0</code>、<code>EPS=1e-6</code> 是这一层写死的几何/数值（<code>router_hoist_weights.py:13-18</code>）。本切片没有最终 LM head / 词表 logits 的代码，所以“输出 token”这一最后一跳只能标为缺失。</p>
+<p><strong>Card 5（tokenizer/label map）— 本切片缺失。</strong>
+没有 tokenizer、vocab、label map 文件；这些文件只处理已经变成 token id 的请求和 KV cache，字节→id、id→字节的契约在外部 Python/服务层。</p>
+<p><strong>Card 6（checkpoints）：权重先折叠再按 MXFP8 128×4 布局打包成每 CTA 的 blob/table。</strong>
+训练权重不是原样喂给 kernel：<code>build_rank</code> 先 <code>fold_router</code> 把 router 与 post norm 折成 <code>W' = W_r diag(1+g)</code>，再 <code>fold_oproj</code> 用 fp64 累加把 <code>W'</code> 与反量化后的 o_proj 折成 <code>W''</code>；<code>build_jobs</code> 再按 LPT（最大任务优先的装箱）把 expert/列块分配到 CTA，生成 <code>blob</code>、<code>table [grid,maxj,4]</code> 和 <code>span [grid,2]</code>。输入 checkpoint 形状是 <code>router</code>、<code>post_norm</code>、<code>o_w_e4m3 [H,Ko]</code>、<code>o_sf_u8 [H,Ko/32]</code>，输出是 kernel 可直接 <code>cp.async.bulk</code> 的 packed 权重；<code>H=6144</code>、<code>E=128</code>、<code>EMPTY=-2147483648</code>、<code>ROUTE_LINE_U64=16</code>、<code>RCTR_STRIDE=32</code> 都在 <code>router_hoist_weights.py:13-24</code>。<code>sf128x4_index</code> 实现 128×4 swizzle，<code>check_swizzle_against</code> 用三字节平面探针验证 vLLM 的 <code>_swz</code> 与它互逆（同文件 <code>:27-52</code>）。这意味着换 checkpoint 精度或 scale 布局时，必须重新生成 blob，而不是只换一个张量指针。</p>
+<p><strong>Card 7（解码策略）：speculative decoding 用 accepted draft tokens 回写/回退 KV，稀疏选择用 top-k 分数和 work list 决定读哪些页。</strong>
+这一层负责“哪些 token/页值得看、草稿 token 被接受后 KV 怎么对齐”：<code>updateKVBlockArrayDraftTokenLocation2D</code> 用 <code>numAcceptedTokens[i] - 1</code> 算每条序列要保留的 draft 数，并把 accepted indices 写回 block KV（<code>speculativeDecoding/kvCacheUpdateKernels.h</code> 的 2D 版本）；<code>triattention_kernels.py</code> 先按 decode window 算每行 mean/inv_std，再做 per-KV-head reduce 和 TP max-fold，最后给 top-k 选择器提供分数，<code>STD_EPSILON=1e-6</code> 是 z-normalization 的下限（<code>triattention_kernels.py:15</code>）。<code>sparseCacheKernels.h</code> 的 <code>SparseResolveArgs</code> 把选中的 unit ordinal 解析成 cache slot，未命中就生成 compact work list 去 host 取，<code>kNoSparseSlot=-1</code> 标记 padding（<code>sparseCacheKernels.h:28</code>）。输入是 draft tokens、past KV lengths、selection scores/ordinals，输出是更新后的 KV 位置、选中的 slot 和 hit/miss 统计。</p>
+<h2>3. Trace one clip through the code</h2>
+<h2>一个 token 的“体积蜕变”之旅</h2>
+<p>选择这条 <code>GLM-5.2</code> 上下文（预填充）流水线里的<strong>新 token 行</strong>作为代表输入——比如用户提示词里的“你”字，经 tokenizer 变成 id、再经投影层后，得到一个 576 维的 bf16 向量（<code>c_kv[0:512] | rope(k_pe)[512:576]</code>）。这是这条流水线最常见的形状：每一个上下文 token 都会经过同一段代码，被<strong>压成 e4m3 字节</strong>，好让后续的 K/V 扩展 GEMM 快速读取。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>步骤</th>
+<th>卡</th>
+<th>做了什么</th>
+<th>在哪</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>一个 token 行进入 kernel</td>
+<td>input</td>
+<td>一次上下文步骤有新 token <code>T=8</code> 个、缓存 token <code>C=0</code> 个；该 token 的 576 维 bf16 行已在 <code>latent_new</code> 里就位（每个元素由投影算子产生）</td>
+<td><code>self_attn_prefill_mha_kv_gather_mxf8.py</code>（docstring 里的 &quot;new row&quot;，<code>latent_new</code> 参数）</td>
+</tr>
+<tr>
+<td>2</td>
+<td>CTA 定位到自己那一行</td>
+<td>input</td>
+<td>288 线程的 CTA 分 <code>_ROWS_PER_CTA=4</code> 行、每行 72 个 <code>_VEC=8</code> 的元素；<code>work = blockIdx * 4 + row_in_cta = 5</code>，<code>if work &gt;= num_cached: t = 5 - 0 = 5</code></td>
+<td><code>glm52_self_attn_prefill_mha_kv_gather_mxf8_kernel</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>把该 token 的 576 个 bf16 值装进寄存器</td>
+<td>preprocess</td>
+<td>按 8 元素一个 chunk（<code>_VEC=8</code>）<code>autovec_copy</code> 读 <code>latent_new[5]</code>，得到 72 个 chunk；每 8 个值进入 <code>f[0..7]</code></td>
+<td>同一 kernel</td>
+</tr>
+<tr>
+<td>4</td>
+<td>求 32 元素块的最大绝对值</td>
+<td>preprocess</td>
+<td>4 条 lane 各负责 8 个值，先用两次 <code>shuffle_sync_bfly(1, 2)</code> 合并出整个 32 元素块的 <code>amax</code>；每个 32 元素块是一个量化块</td>
+<td>同一 kernel</td>
+</tr>
+<tr>
+<td>5</td>
+<td>量化到 2 的幂 + e4m3</td>
+<td>preprocess</td>
+<td><code>scale = max(amax, 1e-12) / 448</code> 向上取整到 2 的幂（<code>2^e</code>，<code>e</code> 转成字节 <code>code</code>）；每个 bf16 值乘 <code>1/2^e</code> 后压成 e4m3 字节，即成对的 <code>_pack_e4m3x2</code></td>
+<td>同一 kernel（<code>_pack_e4m3x2</code>）</td>
+</tr>
+<tr>
+<td>6</td>
+<td>把 8 字节写到目标位置</td>
+<td>output</td>
+<td><code>a_k[dst, 0:576] u8</code> 每个 chunk 写 8 字节；前 512 个 chunk 再复制一份到 <code>a_v[dst, 0:512] u8</code>；每个 32 元素块在 <code>sfa_k</code>/<code>sfa_v</code> 里按 128x4 swizzle 写一个 <code>code</code> 字节</td>
+<td>同一 kernel（<code>_sf_offset</code>）</td>
+</tr>
+<tr>
+<td>7</td>
+<td>下游 K/V 扩展 GEMM 使用</td>
+<td>encoder</td>
+<td><code>a_k</code> 乘以 <code>kv_b_expand_k_mxf8</code> 的权重得 K；<code>a_v</code> 乘以 <code>kv_b_expand_v512_mxf8</code> 的权重得 V；K/V 再送到上下文 FMHA 做注意力</td>
+<td>文件 docstring 里 <code>kv_b_expand_{k,v512}_mxf8</code> 的说明</td>
+</tr>
+</tbody>
+</table>
+<h3>这条追踪揭示了什么</h3>
+<p>数值上，这条流水线在 576 维向量这一层做了<strong>面积-精度交换</strong>：先把 bf16 的 1152 字节压成 e4m3 的 576 字节 + 18 个 e8m0 块缩放因子（≈594 字节），把后续 GEMM 的带宽需求砍半；这样处理的代价是每 32 个元素才有一个缩放因子，容差从这里进来，但下游 GEMM 的混合精度累加把它吸收掉。工程上，它把“求 amax → 量化 → 打包 → 写不同布局”全塞进一个 CTA：用 <code>shuffle_sync_bfly</code> 代替共享内存归约，用 <code>stride_order</code> 决定地址，没有跨 kernel 的中间张量——这正是 ML 流水线里“数据入口先瘦身、到达消费者时再摊开”的典型形状。</p>
+<p><strong>形状变化概要：</strong> <code>latent_new[t]</code> bf16 <code>[576]</code> → 18 个 32 元素块 → <code>a_k [T_k, 576] u8</code> + <code>sfa_k</code>（每行 18 个 e8m0 字节） → 下游 GEMM 展开成 <code>K [T_k, head_dim]</code>，进入上下文注意力。</p>
+
+</body>
+</html>

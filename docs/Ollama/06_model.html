@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Model</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 6: Model</h1>
+<blockquote>
+<p>本次重写仅用给定源码片段校验 <code>path:line</code> 引用；未在片段中的代码级细节保留原文并标注「待核」。</p>
+</blockquote>
+<p>你给服务器发了一条请求，body 里只有 <code>model: &quot;qwen3-vl:8b&quot;</code>，还附了一张图。服务器要在一瞬间回答：这个模型会看图吗？图要交给哪个 projector？它支持工具调用吗？prompt 该套哪套模板？权重在磁盘哪几个分片？要不要用 draft 模型？该用哪个 runner？</p>
+<p>名字只是门牌号。门后那台机器已经被拆成很多零件：manifest 里的层、GGUF 里的元数据、Modelfile 里的模板和参数、单独的 projector 文件。<code>Model</code> 就是把这些零件装配成的一份“机器人档案”：它不背权重，但它知道这个机器人会聊天、会看图还是只会做 embedding，该用哪个模板、哪个解析器、哪个 runner。</p>
+<hr />
+<h2>6.1 从装箱单到整机档案</h2>
+<p><a href="05_manifest.html">manifest</a> 已经把模型名变成一组摘要：哪几个 blob 是权重，哪个是 config，哪个是 template。可服务器不能拿着摘要直接跑推理。它还要回答：这些 blob 里哪个是主模型、哪些是分片、哪个是 projector、config 里写了什么、GGUF 元数据说它是什么架构。</p>
+<p><code>server/model.go:27</code> 的 <code>parseFromModel</code> 就是这条装配线的起点：它先解析 named manifest（<code>server/model.go:29</code>），再打开并解码 config blob（<code>server/model.go:47</code>、<code>server/model.go:51</code>），然后按媒体类型处理 <code>application/vnd.ollama.image.model</code>、projector、adapter、draft 这些层（<code>server/model.go:70</code>、<code>server/model.go:71</code>、<code>server/model.go:72</code>、<code>server/model.go:73</code>、<code>server/model.go:74</code>）。对需要读元数据的层，它调用 <code>gguf.ReadFileMetadata</code>（<code>server/model.go:80</code>），最后把 split GGUF 层归组（<code>server/model.go:95</code>）。注意，这里读的是目录和索引，不是权重正文——这正是 <a href="04_gguf_model.html">gguf.Model</a> 讲过的区分。</p>
+<pre class="mermaid">sequenceDiagram
+    participant CLI
+    participant S as Server
+    participant M as Manifest
+    participant G as GGUF
+    participant P as Profile
+
+    CLI->>S: Request chat for model name
+    S->>M: Parse named manifest
+    M-->>S: Return layer digests
+    S->>G: Read metadata from model blob
+    G-->>S: Return architecture and tensors
+    S->>G: Read metadata from projector blob
+    G-->>S: Return vision or audio flags
+    S->>P: Build runtime profile
+    P-->>S: Return capabilities and template choice
+    S-->>CLI: Stream response
+</pre>
+<p>图里的 <code>Profile</code> 就是本章的 <code>Model</code>。它不替代 <a href="05_manifest.html">manifest</a>，也不替代 <a href="04_gguf_model.html">gguf.Model</a>；它是把两者拼起来之后，服务器真正拿在手里用的那份“整机档案”。</p>
+<hr />
+<h2>6.2 档案袋里有什么</h2>
+<p>先看结构体节选（<code>server/images.go:66</code>）：</p>
+<pre><code class="language-go">// server/images.go:66（节选）
+type Model struct {
+	Name               string `json:&quot;name&quot;`
+	Config             model.ConfigV2
+	ShortName          string
+	ModelPath          string
+	ModelShardPaths    []string
+	DraftPath          string
+	DraftShardPaths    []string
+	ParentModel        string
+	HasChatTemplate    bool
+	HasGoTemplate      bool
+	PreferChatTemplate bool // set when GGUF chat_template should take precedence over Go TEMPLATE
+	AdapterPaths       []string
+	ProjectorPaths     []string
+	System             string
+	License            []string
+	Digest             string
+	ManifestDigest     string
+	Runner             string
+	Options            map[string]any
+	GenerationDefaults model.GenerationDefaults
+	Messages           []api.Message
+
+	Template       *template.Template
+	templateDigest string
+
+	// Metadata of the model blob and of each projector, read from their
+	// metadata files when the model is loaded.
+	metadata          ggufMetadata
+	projectorMetadata []ggufMetadata
+	// runnerSelection is empty when the platform's default preference selected
+	// the manifest, or the explicitly requested runner otherwise.
+	runnerSelection string
+}
+</code></pre>
+<p>实际字段可以按用途分成几组：</p>
+<ul>
+<li><strong>路径</strong>：<code>ModelPath</code>、<code>ModelShardPaths</code>、<code>DraftPath</code>、<code>DraftShardPaths</code>、<code>AdapterPaths</code>、<code>ProjectorPaths</code>。它们告诉 runner 去磁盘哪里拿权重、投影器和可选的 draft 模型（<code>server/images.go:70</code>、<code>server/images.go:71</code>、<code>server/images.go:72</code>、<code>server/images.go:73</code>、<code>server/images.go:78</code>、<code>server/images.go:79</code>）。</li>
+<li><strong>身份</strong>：<code>Name</code>、<code>Digest</code>、<code>ManifestDigest</code>、<code>ParentModel</code>。名字是给人看的，摘要才是内容身份（<code>server/images.go:67</code>、<code>server/images.go:82</code>、<code>server/images.go:83</code>、<code>server/images.go:74</code>）。</li>
+<li><strong>配置</strong>：<code>Config</code>，类型是 <code>model.ConfigV2</code>（<code>server/images.go:68</code>）。里面有 <code>Renderer</code>、<code>Parser</code>、<code>Capabilities</code>、<code>ModelFormat</code>、<code>ModelFamily</code>、<code>ContextLen</code>、<code>EmbedLen</code> 等；这些字段在模板选择、能力聚合和 <code>/api/tags</code> 描述里被读取（例如 <code>server/images.go:385</code>、<code>server/images.go:204</code>、<code>server/images.go:102</code>、<code>server/images.go:503</code>、<code>server/model_list.go:198</code>）。</li>
+<li><strong>模板线索</strong>：<code>Template</code>、<code>HasChatTemplate</code>、<code>HasGoTemplate</code>、<code>PreferChatTemplate</code>。它们决定 prompt 最终由谁渲染（<code>server/images.go:89</code>、<code>server/images.go:75</code>、<code>server/images.go:76</code>、<code>server/images.go:77</code>）。</li>
+<li><strong>元数据缓存</strong>：<code>metadata</code>、<code>projectorMetadata</code>。这两个字段不导出，说明它们是内部缓存，不是 API 契约（<code>server/images.go:94</code>、<code>server/images.go:95</code>）。</li>
+<li><strong>选项与默认值</strong>：<code>Options</code>、<code>GenerationDefaults</code>、<code>Messages</code>、<code>System</code>、<code>License</code>。它们给 <code>/api/show</code>、调度和默认生成参数用（<code>server/images.go:85</code>、<code>server/images.go:86</code>、<code>server/images.go:87</code>、<code>server/images.go:80</code>、<code>server/images.go:81</code>）。</li>
+<li><strong>执行</strong>：<code>Runner</code>、<code>runnerSelection</code>。它们记录该用 manifest list 里的哪个 runner 变体，以及这个选择是不是用户显式指定的（<code>server/images.go:84</code>、<code>server/images.go:98</code>）。</li>
+</ul>
+<p>所以 <code>Model</code> 不是“模型文件”，而是一份装配说明：<strong>权重在哪、配置是什么、会不会看图、该用哪套模板、该交给谁跑</strong>。</p>
+<hr />
+<h2>6.3 路径就是身份</h2>
+<blockquote>
+<p>待核：原文引用的 <code>server/sched.go:schedulerModelKey</code> 与 <code>server/sched.go:getRunner</code> 不在本次源码片段中，因此本节代码级细节标注「待核」；路径作为身份、别名共享 runner 的类比和结论保留。</p>
+</blockquote>
+<p>一个很有意思的细节是：scheduler 给已加载模型建索引时，并不主要看模型名。原文展示了 <code>server/sched.go:schedulerModelKey</code>（行号与代码内容待核）的节选：</p>
+<pre><code class="language-go">// 待核：以下代码块来自原文，未包含在本次源码片段中。
+if m.ModelPath != &quot;&quot; {
+    if len(m.ModelShardPaths) &gt; 0 {
+        return strings.Join(m.modelPaths(), &quot;\x00&quot;)
+    }
+    return m.ModelPath
+}
+</code></pre>
+<p>为什么用路径，而不是 <code>llama3:latest</code> 这样的名字？因为名字是别名。两个不同名字可能指向同一份权重；同一个模型的不同 tag 也可能共享同一个 manifest。如果 scheduler 按名字建索引，同一份权重会被重复加载，VRAM 很快被吃光。</p>
+<p>分片模型会把主文件和所有 shard 路径用 <code>\x00</code> 拼起来。文件路径里不可能出现 NUL，所以这个分隔符不会歧义。对于没有 <code>ModelPath</code> 的模型，比如 MLX safetensors，代码会退回 <code>ManifestDigest</code>、<code>Digest</code>、<code>Name</code> 等身份（<code>server/sched.go:schedulerModelKey</code> 的具体行为待核）。这里能由片段核实的是：<code>Model</code> 确实保存了 <code>ModelPath</code>、<code>ModelShardPaths</code>、<code>DraftPath</code>、<code>DraftShardPaths</code>、<code>ManifestDigest</code>、<code>Digest</code>、<code>Name</code> 这些候选身份字段（<code>server/images.go:67</code>、<code>server/images.go:70</code>、<code>server/images.go:71</code>、<code>server/images.go:72</code>、<code>server/images.go:73</code>、<code>server/images.go:82</code>、<code>server/images.go:83</code>）。</p>
+<p>但路径 key 只是“候选 runner”。真正能不能复用，还要看 <code>runner.needsReload</code> 是否认为 options、projector 等条件一致（<code>server/sched.go:getRunner</code>，待核）。这就像图书馆按 ISBN 找书，但同一本书的不同借阅规则仍要再核对一遍。</p>
+<hr />
+<h2>6.4 能力不是拍脑袋：七层聚合</h2>
+<p>用户问“它能看图吗”，服务器不能靠模型名猜。<code>Model.Capabilities()</code> 会调用 <code>capabilitiesForTemplate</code>（<code>server/images.go:161</code>、<code>server/images.go:188</code>），把多个来源拼起来。七层调用在 <code>server/images.go:192</code>、<code>server/images.go:193</code>、<code>server/images.go:194</code>、<code>server/images.go:195</code>、<code>server/images.go:196</code>、<code>server/images.go:197</code>、<code>server/images.go:198</code> 依次展开：</p>
+<pre><code class="language-go">capabilities = m.configCapabilities(capabilities)
+capabilities, modelArch = m.ggufCapabilities(capabilities, source)
+capabilities = m.projectorCapabilities(capabilities)
+capabilities = m.templateCapabilities(capabilities, source)
+capabilities = m.parserCapabilities(capabilities)
+capabilities = m.modelFamilyCapabilities(capabilities)
+capabilities = m.filterUnsupportedCapabilities(capabilities, modelArch)
+</code></pre>
+<p>这七步像七张证词：</p>
+<ol>
+<li><strong>config 层</strong>：<code>Config.Capabilities</code> 是显式声明，优先级最高。创建模型时写入的能力会从这里进来（<code>server/images.go:203</code>、<code>server/images.go:204</code>）。</li>
+<li><strong>GGUF 层</strong>：读 <code>tokenizer.chat_template</code>、<code>decision.type</code>、<code>pooling_type</code>、<code>vision.block_count</code>、<code>audio.block_count</code>。若 <code>decision.type</code> 非空则加入 Decision；否则若有 <code>pooling_type</code> 则加入 Embedding；否则默认 Completion；有 vision/audio block 就加对应能力（<code>server/images.go:210</code>、<code>server/images.go:226</code>、<code>server/images.go:232</code>、<code>server/images.go:235</code>）。</li>
+<li><strong>projector 层</strong>：单独的投影器文件可能带来 vision 或 audio，下一节细讲（<code>server/images.go:443</code>）。</li>
+<li><strong>Go template 层</strong>：Modelfile 里的 <code>TEMPLATE</code> 如果声明了 <code>tools</code>、<code>suffix</code>、thinking 标签，就补上 tools、insert、thinking 能力（<code>server/images.go:287</code>、<code>server/images.go:299</code>、<code>server/images.go:302</code>、<code>server/images.go:306</code>）。</li>
+<li><strong>parser 层</strong>：内置 parser 如果支持工具或 thinking，也补上对应能力（<code>server/images.go:486</code>、<code>server/images.go:492</code>、<code>server/images.go:495</code>）。</li>
+<li><strong>模型家族层</strong>：例如 <code>gptoss</code> / <code>gpt-oss</code> 会补 thinking（<code>server/images.go:502</code>、<code>server/images.go:503</code>、<code>server/images.go:505</code>）。</li>
+<li><strong>过滤层</strong>：decision 模型会删掉 completion、insert、tools、thinking；某些模型会抑制 audio（<code>server/images.go:511</code>、<code>server/images.go:512</code>、<code>server/images.go:518</code>）。</li>
+</ol>
+<p><code>appendCapability</code> 会去重，所以同一个能力从 config、GGUF、parser 三处都出现，最终也只保留一份（<code>server/images.go:145</code>）。最后如果能力为空，<code>Capabilities()</code> 会打一条 warning（<code>server/images.go:161</code>、<code>server/images.go:164</code>）。</p>
+<p>GGUF 里的判断很直接：</p>
+<pre><code class="language-go">if m.metadata.Valid(&quot;vision.block_count&quot;) {
+    capabilities = appendCapability(capabilities, model.CapabilityVision)
+}
+if m.metadata.Valid(&quot;audio.block_count&quot;) {
+    capabilities = appendCapability(capabilities, model.CapabilityAudio)
+}
+</code></pre>
+<p>这也是为什么 embedding 模型不会因为名字里有 “chat” 就被误判：它看的是 <code>pooling_type</code>，不是名字（<code>server/images.go:226</code>）。</p>
+<p>另外，<code>Capabilities()</code> 是给调度和推理用的内部视图；<code>publicCapabilities()</code> 更保守（<code>server/images.go:173</code>）。decision 模型对外只公开 decision 和显式声明的 vision/audio，不把基座模型继承来的多模态能力泄露给 API 调用者；<code>/api/tags</code> 的描述也使用 <code>publicCapabilities()</code>（<code>server/model_list.go:210</code>）。</p>
+<hr />
+<h2>6.5 投影器：给语言模型装上眼睛和耳朵</h2>
+<p>语言模型本身只处理 token。要让模型“看图”，需要一个单独的投影器把图像编码成语言模型能吃的向量；要“听音频”，也需要音频投影器。<code>ProjectorPaths</code> 就是这些外挂感官的文件路径，<code>projectorMetadata</code> 是它们的元数据缓存（<code>server/images.go:79</code>、<code>server/images.go:95</code>）。</p>
+<p><code>projectorCapabilities</code> 的逻辑很像给机器人装传感器（<code>server/images.go:443</code>）：</p>
+<pre><code class="language-go">if len(m.ProjectorPaths) == 0 {
+    return capabilities
+}
+...
+if !audioOnly {
+    capabilities = appendCapability(capabilities, model.CapabilityVision)
+}
+</code></pre>
+<p>关键在 <code>audioOnly</code>：如果所有 projector 都只带 audio、不带 vision，那就不能因为“有 projector”就误判模型会看图（<code>server/images.go:450</code>）。反过来，如果 projector 元数据读不到，<code>len(projectorMetadata) != len(ProjectorPaths)</code>，<code>audioOnly</code> 会为 false，代码会保守地保留 vision，避免把能看图的模型误判成不能看图（<code>server/images.go:450</code>、<code>server/images.go:454</code>）。</p>
+<p>有些 projector 还会抑制 audio 能力，例如 <code>gemma3nv</code>（<code>server/images.go:588</code>、<code>server/images.go:590</code>）。这就像机器人装了麦克风，但驱动还没准备好，档案里先不写“会听”。</p>
+<hr />
+<h2>6.6 模板、渲染器、解析器：谁来塑造 prompt</h2>
+<p><code>Model</code> 只决定“该用谁”，不亲自渲染。<code>selectedTemplateSource</code> 按优先级返回一个字符串（<code>server/images.go:383</code>）：</p>
+<ol>
+<li><code>Config.Renderer</code> 和 <code>Config.Parser</code> 都有：<code>renderer_parser</code>（<code>server/images.go:385</code>）</li>
+<li>只有 <code>Config.Renderer</code>：<code>renderer</code>（<code>server/images.go:387</code>）</li>
+<li>只有 <code>Config.Parser</code>：<code>parser</code>（<code>server/images.go:389</code>）</li>
+<li>Harmony 格式：<code>harmony</code>（<code>server/images.go:391</code>）</li>
+<li>Go template：<code>go_template</code>（<code>server/images.go:393</code>）</li>
+<li>GGUF 自带 chat template：<code>gguf_chat_template</code>（<code>server/images.go:395</code>）</li>
+<li>都没有：<code>none</code>（<code>server/images.go:397</code>）</li>
+</ol>
+<p>为什么 Renderer/Parser 排在模板前面？因为新模型可能不再用一段 Jinja 模板，而是用代码精确控制消息、工具调用和 thinking 标签。模板是“字符串拼接”，Renderer 是“按消息结构生成 prompt”，Parser 是“把模型输出拆回结构化 tool call 和 thinking”。这些细节分别留给 <a href="07_renderer.html">Renderer</a> 和 <a href="08_parser.html">Parser</a>。</p>
+<p>当 Go TEMPLATE 和 GGUF chat_template 都能用时，服务器还会比较两者推导出的能力，特别是工具调用能不能回环、有没有 tool call ID。<code>shouldPreferChatTemplate</code> 会据此决定 <code>PreferChatTemplate</code>（<code>server/images.go:346</code>）；其中 <code>chatTemplateHasToolCallIDs</code> 专门识别 Mistral 风格的 <code>[CALL_ID]</code> 模板（<code>server/images.go:283</code>、<code>server/images.go:357</code>）。这就像两套翻译器都能用，但其中一套能保留对话里的引用编号，当然优先选它。</p>
+<hr />
+<h2>6.7 选项与运行器：默认值和执行者</h2>
+<p><code>Options</code> 是模型自带的默认参数，通常来自 Modelfile 的 <code>PARAMETER</code>（<code>server/images.go:85</code>）。<code>GenerationDefaults</code> 是从 GGUF 元数据里读出的生成默认值（<code>server/images.go:86</code>）；<code>generationDefaultsFromMetadata</code> 负责从 <code>ggufMetadata</code> 中解析它们（<code>server/images.go:118</code>）。请求到来时，<a href="03_chatrequest.html">ChatRequest</a> 里的 <code>Options</code> 会覆盖这些默认值。</p>
+<p><code>Runner</code> 则是执行者，不是模板。它来自 manifest list 的 runner 变体选择；<code>runnerSelection</code> 记录这个选择是不是用户显式指定的（<code>server/images.go:84</code>、<code>server/images.go:98</code>）。<code>api.GenerateRequest.Runner</code> 和 <code>api.ChatRequest.Runner</code> 都允许客户端请求某个 runner 变体（<code>api/types.go:GenerateRequest</code>，待核：该文件未包含在本次片段中）。</p>
+<p><code>Model.IsMLX()</code> 用 <code>Config.ModelFormat == &quot;safetensors&quot;</code> 判断是不是 MLX 模型；<code>isGGUF()</code> 则接受空字符串或 <code>&quot;gguf&quot;</code>（<code>server/images.go:101</code>、<code>server/images.go:105</code>、<code>server/images.go:106</code>）。这决定了后面是走 llama.cpp 还是 MLX runner。</p>
+<p>在真正加载之前，服务器还会用 <code>CheckCapabilities</code> 检查请求需要的能力是否都在档案里；缺了 tools、vision、thinking 等能力，会返回具体错误，而不是等 runner 启动后才失败（<code>server/images.go:599</code>、<code>server/images.go:600</code>、<code>server/images.go:624</code>）。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>1. 在 Model 构建时聚合能力，而不是每次请求重新探测。</strong><br />
+好处是 <code>/api/show</code>、调度和请求校验都能快速回答“会不会看图”，不用加载权重。代价是能力推导依赖元数据和字符串启发式，例如 chat template 里出现 <code>tools</code> 就认为支持工具调用（<code>server/images.go:257</code>、<code>server/images.go:258</code>）。如果启发式错了，可能要等实际推理才暴露。代码用 warning 和 <code>CheckCapabilities</code> 做兜底（<code>server/images.go:164</code>、<code>server/images.go:599</code>），但无法完全消除误判。</p>
+<p><strong>2. 用路径而不是名字做 scheduler key。</strong><br />
+待核：<code>server/sched.go</code> 未包含在本次片段中。按原文，这样两个别名可以共享同一个 runner，节省 VRAM。代价是 key 只代表“候选相同”，真正复用还要 <code>needsReload</code> 检查 options、projector 等。如果同一路径的不同变体交替请求，可能出现 runner 反复 reload，正确但不够快。</p>
+<p><strong>3. Model 是只读快照，请求选项是另一层。</strong><br />
+<code>Model</code> 里的 <code>Options</code> 是默认值（<code>server/images.go:85</code>），<code>ChatRequest.Options</code> 是每次请求的覆盖。这样同一个 <code>Model</code> 可以被多个请求共享；代价是调度器必须把两层选项合并后再判断 runner 是否可复用。请求侧覆盖的具体合并路径待核。</p>
+<p><strong>4. 对外能力比内部能力更保守。</strong><br />
+<code>publicCapabilities()</code> 会隐藏 decision 模型从基座继承来的多模态能力（<code>server/images.go:173</code>、<code>server/images.go:175</code>）。好处是 API 契约更干净，避免调用者以为某个 decision 模型能直接看图；代价是公开能力和实际服务能力不完全一致，调试时需要知道内部还有一份 <code>Capabilities()</code>。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>Model</code> 和 <code>gguf.Model</code>、<code>manifest</code> 有什么区别？</strong><br />
+答题骨架：manifest 把模型名变成一组 blob 摘要；<code>gguf.Model</code> 是单个 GGUF 文件的元数据和张量目录；<code>Model</code> 是服务器运行时的整机档案，把路径、config、模板、projector、能力和 runner 拼在一起。它不保存权重，只保存“怎么加载、怎么使用”的信息。边界是：<code>Model</code> 的身份最终仍由 digest 和 manifest 决定，名字只是入口。常见错误是把 <code>Model</code> 说成“加载后的权重”。相关字段可见 <code>server/images.go:66</code>、<code>server/images.go:68</code>、<code>server/images.go:70</code>、<code>server/images.go:84</code>。</p>
+<p><strong>Q2：能力是怎么算出来的？</strong><br />
+答题骨架：<code>capabilitiesForTemplate</code> 按 config、GGUF、projector、Go template、parser、模型家族、过滤层依次聚合（<code>server/images.go:188</code>、<code>server/images.go:192</code>、<code>server/images.go:193</code>、<code>server/images.go:194</code>、<code>server/images.go:195</code>、<code>server/images.go:196</code>、<code>server/images.go:197</code>、<code>server/images.go:198</code>），<code>appendCapability</code> 去重（<code>server/images.go:145</code>）。GGUF 里 <code>pooling_type</code> 决定 embedding（<code>server/images.go:226</code>），<code>vision.block_count</code> / <code>audio.block_count</code> 决定多模态（<code>server/images.go:232</code>、<code>server/images.go:235</code>）；parser 和模板还能补 tools/thinking（<code>server/images.go:492</code>、<code>server/images.go:299</code>）。边界是启发式可能误判，所以有 <code>CheckCapabilities</code> 和 warning（<code>server/images.go:599</code>、<code>server/images.go:164</code>）。常见错误是只看 <code>Config.Capabilities</code>。</p>
+<p><strong>Q3：为什么 scheduler 用路径而不是模型名做 key？</strong><br />
+答题骨架：待核，<code>server/sched.go</code> 不在本次片段中。按原文，名字是别名，同一份权重可能被多个名字引用；用 <code>ModelPath</code> 加 shard 路径做 key，可以让这些名字复用同一个 runner，节省 VRAM。分片路径用 NUL 连接，避免歧义；没有路径时退回 manifest digest。边界是 key 只决定候选，<code>needsReload</code> 还要检查 options 和 projector。常见错误是认为模型名就是唯一身份。片段能核实的是 <code>Model</code> 持有 <code>ModelPath</code>、<code>ModelShardPaths</code>、<code>ManifestDigest</code>、<code>Digest</code>、<code>Name</code> 等字段（<code>server/images.go:67</code>、<code>server/images.go:70</code>、<code>server/images.go:71</code>、<code>server/images.go:82</code>、<code>server/images.go:83</code>）。</p>
+<p><strong>Q4：projector 为什么单独存在？</strong><br />
+答题骨架：语言模型只吃 token，图像/音频需要单独的编码器把媒体变成语言模型可消费的向量或特征；projector 独立存放后，模型可以按需装配“眼睛/耳朵”，也便于单独读取元数据判断 vision/audio 能力（<code>server/images.go:79</code>、<code>server/images.go:95</code>、<code>server/images.go:443</code>）。边界是 projector 不一定意味着 vision：audio-only projector 不应被误判为会看图（<code>server/images.go:450</code>）。常见错误是看到 <code>ProjectorPaths</code> 非空就直接认为模型具备 vision。</p>
+<nav class="bottom"><span><a href="05_manifest.html">← manifest</a></span><span><a href="07_renderer.html">Renderer →</a></span></nav>
+</body>
+</html>

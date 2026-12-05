@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — vLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — vLLM</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（rust/src/engine-core-client/src/lib.rs, rust/src/engine-core-client/src/runtime.rs, vllm/model_executor/hw_agnostic/layers/<strong>init</strong>.py, vllm/model_executor/kernels/<strong>init</strong>.py, vllm/model_executor/kernels/attention/<strong>init</strong>.py, vllm/model_executor/kernels/attention/dsa/<strong>init</strong>.py, vllm/model_executor/kernels/linear/<strong>init</strong>.py, vllm/model_executor/kernels/linear/cute_dsl/<strong>init</strong>.py…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<h2>依赖图：输入里出现的文件谁拉谁</h2>
+<pre><code class="language-text">rust/src/engine-core-client/src/lib.rs
+├── runtime.rs
+└── client、coordinator、error、metrics、mock_engine、prompt_block_hasher、
+    protocol、test_utils、transport、tests
+    （这些模块在输入中未给内容，不臆造其内部依赖）
+
+vllm/model_executor/kernels/linear/__init__.py
+├── linear.base
+├── mixed_precision/__init__.py
+│   └── conch、cpu、cutlass、dynamic_4bit、exllama、humming、machete、
+│       marlin、MPLinearKernel、rdna3_w4a16、rdna_hybrid_w4a16、
+│       triton_w4a16、xpu、zentorch
+├── mxfp4/__init__.py
+│   └── mxfp4.base
+├── mxfp6/__init__.py
+│   └── mxfp6.base
+├── mxfp8/__init__.py
+│   └── mxfp8.Mxfp8LinearKernel
+├── nvfp4/__init__.py
+│   └── nvfp4.base
+├── scaled_mm/__init__.py
+│   └── aiter、BlockScaledMMLinearKernel、cpu、cutlass、flashinfer、
+│       marlin、pytorch、rocm、ScaledMMLinearKernel、triton、xpu、zentorch
+├── 各 precision 目录下的具体 provider 实现
+├── layers.quantization.utils.humming / quant_utils
+└── vllm.envs、vllm.logger、vllm.platforms、torch、
+    [运行时] vllm.config
+
+vllm/model_executor/layers/fused_moe/__init__.py
+├── activation
+├── config.py
+├── fused_moe_method_base
+├── layer
+├── modular_kernel
+├── routed_experts
+├── router.fused_moe_router / router.gate_linear
+├── runner.moe_runner / runner.shared_experts
+├── unquantized_fused_moe_method
+├── vllm.triton_utils
+└── [HAS_TRITON] experts.*、fused_moe.fused_experts、
+    router.fused_topk_router、router.grouped_topk_router
+
+vllm/model_executor/layers/fused_moe/config.py
+├── activation
+├── quantization.utils.ocp_mx_utils / quant_utils
+├── vllm.config / vllm.config.kernel
+├── vllm.distributed
+├── vllm.envs、vllm.logger、vllm.platforms
+├── vllm.utils.import_utils / math_utils
+├── torch
+├── [TYPE_CHECKING] modular_kernel
+└── [可选] triton_kernels.matmul / triton_kernels.matmul_ogs
+
+vllm/model_executor/layers/attention/__init__.py
+└── attention.attention、chunked_local_attention、cross_attention、
+    encoder_only_attention、mla_attention、mm_encoder_attention、
+    prefill_prefix_lm_attention、rswa_attention、static_sink_attention、
+    attention_layer_base、torch
+
+vllm/model_executor/kernels/mhc/__init__.py
+└── .aiter、.cpu、.flashinfer_mega、.tilelang、.torch、.triton
+
+空包标记，无导入：
+hw_agnostic/layers/__init__.py
+kernels/__init__.py
+kernels/attention/__init__.py
+kernels/attention/dsa/__init__.py
+kernels/linear/cute_dsl/__init__.py
+layers/__init__.py
+
+configs/*.json：无导入；它们是 fused_moe 调优时按文件名/设备/形状查的数据表。
+</code></pre>
+<hr />
+<h2>Tier 1 — 别人 import 的入口：上层模型代码先碰到的门面与选择器</h2>
+<p><code>rust/src/engine-core-client/src/lib.rs</code>（≈24 行）是 Rust crate 的公开门面：声明内部模块，并重新导出 <code>EngineCoreClient</code>、<code>Error</code>、<code>EngineId</code> 等稳定名字。设计选择是内部模块尽量私有，只把调用方需要的 API 放出来，这样内部重构不会破坏外部 import。</p>
+<p><code>vllm/model_executor/kernels/linear/__init__.py</code>（≥360 行，输入截断）是线性 kernel 的稳定导入接口和选择表：它重新导出各 precision/provider 的 kernel，并用 <code>_LINEAR_BACKEND_KERNEL_MAP</code> 把 <code>--linear-backend</code> 映射到具体 kernel 类。设计选择是把所有导出集中到一个 <code>__init__.py</code>，即使 <code>scaled_mm</code>、<code>mixed_precision</code> 等目录后面重组，调用方 import 的路径也尽量不变。</p>
+<p><code>vllm/model_executor/layers/fused_moe/__init__.py</code>（≈172 行）是 MoE（Mixture of Experts，混合专家）层的对打包：它重新导出 <code>FusedMoEConfig</code>、router、runner、experts 等名字，并在 <code>HAS_TRITON</code> 时导入注册 <code>fused_experts</code> 和各 expert 后端。设计选择是用条件导入隔离 Triton 依赖，没有 Triton 时给占位函数，避免模型类因为缺算子直接 import 失败。</p>
+<p><code>vllm/model_executor/layers/attention/__init__.py</code>（≈42 行）是 attention 层的公开包：重新导出 <code>Attention</code>、<code>MLAAttention</code>、<code>MMEncoderAttention</code> 等，并提供 <code>is_deferred_attention_layer</code> 判断某个 attention 层是否需要延迟加载后处理。设计选择是用一个统一 helper 收住类型判断，调用方不用逐个记住哪些 attention 类需要特殊后处理。</p>
+<p>列出本层文件：<code>printf '%s\n' rust/src/engine-core-client/src/lib.rs vllm/model_executor/kernels/linear/__init__.py vllm/model_executor/layers/fused_moe/__init__.py vllm/model_executor/layers/attention/__init__.py</code></p>
+<hr />
+<h2>Tier 2 — 内部胶水和子包门面：Tier 1 拉起后，把 provider 与平台差异拼起来</h2>
+<p>这一层不被最终用户直接当作入口，但被 Tier 1 的 <code>__init__.py</code> 或运行时路径拉起；它负责把不同后端、不同精度、不同平台的实现收进各自的小门面。</p>
+<p><code>rust/src/engine-core-client/src/runtime.rs</code>（≈79 行）包装 Tokio <code>Runtime</code>，在 drop 时用 <code>shutdown_background</code> 后台关闭，并给 ZMQ 任务建带序号的多线程 runtime；线程数可由 <code>VLLM_RS_ZMQ_WORKER_THREADS</code> 控制。设计选择是 <code>ManuallyDrop</code> 加后台 shutdown，避免嵌套 runtime 直接 drop 阻塞当前线程。</p>
+<p><code>vllm/model_executor/kernels/linear/mixed_precision/__init__.py</code>（≈66 行）是 mixed precision kernel 子包的门面：汇总 Conch、CPU、Cutlass、Exllama、Humming、Marlin、XPU 等实现和 <code>MPLinearKernel</code> 基类。设计选择是用显式 <code>__all__</code> 固定导出名单，子目录重组时调用方仍按稳定名字 import。</p>
+<p><code>vllm/model_executor/kernels/linear/mxfp4/__init__.py</code>（≈12 行）导出 <code>MxFp4LinearKernel</code> 和 <code>MxFp4LinearLayerConfig</code>；<code>mxfp6/__init__.py</code>（≈12 行）导出 <code>MxFp6</code> 基类与配置；<code>mxfp8/__init__.py</code>（≈12 行）导出 <code>Mxfp8LinearKernel</code> 与配置；<code>nvfp4/__init__.py</code>（≈12 行）导出 <code>NvFp4</code> 基类与配置。设计选择都是只暴露基类/配置，不在这里选具体 provider。</p>
+<p><code>vllm/model_executor/kernels/linear/scaled_mm/__init__.py</code>（≈77 行）是 scaled matrix multiply 子包的聚合门面：把 CPU、Cutlass、FlashInfer、Marlin、PyTorch、ROCm、Triton、XPU、Zentorch 等实现统一导出。设计选择是让上层只认 <code>FP8ScaledMMLinearKernel</code>、<code>Int8ScaledMMLinearKernel</code> 等稳定名字，具体 provider 藏在子模块里。</p>
+<p><code>vllm/model_executor/kernels/mhc/__init__.py</code>（≈41 行）把 MHC 相关算子按后端聚合：aiter、cpu、flashinfer_mega、tilelang、torch、triton 各导出一组同名函数。设计选择是“同名不同后端”统一从包入口暴露，后端选择留给平台/调用方。</p>
+<p>空包标记不做事，只让 Python 包可导入并保持路径稳定：<code>vllm/model_executor/hw_agnostic/layers/__init__.py</code>（≈2 行，仅 SPDX 头）、<code>vllm/model_executor/kernels/__init__.py</code>（0 行，空文件）、<code>vllm/model_executor/kernels/attention/__init__.py</code>（≈2 行，仅 SPDX 头）、<code>vllm/model_executor/kernels/attention/dsa/__init__.py</code>（≈2 行，仅 SPDX 头）、<code>vllm/model_executor/kernels/linear/cute_dsl/__init__.py</code>（0 行，空文件）、<code>vllm/model_executor/layers/__init__.py</code>（0 行，空文件）。设计选择是让 <code>__init__.py</code> 保持空或只放 SPDX 头，避免 import 时产生副作用。</p>
+<p>列出本层文件：<code>printf '%s\n' rust/src/engine-core-client/src/runtime.rs vllm/model_executor/kernels/linear/mixed_precision/__init__.py vllm/model_executor/kernels/linear/mxfp4/__init__.py vllm/model_executor/kernels/linear/mxfp6/__init__.py vllm/model_executor/kernels/linear/mxfp8/__init__.py vllm/model_executor/kernels/linear/nvfp4/__init__.py vllm/model_executor/kernels/linear/scaled_mm/__init__.py vllm/model_executor/kernels/mhc/__init__.py vllm/model_executor/hw_agnostic/layers/__init__.py vllm/model_executor/kernels/__init__.py vllm/model_executor/kernels/attention/__init__.py vllm/model_executor/kernels/attention/dsa/__init__.py vllm/model_executor/kernels/linear/cute_dsl/__init__.py vllm/model_executor/layers/__init__.py</code></p>
+<hr />
+<h2>Tier 3 — 数据与语义核心：MoE 的量化/路由规则和调优表，换 kernel 时这些表还成立</h2>
+<p>这一层不是用户 import 的门面，也不是平台胶水；它定义 MoE 的量化形状、路由方法和调优参数，所以被 Tier 1/2 横向依赖。</p>
+<p><code>vllm/model_executor/layers/fused_moe/config.py</code>（≥340 行，输入截断）定义 MoE 的量化描述、路由方法枚举、<code>GroupShape</code> 转换和 <code>FusedMoEQuantConfig</code> 等核心数据结构；它决定 expert 输出如何缩放、router 的 top-k 结果如何解释。设计选择是用 dataclass/Enum 把量化策略表达成数据，而不是散落在各个 kernel 里；部分重依赖放到 <code>TYPE_CHECKING</code> 或可选导入，减少启动时的硬依赖。</p>
+<p><code>vllm/model_executor/layers/fused_moe/configs/E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB,dtype=int8_w8a16.json</code>（≈146 行）是 A100 上 <code>int8_w8a16</code> MoE GEMM 的调优表：按 batch/M 大小给出 <code>BLOCK_SIZE_M/N/K</code>、<code>GROUP_SIZE_M</code>、<code>num_warps</code>、<code>num_stages</code>。设计选择是纯 JSON、按文件名编码专家数、输出维度、设备和量化类型，运行时按 key 查表，不改代码就能加设备/形状。</p>
+<p><code>vllm/model_executor/layers/fused_moe/configs/E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB.json</code>（≈146 行）是同样形状下的默认 dtype 调优表，和 dtype-specific 文件并列；<code>config.py</code> 里的 <code>_get_config_dtype_str</code> 负责决定该找哪个文件名。设计选择是把“量化方案 → 文件名后缀”的规则放在代码里，把具体数字留在 JSON 里。</p>
+<p><code>vllm/model_executor/layers/fused_moe/configs/E=1,N=1792,device_name=NVIDIA_A100-SXM4-80GB,dtype=int8_w8a16.json</code>（≈218 行）是更小 <code>N=1792</code> 的 int8 调优表，并多出 5120 以上的大 M 分档。设计选择是表的大小随 M 分档增长，纯数据文件便于后续用脚本重新调优或合并。</p>
+<p>列出本层文件：<code>printf '%s\n' vllm/model_executor/layers/fused_moe/config.py vllm/model_executor/layers/fused_moe/configs/E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB,dtype=int8_w8a16.json vllm/model_executor/layers/fused_moe/configs/E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB.json vllm/model_executor/layers/fused_moe/configs/E=1,N=1792,device_name=NVIDIA_A100-SXM4-80GB,dtype=int8_w8a16.json</code></p>
+<hr />
+<h2>Tier 4 — 库外依赖：真正提供线程、张量、可选 Triton kernel 的底座</h2>
+<p><code>tokio</code> 是 <code>runtime.rs</code> 的异步 runtime 底座；<code>std</code> 提供环境变量、原子计数和 <code>ManuallyDrop</code>。<code>torch</code> 被 <code>linear/__init__.py</code>、<code>attention/__init__.py</code>、<code>fused_moe/config.py</code> 用来表达张量、dtype 和 <code>nn.Module</code>。<code>triton_kernels</code> 只在 <code>config.py</code> 里按版本可选导入，用来拿 <code>PrecisionConfig</code>；没有它，量化配置仍能表达，但对应 Triton 路径不可用。另有一批 <code>vllm.envs</code>、<code>vllm.logger</code>、<code>vllm.platforms</code>、<code>vllm.config</code>、<code>vllm.distributed</code>、<code>vllm.utils.*</code> 是 vLLM 自身但未在输入中展开的内部依赖，图中用 <code>…</code> 表示，不臆造其内部 tier。</p>
+<p>列出本层依赖名：<code>grep -RhoE '^(import|from) [A-Za-z0-9_.]+' rust/src/engine-core-client/src vllm/model_executor | sort -u</code></p>
+<hr />
+<h2>Engine 模块点名</h2>
+<p>在这个切片里，真正把请求/调用导向执行的是两个“注册/选择中心”：</p>
+<ol>
+<li><code>vllm/model_executor/kernels/linear/__init__.py</code>：<code>_LINEAR_BACKEND_KERNEL_MAP</code> 把 <code>--linear-backend</code> 映射到具体 kernel 类，<code>_get_linear_backend</code> 从当前 vLLM config 取后端；线性层最终要经过它选实现。</li>
+<li><code>vllm/model_executor/layers/fused_moe/__init__.py</code>：在 <code>HAS_TRITON</code> 下导入并注册 <code>fused_experts</code>、router 和各 expert 后端；MoE 前向的执行入口从这里被拉起。</li>
+</ol>
+<p>真正的数学在未提供的 experts/kernel 实现里，但在这个输入片段中，调度和注册中心就是上面两个文件。Rust 侧的 <code>runtime.rs</code> 是 <code>engine-core-client</code> 的运行时底座，负责让 ZMQ 异步 I/O 真正跑起来，不是业务引擎本身。</p>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p>下面按“先入口、再支撑、最后纯配置核心”的顺序走。判断标准是：会不会创建/销毁运行时、会不会选择或注册后端、会不会改变全局配置、会不会把模型配置翻译成调用分支；纯 re-export 和 JSON 调参表不单独开控制流卡。</p>
+<hr />
+<p><strong><code>rust/src/engine-core-client/src/lib.rs</code>：引擎客户端对外的第一道门</strong></p>
+<p>你要在 Rust 侧创建 vLLM 的引擎客户端时，编译器首先看到的就是这个文件；它不亲自处理请求，而是把客户端、协议、传输和错误类型摆到台面上。它像一个总目录：哪些模块私有，哪些模块公开，哪些类型可以直接 <code>use</code>，都在这里定。它押注的数据结构是 <code>EngineCoreClientConfig</code> 和 <code>EngineCoreClient</code> 这组公开类型（以及 <code>EngineId</code>），因为外部代码通过它们建立连接、发请求、读流。<code>mod</code> 声明是内部零件，<code>pub use</code> 是柜台上的成品；后面的 <code>client.rs</code> 和 <code>transport.rs</code> 才是真正干活的地方。</p>
+<pre><code class="language-rust">// rust/src/engine-core-client/src/lib.rs:4-21
+mod client;
+mod coordinator;
+mod error;
+mod metrics;
+pub mod mock_engine;
+mod prompt_block_hasher;
+pub mod protocol;
+pub mod runtime;
+#[cfg(any(test, feature = &quot;test-util&quot;))]
+pub mod test_utils;
+mod transport;
+
+pub use client::{
+    AbortCause, CoordinatorMode, EngineCoreClient, EngineCoreClientConfig, EngineCoreOutputStream,
+    EngineCoreStreamDelivery, EngineCoreStreamOutput, RequestObserver, TransportMode,
+};
+pub use error::{Error, Result};
+pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};
+</code></pre>
+<p>一句话：<code>mod</code> 把实现收进来，<code>pub use</code> 把用户真正要碰的客户端类型摆出去；重点看 <code>client.rs</code>、<code>transport.rs</code>、<code>lib.rs</code>。</p>
+<hr />
+<p>上一张卡只决定外部能看到什么；这张卡开始负责这些客户端背后的 Tokio 运行时怎么创建、怎么退出。</p>
+<p><strong><code>rust/src/engine-core-client/src/runtime.rs</code>：客户端运行时“走的时候自己收摊”</strong></p>
+<p>当引擎客户端要在后台跑异步网络任务时，你不需要自己记住关掉 Tokio runtime；这个文件把它包成一个“走的时候自己在后台收摊”的对象。Tokio runtime 是 Rust 的异步任务调度器，像一个线程池加定时器；ZMQ 是这里用来传消息的套接字库。它押注的数据结构是 <code>BackgroundShutdownRuntime(ManuallyDrop&lt;Runtime&gt;)</code>：用 <code>ManuallyDrop</code> 防止普通析构阻塞，再在 <code>Drop</code> 里调用 <code>shutdown_background()</code>。<code>build_zmq_runtime()</code> 还给每个 runtime 编线程名、读环境变量调 worker 数，方便多引擎共存时排查问题。</p>
+<pre><code class="language-rust">// rust/src/engine-core-client/src/runtime.rs:15-22
+pub struct BackgroundShutdownRuntime(ManuallyDrop&lt;Runtime&gt;);
+
+impl Drop for BackgroundShutdownRuntime {
+    fn drop(&amp;mut self) {
+        // Safety: The runtime is only dropped once here.
+        let runtime = unsafe { ManuallyDrop::take(&amp;mut self.0) };
+        runtime.shutdown_background();
+    }
+}
+
+// rust/src/engine-core-client/src/runtime.rs:55-66
+pub(crate) fn build_zmq_runtime() -&gt; BackgroundShutdownRuntime {
+    let sequence = ZMQ_RUNTIME_SEQUENCE
+        .get_or_init(|| AtomicUsize::new(0))
+        .fetch_add(1, Ordering::Relaxed);
+
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(zmq_worker_threads())
+        .thread_name_fn(move || format!(&quot;vllm-zmq-{sequence}&quot;))
+        .enable_all()
+        .build()
+        .expect(&quot;failed to build vLLM ZMQ runtime&quot;)
+        .into()
+}
+</code></pre>
+<p>一句话：结构体负责非阻塞收尾，<code>build_zmq_runtime()</code> 负责按配置造出多线程 Tokio runtime；重点看 <code>runtime.rs</code>，再顺着 <code>client.rs</code> 看谁调用它。</p>
+<hr />
+<p>离开 Rust 客户端，这张卡换成 Python 侧的线性层入口：它不创建运行时，而是决定外部导入哪个线性 kernel 实现、以及后端覆盖从哪里读。</p>
+<p><strong><code>vllm/model_executor/kernels/linear/__init__.py</code>：线性 kernel 的稳定前台和映射表</strong></p>
+<p>你在 vLLM 里跑量化模型时，线性层最终会落到某个硬件/精度专用的 kernel（底层矩阵乘实现，不是操作系统内核）；这个文件就是那堆 kernel 的稳定前台。它像一个换乘大厅：<code>mixed_precision</code>、<code>mxfp4</code>、<code>nvfp4</code>、<code>scaled_mm</code> 的实现都先在这里登记，其他模块只从这里拿，不必追着内部目录改名跑。它押注的数据结构是 <code>_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]]</code>，把 <code>--linear-backend</code> 的字符串映射到一组可用的 kernel 类；<code>_get_linear_backend()</code> 再处理全局配置和按量化方案覆盖。<code>_batch_invariant_fp8_kernel()</code> 是控制流的分叉口：它先检查 kernel 能不能实现，再对非 Triton 后端发出确定性执行警告。</p>
+<pre><code class="language-python"># vllm/model_executor/kernels/linear/__init__.py:279-291
+def _get_linear_backend(*, quantization: str) -&gt; str:
+    &quot;&quot;&quot;Get the linear_backend setting from the current vllm config.&quot;&quot;&quot;
+    from vllm.config import get_current_vllm_config_or_none
+
+    if (config := get_current_vllm_config_or_none()) is None:
+        return &quot;auto&quot;
+    overrides = config.kernel_config.linear_backend_per_quant
+    if overrides is not None and (override := overrides.get(quantization)):
+        logger.info_once(
+            &quot;Applied linear backend override for %r: %r&quot;, quantization, override
+        )
+        return override
+    return config.kernel_config.linear_backend
+
+# vllm/model_executor/kernels/linear/__init__.py:306-315
+# Kernel classes covered by each --linear-backend value.
+_LINEAR_BACKEND_KERNEL_MAP: dict[str, set[type[LinearKernel]]] = {
+    &quot;b12x&quot;: {
+        B12xFp8BlockScaledMMKernel,
+        B12xMxFp4LinearKernel,
+        B12xMxfp8LinearKernel,
+        B12xNvFp4LinearKernel,
+        B12xNvFp4W4A16LinearKernel,
+        B12xTensorFP8ScaledMMLinearKernel,
+    },
+</code></pre>
+<p>一句话：先把后端字符串解析成配置值，再用映射表把它翻译成具体 kernel 类；重点看 <code>linear/__init__.py</code>、<code>linear/base.py</code>、<code>linear/scaled_mm/ScaledMMLinearKernel.py</code>。</p>
+<hr />
+<p>线性层入口只覆盖单层矩阵乘；这张卡进入 MoE 层入口，负责把路由、专家执行和可选 Triton 后端按条件装配起来。</p>
+<p><strong><code>vllm/model_executor/layers/fused_moe/__init__.py</code>：MoE 层入口和临时配置开关</strong></p>
+<p>跑 MoE 模型（混合专家，每个 token 只走少数专家）时，这个文件是 <code>vllm.model_executor.layers.fused_moe</code> 的门厅：它把路由、专家权重、共享专家和 runner 一次性摆出来。它押注的数据结构是一个模块级 <code>_config: dict[str, Any] | None</code>，像一张临时贴纸，用 <code>override_config()</code> 在调用期间贴上、结束后撕回原样。另一个开关是 <code>HAS_TRITON</code>：有 Triton 才导入并注册一批 fused experts 和 top-k 路由函数，没有 Triton 就放占位函数，让模型类导入时不至于炸。所以它既是公开 API 的汇总，也是“可选后端注册 + 临时配置覆盖”的控制点。</p>
+<pre><code class="language-python"># vllm/model_executor/layers/fused_moe/__init__.py:51-64
+_config: dict[str, Any] | None = None
+
+@contextmanager
+def override_config(config):
+    global _config
+    old_config = _config
+    _config = config
+    yield
+    _config = old_config
+
+def get_config() -&gt; dict[str, Any] | None:
+    return _config
+
+# vllm/model_executor/layers/fused_moe/__init__.py:94-98
+if HAS_TRITON:
+    # import to register the custom ops
+    from vllm.model_executor.layers.fused_moe.experts.batched_deep_gemm_moe import (
+        BatchedDeepGemmExperts,
+    )
+</code></pre>
+<p>一句话：全局 <code>_config</code> 用上下文管理器临时替换，<code>HAS_TRITON</code> 决定可选专家实现是否被导入注册；重点看 <code>fused_moe/__init__.py</code>、<code>fused_moe/config.py</code>、<code>fused_moe/layer.py</code>。</p>
+<hr />
+<p>MoE 入口只做装配和开关；这张卡落到它依赖的路由/量化配置核心，负责把模型配置翻译成具体的路由方法和量化描述。</p>
+<p><strong><code>vllm/model_executor/layers/fused_moe/config.py</code>：路由方法和量化描述的翻译词典</strong></p>
+<p>当模型说自己是 DeepSeekV3、Llama4、MiniMax2 或普通 softmax top-k（每 token 选前 k 个专家）时，最终要变成 kernel 能读懂的枚举；这个文件就是那本翻译词典，也顺带把量化（把权重/激活压成更低位宽）参数收进一个描述对象。它押注的数据结构是 <code>RoutingMethodType</code>（路由方法的整数编号）和 <code>FusedMoEQuantConfig</code>（四个 <code>FusedMoEQuantDesc</code>，分别描述两层激活和两组专家权重怎么量化）。<code>get_routing_method_type()</code> 是纯判断树：看 scoring 函数、要不要 renormalize、有没有专家偏置和分组，返回对应的路由类型。这些判断不碰 I/O，只在内存里把配置整理成后续 kernel 可消费的形状。</p>
+<pre><code class="language-python"># vllm/model_executor/layers/fused_moe/config.py:163-184
+def get_routing_method_type(
+    scoring_func: str,
+    top_k: int,
+    renormalize: bool,
+    num_expert_group: int | None,
+    has_e_score_bias: bool,
+) -&gt; RoutingMethodType:
+    if scoring_func == &quot;sqrtsoftplus&quot;:
+        # DeepSeek V4 uses sqrtsoftplus routing with optional routing bias
+        # and top-k renormalization.
+        if renormalize:
+            return RoutingMethodType.DeepseekV4
+        else:
+            return RoutingMethodType.Unspecified
+
+    if has_e_score_bias:
+        if scoring_func == &quot;sigmoid&quot;:
+            if not renormalize:
+                return RoutingMethodType.Unspecified
+            if (num_expert_group or 0) &gt; 0:
+                return RoutingMethodType.DeepSeekV3
+            return RoutingMethodType.MiniMax2
+        else:
+            return RoutingMethodType.Unspecified
+</code></pre>
+<p>一句话：路由类型不是猜出来的，而是由几个模型开关逐层判断出来；重点看 <code>fused_moe/config.py</code>，再对照 <code>fused_moe/__init__.py</code> 的导出和 <code>fused_moe/router/</code> 的调用方。</p>
+<hr />
+<p><strong><code>其余模块</code>：门牌、目录和调参表，不掌握调用流</strong></p>
+<p>剩下的文件可以看成三类：空壳 <code>__init__.py</code>、纯 re-export 的 <code>__init__.py</code>、以及 <code>fused_moe/configs/*.json</code> 调参表。空壳只放 license；re-export 只维护 <code>__all__</code> 和稳定导入路径，像把不同柜台的商品贴到同一张价目表上；JSON 只给 Triton/CUTLASS 之类 kernel 提供 <code>BLOCK_SIZE_*</code>、<code>num_warps</code> 等性能参数。<code>layers/attention/__init__.py</code> 里有一个 <code>is_deferred_attention_layer()</code> 谓词，但它只回答“这个层要不要后加载处理”，真正的调用时机由外部流程决定，所以仍归到辅助模块。<code>mhc/__init__.py</code> 也只是把 CPU/GPU/Triton/TileLang 等 pre/post 实现摆出来，不在这里选路。因此这些模块没有创建/销毁运行时、没有后端选择分支、没有上下文管理器改全局状态，不单独开控制流卡；它们押注的是 <code>__all__</code> 列表和 JSON 字典，而不是请求或调用走向。</p>
+<h2>3. Trace one real request through the modules</h2>
+<h2>先说结论：我挑的是哪一条请求</h2>
+<p>这份语料里能真正&quot;从 import 一路剥到出栈&quot;的公共路径不止一条，但<strong>绝大多数文件——<code>fused_moe</code> 的 <code>__init__.py</code>、<code>config.py</code>，以及那一整排 <code>E=1,N=14336,...json</code>——都是为同一件事服务的：一个量化 MoE 层（Mixture of Experts，混合专家层）做一次 forward</strong>。这是 vLLM 推理里每个 token 都会经过、且被调用成千上万次的路径。所以我以它为主线路。</p>
+<p>另外两块语料我也交代一下：<code>rust/src/engine-core-client</code> 是同一台引擎的<strong>传输层</strong>（走 ZMQ 的客户端），我把它放进变体里；<code>vllm/model_executor/kernels/linear/__init__.py</code> 是<strong>稠密线性层</strong>的核选择器，也放进变体。</p>
+<blockquote>
+<p>说明：语料是截断的，<code>fused_experts</code>、<code>TritonExperts</code> 的内核体没有被抓到，所以最后一步我只能引到&quot;交给核的那份契约&quot;为止，出栈部分用文字补齐。行号按片段顺序估算，标为 <code>≈L</code>。</p>
+</blockquote>
+<hr />
+<h2>请求轨迹：一次量化 MoE forward</h2>
+<p><strong>1. 模型文件的一行 import，把整条专家链路装进进程</strong>（<code>vllm/model_executor/layers/fused_moe/__init__.py</code> ≈L112，tier：包对外表面 / import 层）</p>
+<p>任何 model 文件写下 <code>from vllm.model_executor.layers.fused_moe import FusedMoE, FusedMoEConfig</code> 的那一刻，Python 会先执行这个 <code>__init__.py</code>。真正干活的函数不是在这里定义的，而是<strong>在这里被绑定</strong>——而且被 <code>HAS_TRITON</code> 挡了一道：没有 Triton（GPU 核函数编译器）就只挂占位 lambda。</p>
+<pre><code class="language-python">if HAS_TRITON:
+    # import to register the custom ops
+    from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
+        TritonExperts,
+        TritonWNA16Experts,
+    )
+    from vllm.model_executor.layers.fused_moe.fused_moe import (
+        fused_experts,
+        get_config_file_name,
+    )
+</code></pre>
+<p>一句话：这次 forward 后面要用的&quot;选哪个专家核&quot;和&quot;读哪份调优表&quot;两个能力，全在这一步被注册，<code>import</code> 就是请求的起点。</p>
+<hr />
+<p><strong>2. 跨过包边界，进入量化参数的&quot;合同&quot;</strong>——上一层给的是函数名，这一层给出的是数据结构：layer 的 quant method 会先构造一个 <code>FusedMoEQuantConfig</code>。</p>
+<p><strong>2. 激活和两组权重各封一张量化描述符</strong>（<code>vllm/model_executor/layers/fused_moe/config.py</code> ≈L225，tier：数据结构层）</p>
+<p>用户感知不到它，但它是整条路径的&quot;合同&quot;：把激活 <code>a1/a2</code>、两个专家矩阵 <code>w1/w2</code> 的 dtype、分组形状、scale、zero-point 全写进一个 dataclass。后面的核函数只看这个对象，不再看零散开关。</p>
+<pre><code class="language-python">@dataclass
+class FusedMoEQuantConfig:
+    _a1: FusedMoEQuantDesc
+    _a2: FusedMoEQuantDesc
+    _w1: FusedMoEQuantDesc
+    _w2: FusedMoEQuantDesc
+    is_scale_swizzled: bool = True
+    is_scale_transposed: bool = False
+    ...
+    def __post_init__(self):
+        assert not self.per_act_token_quant or self.block_shape is None, (
+            &quot;illegal quantization&quot;
+        )
+</code></pre>
+<p>一句话：<code>__post_init__</code> 里那条断言是唯一的合法性闸门，非法组合（per-token 量化 + block 量化同时开）在这里就炸，而不是等 GPU 上算出脏数据。</p>
+<hr />
+<p><strong>3. 跨过&quot;语义&quot;边界，把粗粒度开关翻译成分组形状</strong>——合同里的字段从哪来？从几个布尔和一个小列表翻译而来。</p>
+<p><strong>3. <code>GroupShape</code> 决定缩放因子是按 token 还是按块</strong>（<code>vllm/model_executor/layers/fused_moe/config.py</code> ≈L90，tier：量化语义层）</p>
+<p>这就是&quot;精度省在哪&quot;的分水岭：per-tensor 是整层一个缩放，per-token 是每个 token 一个，<code>(128,128)</code> 是 DeepSeek 那种块状缩放。翻译错一位，数值就会系统性偏移。</p>
+<pre><code class="language-python">def _quant_flags_to_group_shape(
+    quant_dtype, per_act_token_quant, per_out_ch_quant, block_shape,
+) -&gt; tuple[GroupShape | None, GroupShape | None]:
+    if block_shape is not None:
+        assert not per_act_token_quant
+        assert not per_out_ch_quant
+        a_shape = GroupShape(row=block_shape[0], col=block_shape[1])
+        w_shape = GroupShape(row=block_shape[0], col=block_shape[1])
+    else:
+        a_shape = None if quant_dtype is None else GroupShape.PER_TENSOR
+        if per_act_token_quant:
+            a_shape = GroupShape.PER_TOKEN
+</code></pre>
+<p>一句话：走 <code>block_shape</code> 分支还是 <code>else</code> 分支，直接决定第 2 步合同里 <code>block_shape</code> 属性是 <code>[128,128]</code> 还是 <code>None</code>。</p>
+<hr />
+<p><strong>4. 跨进文件系统命名：方案名被压成后缀字符串</strong>——分组形状还在内存里，这一步开始决定&quot;去磁盘上找哪个文件&quot;。</p>
+<p><strong>4. <code>&quot;int8_w8a16&quot;</code> 这种字符串是在这里诞生的</strong>（<code>vllm/model_executor/layers/fused_moe/config.py</code> ≈L48，tier：调优表选择层）</p>
+<p>产品视角：同一张卡、同一个模型，换一种量化方案就得换一套 Triton 的 block size，否则性能掉一半。这一步就是把&quot;用了什么量化&quot;翻译成文件名里 <code>dtype=</code> 那一段。</p>
+<pre><code class="language-python">def _get_config_dtype_str(
+    dtype, use_fp8_w8a8=False, use_fp8_w8a16=False,
+    use_int8_w8a16=False, use_int4_w4a16=False, ocp_mx_scheme=None,
+) -&gt; str | None:
+    if use_fp8_w8a8:
+        return &quot;fp8_w8a8&quot;
+    elif use_int8_w8a16:
+        return &quot;int8_w8a16&quot;
+    elif ocp_mx_scheme is not None:
+        return None          # 注释明说：MX 方案暂时不找 w_mxfp4_a_mxfp4.json
+    elif dtype == torch.float:
+        return &quot;float32&quot;
+    return None
+</code></pre>
+<p>一句话：返回 <code>None</code> 不是错误，是&quot;文件名里不要 <code>dtype=</code> 这一段&quot;，未量化或 MX 仿真都走这条。</p>
+<hr />
+<p><strong>5. 跨出进程，落到磁盘上的 JSON 调优表</strong>——字符串拼成路径，<code>try_get_optimal_moe_config</code> 去读它。</p>
+<p><strong>5. 按 (专家数, 中间维, GPU 型号, dtype) 四元组定位文件</strong>（<code>vllm/model_executor/layers/fused_moe/configs/E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB,dtype=int8_w8a16.json</code> L1，tier：调优数据层）</p>
+<p><code>get_config_file_name</code>（第 1 步绑定的那个）拼出文件名，JSON 的<strong>顶层键是 token 数 M</strong>，值是 Triton 的 launch 参数。产品上这意味着：batch 从 1 涨到 4096，同一份文件会给你四组不同的 block size，不需要重新编译。</p>
+<pre><code class="language-json">{
+  &quot;1&quot;:   { &quot;BLOCK_SIZE_M&quot;: 16, &quot;BLOCK_SIZE_N&quot;: 32, &quot;BLOCK_SIZE_K&quot;: 128,
+           &quot;GROUP_SIZE_M&quot;: 1, &quot;num_warps&quot;: 4, &quot;num_stages&quot;: 4 },
+  &quot;2&quot;:   { &quot;BLOCK_SIZE_M&quot;: 16, &quot;BLOCK_SIZE_N&quot;: 32, &quot;BLOCK_SIZE_K&quot;: 128,
+           &quot;GROUP_SIZE_M&quot;: 64, &quot;num_warps&quot;: 4, &quot;num_stages&quot;: 3 },
+  ...
+  &quot;4096&quot;:{ &quot;BLOCK_SIZE_M&quot;: 64, &quot;BLOCK_SIZE_N&quot;: 256, &quot;BLOCK_SIZE_K&quot;: 64,
+           &quot;GROUP_SIZE_M&quot;: 16, &quot;num_warps&quot;: 4, &quot;num_stages&quot;: 4 }
+}
+</code></pre>
+<p>一句话：注意这份文件是 <code>dtype=int8_w8a16</code>，和它旁边那份不带 <code>dtype=</code> 的 A100 文件是<strong>同目录的两个兄弟</strong>——第 4 步返回什么，决定这次读哪一个。</p>
+<hr />
+<p><strong>6. 跨进 GPU 核：路由方式定下来，launch 参数交出去，输出张量离开这一层</strong>——这是这一层的最后一跳，也是&quot;字节&quot;开始往回走的地方。</p>
+<p><strong>6. 路由契约 + 调优参数一起喂给 <code>fused_experts</code> / <code>TritonExperts</code></strong>（<code>vllm/model_executor/layers/fused_moe/config.py</code> ≈L150 决定路由；执行体在 <code>fused_moe.py</code>，本次语料未抓取其源码）</p>
+<p><code>get_routing_method_type</code> 把 <code>scoring_func</code> / <code>renormalize</code> / <code>num_expert_group</code> / 是否有 bias 折成一个 <code>RoutingMethodType</code> 枚举，告诉核用哪种 top-k 组合；第 5 步的 <code>BLOCK_SIZE_*</code>、<code>num_warps</code>、<code>num_stages</code> 则是网格配置。</p>
+<pre><code class="language-python">def get_routing_method_type(
+    scoring_func, top_k, renormalize, num_expert_group, has_e_score_bias,
+) -&gt; RoutingMethodType:
+    if scoring_func == &quot;sqrtsoftplus&quot;:
+        return RoutingMethodType.DeepseekV4 if renormalize else RoutingMethodType.Unspecified
+    if has_e_score_bias and scoring_func == &quot;sigmoid&quot;:
+        if (num_expert_group or 0) &gt; 0:
+            return RoutingMethodType.DeepSeekV3
+        return RoutingMethodType.MiniMax2
+    if scoring_func == &quot;softmax&quot;:
+        return RoutingMethodType.RenormalizeNaive if renormalize else RoutingMethodType.Default
+    return RoutingMethodType.Unspecified
+</code></pre>
+<p>一句话：这一层吐出的不是 token，而是<strong>专家输出张量</strong>；它回到 decoder layer 与 shared expert、残差相加，最后经 lm_head → logits → 采样器 → detokenizer，才变成 HTTP 响应里那几个字节。</p>
+<hr />
+<h2>三个以上变体：哪些步骤会亮得不一样</h2>
+<h3>变体 A：未量化的 bf16/fp16 MoE（最常见的对照组）</h3>
+<ul>
+<li><strong>第 2 步</strong>：<code>_a1.dtype</code> 为 <code>None</code>，<code>is_quantized</code> 属性返回 <code>False</code>，合同里 scale/zp 全空。</li>
+<li><strong>第 4 步</strong>：<code>_get_config_dtype_str</code> 一路落到最后的 <code>return None</code>。</li>
+<li><strong>第 5 步</strong>：文件名退化成 <code>E=1,N=14336,device_name=NVIDIA_A100-SXM4-80GB.json</code>——就是语料里那份不带 <code>dtype=</code> 的兄弟文件，<code>BLOCK_SIZE_K=256</code> 的模式明显更激进（无量化反量化开销）。</li>
+<li>第 1、3、6 步基本不变。</li>
+</ul>
+<h3>变体 B：DeepSeek 风格 128×128 block FP8</h3>
+<ul>
+<li><strong>第 3 步</strong>：<code>block_shape</code> 非空，走第一个 branch，返回 <code>GroupShape(row=128, col=128)</code> 而不是 <code>PER_TENSOR</code>。</li>
+<li><strong>第 2 步</strong>：<code>is_scale_transposed=True</code> 这个字段开始有意义（block scale 是否按 <code>[G, M]</code> 列主序排），<code>block_shape</code> 属性也会返回 <code>[128,128]</code>。</li>
+<li><strong>第 4 步</strong>：<code>use_fp8_w8a8=True</code>，直接命中第一行 <code>&quot;fp8_w8a8&quot;</code>，文件名换成 <code>dtype=fp8_w8a8</code>。</li>
+<li><strong>第 6 步</strong>：如果同时 <code>scoring_func=&quot;sigmoid&quot;</code> + <code>renormalize=True</code> + <code>num_expert_group&gt;0</code>，路由类型变成 <code>RoutingMethodType.DeepSeekV3</code>，核走分组 top-k 分支。</li>
+</ul>
+<h3>变体 C：同一模型、不同 batch size 与不同 GPU</h3>
+<ul>
+<li><strong>第 5 步独亮</strong>：batch=1 取 JSON 的 <code>&quot;1&quot;</code> 键（<code>BLOCK_SIZE_M=16, GROUP_SIZE_M=1</code>），batch=4096 取 <code>&quot;4096&quot;</code> 键（<code>BLOCK_SIZE_M=64, GROUP_SIZE_M=16</code>）——同一份文件，两条完全不同的网格。</li>
+<li>如果 <code>device_name</code> 换成语料里没有的卡，<code>get_config_file_name</code> 会落到启发式默认值（这段源码不在抓取范围内），第 5 步的&quot;查表命中&quot;变成&quot;查表未命中 → 兜底&quot;。</li>
+<li>第 1–4 步完全不变。</li>
+</ul>
+<h3>变体 D：换成稠密线性层，而不是 MoE</h3>
+<ul>
+<li><strong>第 1 步</strong>：入口从 <code>fused_moe/__init__.py</code> 换成 <code>vllm/model_executor/kernels/linear/__init__.py</code>，一次性 import 几十个 provider 的实现类。</li>
+<li><strong>第 2–3 步</strong>：变成 <code>_get_linear_backend(quantization=...)</code> 先读 <code>config.kernel_config.linear_backend_per_quant</code> 覆盖，再拿 <code>_LINEAR_BACKEND_KERNEL_MAP</code> 把 backend 名映射成一组候选类。</li>
+<li><strong>第 4–5 步消失</strong>：线性核没有按 GPU 型号命名的调优 JSON，<code>_get_config_dtype_str</code> 这条线用不上。</li>
+<li><strong>第 6 步</strong>：变成 <code>LinearKernel.apply</code>，且多了 <code>_batch_invariant_fp8_kernel</code> 这条旁路（ROCm 上强制走 Triton 以保证 batch 不变性）。</li>
+</ul>
+<h3>变体 E：入口换成 Rust 的 <code>EngineCoreClient</code></h3>
+<ul>
+<li><strong>第 1 步</strong>：不再走 Python import，而是 <code>EngineCoreClient</code> 的构造；<code>build_zmq_runtime()</code>（<code>runtime.rs</code> ≈L50）读 <code>VLLM_RS_ZMQ_WORKER_THREADS</code>，默认起 4 个 worker 线程，线程名带 <code>vllm-zmq-{sequence}</code> 后缀。</li>
+<li><strong>第 4–5 步</strong>：整段被 ZMQ 的编解码协议替代——调优表不在客户端读，而在引擎进程内读。</li>
+<li>唯一共同点：第 6 步仍然是&quot;把参数交给核、把张量写回去&quot;，只不过回程是 <code>EngineCoreOutputStream</code> 的流式分块。</li>
+</ul>
+
+</body>
+</html>

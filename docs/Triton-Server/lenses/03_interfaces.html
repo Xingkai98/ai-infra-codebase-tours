@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>接口 — Triton-Server</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>接口 — Triton-Server</h1>
+<p><strong>NVIDIA Triton Inference Server</strong> —— 令人意外的是，这个基础设施服务器不仅提供一个推理端点，还对外暴露与 OpenAI 兼容的 chat/completions/embeddings 接口以及完整的模型集群控制平面。</p>
+<p>server 是 NVIDIA Triton Inference Server 的代码库，是一个推理基础设施服务器，其 API 接口范围比单一的 predict 端点更广：它对外提供与 OpenAI 兼容的 chat、completions 和 embeddings 路由，以及用于加载、卸载和生命周期操作的模型集群控制平面。该代码库将该接口范围组织为八个功能组，其中 public、user 和 admin 暴露标签在端点级别可见。</p>
+<h2>功能菜单</h2>
+<h3>共享内存与缓冲区管理（10 个端点）</h3>
+<p>运维人员在此注册并检查系统共享内存和 CUDA 共享内存区域，以便高吞吐量客户端无需额外拷贝即可传递大型张量。</p>
+<ul>
+<li>GET <code>/v2/systemsharedmemory/status</code> — 列出系统共享内存区域（管理员）</li>
+<li>GET <code>/v2/systemsharedmemory/region/{region}/status</code> — 检查一个系统区域（管理员）</li>
+<li>POST <code>/v2/systemsharedmemory/region/{region}/register</code> — 注册一个系统区域（管理员）</li>
+<li>POST <code>/v2/systemsharedmemory/region/{region}/unregister</code> — 注销一个系统区域（管理员）</li>
+<li>POST <code>/v2/systemsharedmemory/unregister</code> — 注销所有系统区域（管理员）</li>
+<li>GET <code>/v2/cudasharedmemory/status</code> — 列出 CUDA 共享内存区域（管理员）</li>
+<li>GET <code>/v2/cudasharedmemory/region/{region}/status</code> — 检查一个 CUDA 区域（管理员）</li>
+<li>POST <code>/v2/cudasharedmemory/region/{region}/register</code> — 注册一个 CUDA 区域（管理员）</li>
+<li>POST <code>/v2/cudasharedmemory/region/{region}/unregister</code> — 注销一个 CUDA 区域（管理员）</li>
+<li>POST <code>/v2/cudasharedmemory/unregister</code> — 注销所有 CUDA 区域（管理员）</li>
+</ul>
+<h3>可观测性、健康检查与统计（8 个端点）</h3>
+<p>负载均衡器和运维人员在此检查存活/就绪状态、抓取指标，并检查服务器或模型统计信息。</p>
+<ul>
+<li>GET <code>/health/ready</code> — OpenAI 前端就绪探针（公开）</li>
+<li>GET <code>/metrics</code> — OpenAI 前端 Prometheus 指标（管理员）</li>
+<li>GET <code>/metrics</code> — Triton 指标服务 Prometheus 指标（管理员）</li>
+<li>GET <code>/v2</code> — 服务器元数据（公开）</li>
+<li>GET <code>/v2/health/live</code> — 服务器存活状态（公开）</li>
+<li>GET <code>/v2/health/ready</code> — 服务器就绪状态（公开）</li>
+<li>GET <code>/v2/models/stats</code> — 所有模型统计信息（管理员）</li>
+<li>GET <code>/v2/models/{model_name}[/versions/{model_version}]/stats</code> — 单个模型的统计信息（管理员）</li>
+</ul>
+<h3>日志记录与跟踪（6 个端点）</h3>
+<p>运维人员在此调整服务器日志记录，并开启、关闭请求跟踪，或将跟踪范围限定到特定模型。</p>
+<ul>
+<li>GET <code>/v2/logging</code> — 读取日志记录设置（管理员）</li>
+<li>POST <code>/v2/logging</code> — 更新日志记录设置（管理员）</li>
+<li>GET <code>/v2/trace/setting</code> — 读取全局跟踪设置（管理员）</li>
+<li>POST <code>/v2/trace/setting</code> — 更新全局跟踪设置（管理员）</li>
+<li>GET <code>/v2/models/{model_name}/trace/setting</code> — 读取模型跟踪设置（管理员）</li>
+<li>POST <code>/v2/models/{model_name}/trace/setting</code> — 更新模型跟踪设置（管理员）</li>
+</ul>
+<h3>模型生命周期与仓库（5 个端点）</h3>
+<p>运维人员在此为模型仓库建立索引，并通过 Triton 原生路由和 OpenAI 兼容前端加载或卸载模型。</p>
+<ul>
+<li>POST <code>/v1/models/{model_name}/load</code> — 通过 OpenAI 前端加载模型（管理员）</li>
+<li>POST <code>/v1/models/{model_name}/unload</code> — 通过 OpenAI 前端卸载模型（管理员）</li>
+<li>POST <code>/v2/repository/index</code> — 列出模型仓库内容（管理员）</li>
+<li>POST <code>/v2/repository/models/{model_name}/load</code> — 通过 Triton 仓库控制加载模型（管理员）</li>
+<li>POST <code>/v2/repository/models/{model_name}/unload</code> — 通过 Triton 仓库控制卸载模型（管理员）</li>
+</ul>
+<h3>模型目录与就绪状态（5 个端点）</h3>
+<p>客户端在此发现存在哪些模型、检查模型的元数据/配置，并检查模型是否就绪。</p>
+<ul>
+<li>GET <code>/v1/models</code> — 列出 OpenAI 兼容模型（用户）</li>
+<li>GET <code>/v1/models/{model_name}</code> — 获取一个 OpenAI 兼容模型（用户）</li>
+<li>GET <code>/v2/models/{model_name}[/versions/{model_version}]</code> — 模型元数据（公开）</li>
+<li>GET <code>/v2/models/{model_name}[/versions/{model_version}]/config</code> — 模型配置（公开）</li>
+<li>GET <code>/v2/models/{model_name}[/versions/{model_version}]/ready</code> — 模型就绪状态（公开）</li>
+</ul>
+<h3>推理与生成（4 个端点）</h3>
+<p>应用程序在此向特定模型发送实际的张量输入或提示生成请求。</p>
+<ul>
+<li>POST <code>/v2/models/{model_name}[/versions/{model_version}]/infer</code> — 标准 Triton 推理（用户）</li>
+<li>POST <code>/v2/models/{model_name}[/versions/{model_version}]/generate</code> — 非流式文本生成（用户）</li>
+<li>POST <code>/v2/models/{model_name}[/versions/{model_version}]/generate_stream</code> — 流式文本生成（用户）</li>
+<li>gRPC <code>/inference.GRPCInferenceService/ModelInfer</code> — 一元 gRPC 模型推理（用户）</li>
+</ul>
+<h3>OpenAI 兼容 LLM API（3 个端点）</h3>
+<p>OpenAI SDK 用户在此针对 Triton 托管的模型调用聊天、文本补全和嵌入端点。</p>
+<ul>
+<li>POST <code>/v1/chat/completions</code> — 创建聊天补全（用户）</li>
+<li>POST <code>/v1/completions</code> — 创建文本补全（用户）</li>
+<li>POST <code>/v1/embeddings</code> — 创建嵌入（用户）</li>
+</ul>
+<h3>Vertex AI 兼容性（3 个端点）</h3>
+<p>Vertex AI 自定义容器流量可访问其预测、健康和指标路由；预测和健康路径可配置，此处显示常用默认值。</p>
+<ul>
+<li>POST <code>/predict</code> — Vertex AI 预测（用户）</li>
+<li>GET <code>/health</code> — Vertex AI 健康检查（公开）</li>
+<li>GET <code>/metrics</code> — Vertex AI 指标（管理员）</li>
+</ul>
+<h2>导览</h2>
+<h3>第 1 步 — LLM 应用熟悉的前门</h3>
+<p>最容易上手的接口面是 OpenAI 风格的 <code>/v1</code> API：聊天、文本补全和嵌入。开发者通常可以把现有的 OpenAI SDK 指向这个服务器，无需先学习 Triton 的原生路由，就能得到一个可用的 LLM 应用。</p>
+<h3>第 2 步 — 前门通向模型集群</h3>
+<p>通过这些熟悉的调用，接口面会扩展为一个模型集群控制台：模型可以被列出、检查、从仓库建立索引、加载和卸载。这就是提供单个模型的 API 与运维多个模型的服务器之间的区别。</p>
+<h3>第 3 步 — 性能基础设施是公开功能</h3>
+<p>在模型集群控制台之下，是一个更低层的性能接口面：用于系统缓冲区和 CUDA 缓冲区的共享内存管理。这些端点让高吞吐客户端无需通过网络栈复制大型张量，就能移交它们。</p>
+<h3>第 4 步 — API 背后有一间运维控制室</h3>
+<p>除了数据路径之外，服务器还暴露健康探针、Prometheus 指标、模型统计、动态日志记录和追踪设置。健康检查是公开的，而指标、统计、日志记录和追踪则读起来像是用于运行服务的管理员侧控制项。</p>
+<h3>第 5 步 — 意外之处：运行模型才是更大的故事</h3>
+<p>最后的意外之处在于，这个接口面中有很大一部分是关于运维模型而不是调用模型：最大的集群是共享内存管理，并且管理/运维端点的数量超过面向消费者的 LLM 调用。Triton 看起来不再像单一的 AI 端点，而更像一个小型操作系统，用于同时服务、调优和观测许多模型。</p>
+<h2>操作流程</h2>
+<h3>在开始聊天前浏览模型目录</h3>
+<p><strong>流程：</strong> 浏览模型目录<br />
+<strong>标题：</strong> 用户打开模型选择器并查看有哪些可用内容。<br />
+<strong>副标题：</strong> 3 条泳道，4 个事件，用户在 Catalog 上等待。</p>
+<pre class="mermaid">flowchart LR
+Catalog -.-> Details -.-> Readiness
+</pre>
+<p><strong>泳道 1 · Catalog。</strong> 选择器打开后需要有内容可显示，因此应用调用 <code>GET /v1/models</code>。该路由向所连接的引擎请求其模型列表，并将其包装成 OpenAI 风格的响应。这是唯一会阻塞加载指示器的泳道；其余泳道会在列表出现后填充状态徽章。</p>
+<p><strong>泳道 2 · Details。</strong> 当列表返回后，UI 选择高亮显示的模型并调用 <code>GET /v1/models/{model_name}</code>。该路由会在引擎的模型中搜索精确的 id，并返回一个模型对象；如果名称未知，则返回 404。它在 Catalog 响应返回后运行，因此用户可以在详情卡片填充时开始浏览。</p>
+<p><strong>泳道 3 · Readiness。</strong> 为避免提供尚不能回答的模型，页面会检查 OpenAI 前端上的 <code>GET /health/ready</code> 以及 Triton 上的 <code>GET /v2/models/{model_name}/ready</code>。前者询问所连接的推理引擎是否已准备好接收请求；后者询问该特定模型版本是否已就绪。两者都是只读操作，并在 Catalog 响应之后运行，因此它们只是装饰卡片，而不会延迟首次绘制。</p>
+<hr />
+<p>这个流程是写操作密集型的：用户正在请求新的计算，而不仅仅是读取状态。</p>
+<h3>向具备文档感知能力的助手提问</h3>
+<p><strong>流程：</strong> 文档感知助手提问<br />
+<strong>标题：</strong> 用户提出问题；应用将其嵌入，检索上下文，然后流式返回答案。<br />
+<strong>副标题：</strong> 5 条泳道，5 个事件，用户在 Generate 上等待。</p>
+<pre class="mermaid">flowchart LR
+Embeddings --> EmbedInfer --> Chat --> Generate -.-> Stats
+</pre>
+<p><strong>泳道 1 · Embeddings。</strong> 用户按下 Ask，应用首先需要为问题生成一个向量。它把查询文本通过 <code>POST /v1/embeddings</code> 发送到 OpenAI 兼容前端。前端验证请求并调用所连接引擎的嵌入路径。这是写操作密集型的步骤，因为它会创建新的模型输入，但通常很快，并隐藏在主加载指示器之后。</p>
+<p><strong>泳道 2 · EmbedInfer。</strong> 在引擎内部，嵌入请求会变成一次 Triton 推理调用：<code>POST /v2/models/{embedding_model}/infer</code>。Triton 解析 JSON 张量，运行嵌入模型，并返回向量。应用使用该向量在询问聊天模型之前查找相关文档块。没有用户会直接看到这条泳道；它是检索管道。</p>
+<p><strong>泳道 3 · Chat。</strong> 现在应用已拥有问题以及检索到的上下文，并调用 <code>POST /v1/chat/completions</code>，同时带上 <code>stream: true</code>。OpenAI 前端把聊天请求交给引擎，并准备一个带有 <code>text/event-stream</code> 的 <code>StreamingResponse</code>。这是用户的请求变成真正聊天补全的泳道，而不仅仅是一次查找。加载指示器仍在等待最终流式返回的答案。</p>
+<p><strong>泳道 4 · Generate。</strong> 引擎将该聊天请求转换为 Triton 的生成路由：<code>POST /v2/models/{chat_model}/generate_stream</code>。Triton 启动模型，将提示词转换成张量，并在生成 token 时以 SSE 块的形式流式返回。这是用户实际等待的泳道：答案会一个 token 一个 token 地出现。当最后一个块到达时，HTTP 响应就完成了。</p>
+<p><strong>泳道 5 · Stats。</strong> 流关闭后，应用的用量面板会调用 <code>GET /v2/models/{chat_model}/stats</code> 来刷新 token 和请求计数器。Triton 返回该模型的模型统计信息消息。这条泳道在答案已经可见之后运行，因此绝不会阻塞用户。产品正是通过这种方式记录问题已经发生。</p>
+<hr />
+<p>并非每条追踪都从点击开始；这一条是定时任务，循环中没有用户参与。</p>
+<h3>运行夜间健康与容量巡检</h3>
+<p><strong>流程：</strong> 夜间健康与容量巡检<br />
+<strong>标题：</strong> 调度器在早高峰流量之前检查就绪状态、指标和模型统计信息。<br />
+<strong>副标题：</strong> 4 条泳道，6 个事件，没有用户等待；调度器在 Health 上等待。</p>
+<pre class="mermaid">flowchart LR
+Health --> Ready --> Metrics --> Stats
+</pre>
+<p><strong>泳道 1 · Health。</strong> 调度器在 02:00 唤醒，并首先调用 OpenAI 前端上的 <code>GET /health/ready</code>。该路由检查是否已连接推理引擎，以及该引擎是否报告就绪。它还会调用 Triton 上的 <code>GET /v2/health/live</code>，以确认服务器进程仍存活。如果任一检查失败，任务可以提前停止并呼叫值班工程师。</p>
+<p><strong>泳道 2 · Ready。</strong> 接下来，任务通过 <code>GET /v2/health/ready</code> 向 Triton 询问服务器就绪状态。这与存活状态不同：它表示服务器已准备好接受推理，而不仅仅是正在运行。调度器会将其记录为单独的信号，这样一台存活但未就绪的服务器就不会被报告为健康。</p>
+<p><strong>泳道 3 · Metrics。</strong> 任务会抓取 <code>GET /metrics</code>，以捕获 Prometheus 风格的计数器和仪表值。在 OpenAI 前端上，这会以纯文本形式返回引擎的指标。调度器会存储此快照，供容量仪表板使用。这条泳道是只读的，可以在不接触任何模型的情况下运行。</p>
+<p><strong>泳道 4 · Stats。</strong> 最后，任务通过 <code>GET /v2/models/stats</code> 请求聚合模型统计信息，然后通过 <code>GET /v2/models/{model_name}/stats</code> 请求每个模型的统计信息。Triton 返回请求计数、延迟以及其他模型级统计信息。调度器会将其与昨天的快照进行比较，并在某个模型变慢或空闲时通过电子邮件发送报告。没有用户会看到这些请求；它们是产品在检查自己的脉搏。</p>
+<hr />
+<p>这一条仅限管理员：操作员正在改变服务池能够做什么。</p>
+<h3>将新模型加载到服务池中</h3>
+<p><strong>流程：</strong> 加载新模型<br />
+<strong>标题：</strong> 操作员让某个模型可用，然后刷新目录。<br />
+<strong>副标题：</strong> 4 条泳道，5 个事件，操作员在 Load 上等待。</p>
+<pre class="mermaid">flowchart LR
+Repository --> Load -.-> Ready -.-> Catalog
+</pre>
+<p><strong>泳道 1 · Repository。</strong> 操作员打开模型管理屏幕，并询问仓库中有哪些可用内容。控制台调用 <code>POST /v2/repository/index</code>；Triton 返回仓库索引，可选择只筛选出就绪模型。这是一个类似读取的 POST，因为该路由使用 POST 执行查询，但它此时并不加载任何内容。它告诉操作员要加载哪个模型名称。</p>
+<p><strong>泳道 2 · Load。</strong> 操作员点击 Load，控制台调用 OpenAI 前端上的 <code>POST /v1/models/{model_name}/load</code>。该路由检查是否连接了引擎，并调用引擎的 <code>load_model</code> 路径。然后引擎驱动 Triton 的仓库控制路由 <code>POST /v2/repository/models/{model_name}/load</code>。这条泳道会阻塞操作员的加载指示器，因为前端会等到模型完全加载并准备就绪。</p>
+<p><strong>泳道 3 · Ready。</strong> 加载响应返回后，控制台通过 <code>GET /v2/models/{model_name}/ready</code> 再次检查该模型。Triton 会回答该特定模型版本是否已准备好进行推理。这是响应后的确认，而不是加载本身的一部分。如果返回未就绪，即使加载调用成功，控制台也会显示警告。</p>
+<p><strong>泳道 4 · Catalog。</strong> 最后，控制台通过 <code>GET /v1/models</code> 刷新面向用户的列表。OpenAI 前端向引擎询问其当前模型，并返回更新后的目录。这在操作员的加载响应之后运行，因此其他用户只有在自己刷新时才会看到新模型。它闭合了管理员操作与产品状态之间的循环。</p>
+<hr />
+<p>最后这一条是运维路径：它跳过普通聊天流量，并为高吞吐量预热设置共享内存缓冲区。</p>
+<h3>使用共享内存预热高吞吐量推理路径</h3>
+<p><strong>流程：</strong> 共享内存预热推理<br />
+<strong>标题：</strong> 操作员注册共享内存区域，并发送一次使用这些区域的预热推理。<br />
+<strong>副标题：</strong> 5 条泳道，7 个事件，操作员在 Infer 上等待。</p>
+<pre class="mermaid">flowchart LR
+RegisterSystem --> RegisterCuda --> Status --> Infer -.-> Cleanup
+</pre>
+<p><strong>泳道 1 · RegisterSystem。</strong> 操作员的基准测试工具首先通过 <code>POST /v2/systemsharedmemory/region/{region_name}/register</code> 注册一个 CPU 共享内存区域。请求体提供 key、offset 和字节大小。Triton 会映射该区域，以便后续推理请求可以直接指向它，而不是通过 JSON 复制张量字节。这是管理员/运维的设置步骤，不是普通聊天用户会触发的事情。</p>
+<p><strong>泳道 2 · RegisterCuda。</strong> 接下来，该工具通过 <code>POST /v2/cudasharedmemory/region/{region_name}/register</code> 注册一个 GPU 区域。它会发送 base64 编码的 CUDA IPC 句柄、字节大小和设备 id。Triton 存储该映射，以便 GPU 张量可以就地读取。这是缓冲区管理泳道，可让高吞吐量推理成本更低。</p>
+<p><strong>泳道 3 · Status。</strong> 在发送工作之前，该工具会检查 <code>GET /v2/systemsharedmemory/status</code> 和 <code>GET /v2/cudasharedmemory/status</code>。这些路由会列出已注册的区域及其大小。操作员使用它们来确认这些区域对 Triton 可见。如果某个区域缺失，预热会在发送错误请求之前停止。</p>
+<p><strong>泳道 4 · Infer。</strong> 该工具发送 <code>POST /v2/models/{model_name}/infer</code>，并带指向共享内存区域的输入参数，例如 <code>shared_memory_region</code> 和 <code>shared_memory_byte_size</code>。Triton 解析 JSON 头部，附加共享内存缓冲区，并运行模型。这是操作员等待的泳道，因为它证明整个缓冲区路径可以工作。如果请求，响应也可以使用共享内存来存放输出。</p>
+<p><strong>泳道 5 · Cleanup。</strong> 推理响应返回后，该工具通过 <code>POST /v2/systemsharedmemory/region/{region_name}/unregister</code> 和 <code>POST /v2/cudasharedmemory/region/{region_name}/unregister</code> 注销这些区域。Triton 移除映射，以便其他进程可以复用该内存。这在计时请求之后运行，因此不会污染基准测试数字。这是清理泳道，使服务器保持整洁。</p>
+<h2>端点序列</h2>
+<p><strong>端点：</strong> <code>POST /v1/models/{model_name}/load</code>
+<strong>标题：</strong> 模型加载请求会阻塞，直到 Triton 表示模型已就绪。
+<strong>副标题：</strong> 5 个参与者，12 条消息。</p>
+<pre class="mermaid">sequenceDiagram
+    participant CL as Client
+    participant FE as OpenAI Frontend
+    participant EN as TritonLLMEngine
+    participant TS as Triton Server
+    participant MR as Model Repository
+
+    CL->>FE: POST /v1/models/model_name/load
+    FE->>EN: load_model model_name
+    EN->>EN: check explicit mode and lock
+    EN->>TS: server.load model_name
+    TS->>MR: load model artifacts and backend
+    MR->>TS: model ready
+    TS->>EN: load returns
+    EN->>TS: read model config and metadata
+    TS->>EN: model metadata
+    EN->>EN: build metadata and cache
+    EN->>FE: Model object
+    FE->>CL: 200 OK with Model JSON
+</pre>
+<h3>消息</h3>
+<ol>
+<li><strong>Client -&gt; OpenAI Frontend</strong>：POST /v1/models/{model_name}/load（model_management.py:39）</li>
+<li><strong>OpenAI Frontend -&gt; TritonLLMEngine</strong>：load_model model_name（model_management.py:51）</li>
+<li><strong>TritonLLMEngine -&gt; TritonLLMEngine</strong>：要求显式模式并获取元数据锁（triton_engine.py:575-583）</li>
+<li><strong>TritonLLMEngine -&gt; Triton Server</strong>：在工作线程上 server.load model_name（triton_engine.py:591）</li>
+<li><strong>Triton Server -&gt; Model Repository</strong>：加载模型工件和后端（triton_engine.py:607）</li>
+<li><strong>Model Repository -&gt; Triton Server</strong>：模型已加载并准备就绪（triton_engine.py:607）</li>
+<li><strong>Triton Server -&gt; TritonLLMEngine</strong>：load 调用返回（triton_engine.py:591）</li>
+<li><strong>TritonLLMEngine -&gt; Triton Server</strong>：读取模型配置和输入元数据（triton_engine.py:529-539）</li>
+<li><strong>Triton Server -&gt; TritonLLMEngine</strong>：返回配置和元数据（triton_engine.py:530）</li>
+<li><strong>TritonLLMEngine -&gt; TritonLLMEngine</strong>：构建 TritonModelMetadata 并将其缓存（triton_engine.py:597）</li>
+<li><strong>TritonLLMEngine -&gt; OpenAI Frontend</strong>：返回 OpenAI Model 对象（triton_engine.py:599-604）</li>
+<li><strong>OpenAI Frontend -&gt; Client</strong>：带 Model JSON 的 200 OK（model_management.py:51）</li>
+</ol>
+<h3>描述</h3>
+<p>这里的每一跳都是同步的：客户端等待前端请求引擎加载模型，而引擎在 Triton 的加载调用上阻塞一个工作线程，直到模型完全就绪。响应之后没有异步扇出；如果加载失败，调用方会直接收到错误。</p>
+<h3>关键要点</h3>
+<p>这是一次同步的控制面写入：只有模型就绪后才响应，因此代价是可能很长的阻塞请求，但响应后没有尽力而为的工作会丢失。</p>
+
+</body>
+</html>

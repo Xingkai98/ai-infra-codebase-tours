@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLMEngine</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: LLMEngine</h1>
+<p>第 1 章里，你的脚本只写了一个 <code>for</code> 循环，把 32 条 prompt 扔进 <a href="01_llm.html">LLM</a>，回来时屏幕上已经排好了 32 段文字。那一章我们把 <a href="01_llm.html">LLM</a> 拆开看过：它只做三件事——tokenize、把请求塞进引擎、把引擎吐出的 token 拼回字符串。真正干活的不是它。</p>
+<p>那么问题来了：<code>_run_engine</code> 里那个看起来平平无奇的循环</p>
+<pre><code class="language-python">while True:
+    unfinished = self.llm_engine.has_unfinished_requests()
+    step_outputs = self.llm_engine.step() if unfinished else self.llm_engine.flush_inflight_reqs()
+</code></pre>
+<p><strong><code>step()</code> 到底做了什么？</strong> 为什么这 32 条长度不同、进度不同、有的刚进来有的已经写了 180 个 token 的请求，能被同一个 <code>step()</code> 一起往前推一格？显存不够的时候，它凭什么知道该踢谁？</p>
+<p>把 <code>LLM</code> 当成点餐前台，那 <code>LLMEngine</code> 就是<strong>餐厅经理</strong>：它不炒菜（不碰任何矩阵乘法），但它决定今晚接几桌、哪几桌先上、后厨有几口锅、食材仓还够不够下一轮。所有决策都收敛到 <code>step()</code> 这一个函数里。</p>
+<hr />
+<h2>一、开工之前：经理先清点家当</h2>
+<p><code>LLMEngine.__init__</code> 是一条很长的装配线，读起来像装修清单。它按顺序做这些事：</p>
+<ol>
+<li>拆四份配置：<code>model_config</code>、<code>cache_config</code>、<code>parallel_config</code>、<code>scheduler_config</code>；</li>
+<li>拿 tokenizer（注意：引擎自己持有 tokenizer，但 <code>add_request</code> 只收 token id）；</li>
+<li><code>_init_workers()</code> 起 GPU 进程（<code>deepinfer/engine/llm_engine.py:255</code>）；</li>
+<li><code>_run_workers(&quot;load_model&quot;, ...)</code> 把权重搬到卡上；</li>
+<li><code>_init_cache()</code> 摸清显存余量，决定能开多少个 KV block（<code>deepinfer/engine/llm_engine.py:262</code>）；</li>
+<li>造 <code>BlockManager</code>、<code>Scheduler</code>、<code>SequenceMetadataPool</code>；</li>
+<li>造一个 <code>DeferredRelease</code>，专门管&quot;什么时候才能把对象还回池子&quot;。</li>
+</ol>
+<p>第 5 步值得停一下。引擎不是拍脑袋决定 block 数量的，它先<strong>试跑一遍</strong>：</p>
+<pre><code class="language-python">self._run_workers(&quot;profile_num_available_blocks&quot;)
+num_gpu_blocks = self.cache_config.num_gpu_blocks
+if num_gpu_blocks &lt;= 0:
+    raise ValueError(&quot;No available memory for the cache blocks. ...&quot;)
+max_seq_len = int(self.cache_config.block_size * num_gpu_blocks * 0.8)
+</code></pre>
+<p><code>profile_run</code> 会拿 <code>max_num_seqs</code> 条假请求、总共 <code>max_num_batched_tokens</code> 个 token 真跑一次前向，量出峰值显存，再用剩余的显存反推能切成多少块 KV cache。多卡时所有 worker 各算一遍，取最小值——保证每张卡都放得下。</p>
+<p>这个数字是整个引擎的<strong>并发天花板</strong>。它一旦定死，后面所有的调度、抢占、<code>FINISHED_PREEMPTED</code>，都是在这个预算里做的取舍。<code>BlockManager</code> 会在 <a href="05_blockmanager.html">BlockManager</a> 里细讲，你现在只要记住：<strong>block 就是食材仓里的格子，一个格子装 <code>block_size</code> 个 token 的 KV。</strong></p>
+<hr />
+<h2>二、订单进来：<code>add_request</code> 的三道手续</h2>
+<p>前台（<a href="01_llm.html">LLM</a>）把字符串换成 token id 之后，调用 <code>engine.add_request(...)</code>。经理拿到订单做三件事。</p>
+<p><strong>第一件，补齐默认参数。</strong> 比如把 <code>sampling_params.eos_id</code> 填上引擎自己的 <code>eos_id</code>。这样下游采样器不用再回头问 tokenizer 要。</p>
+<p><strong>第二件，多模态预处理。</strong> 若模型带视觉能力，<code>multi_modal_processor.overwrite_prompt(...)</code> 会把占位 token 替换成真正展开的图像 token 序列。纯文本请求直接跳过。</p>
+<p><strong>第三件，校验 token 是否合法。</strong> 这一步很短但很关键：</p>
+<pre><code class="language-python">if prompt_token_ids.size == 0:
+    raise ValueError(&quot;prompt must not be empty&quot;)
+
+if min_token_id &lt; 0 or max_token_id &gt;= max_valid_token_id:
+    logger.info(f&quot;Drop request {request_id} from {user_id} due to invalid token ...&quot;)
+    return None
+</code></pre>
+<p>注意这里的处理方式有两种：空 prompt 直接 <code>raise</code>，因为那是调用方的 bug；而越界 token 只是 <code>logger.info</code> 然后 <code>return None</code>——因为线上流量里真会有脏数据，一条脏请求不该把整个引擎带崩。</p>
+<p>三道手续走完，引擎 <code>new</code> 一个 <a href="03_sequence.html">Sequence</a>，交给 <code>Scheduler</code> 的 waiting 队列。到这里为止，引擎<strong>没有做任何计算</strong>，只做了一次转换和一次校验。这是刻意的边界：<strong>引擎内部的世界里只有 token id，没有字符串。</strong></p>
+<hr />
+<h2>三、<code>step()</code>：一轮出餐</h2>
+<p>现在到正题。一次 <code>step()</code> 有五个角色参与，我们先把它们的关系画出来：</p>
+<pre class="mermaid">sequenceDiagram
+    participant L as LLM
+    participant E as LLMEngine
+    participant S as Scheduler
+    participant B as BlockManager
+    participant W as Worker
+    L->>E: add request with prompt token ids
+    E->>S: enqueue sequence into waiting queue
+    loop each step
+        E->>S: schedule next batch
+        S->>B: allocate KV blocks
+        B-->>S: block table
+        S-->>E: scheduled sequences
+        E->>W: execute model step
+        W-->>E: sampled tokens
+        E->>S: append tokens and finish check
+    end
+    E-->>L: request outputs
+</pre>
+<p>拆成四拍来看。</p>
+<p><strong>第一拍：调度。</strong> <code>scheduler.schedule()</code> 返回一个 <code>SchedulerOutputs</code>，里面装着这一步要跑哪些 seq、这一步是 prompt 步还是 decode 步、每个 seq 要读哪些 block、<code>num_batched_tokens</code> 是多少。这一步是纯 CPU 计算，不碰 GPU。细节在 <a href="04_scheduler.html">Scheduler</a>。</p>
+<p><strong>第二拍：打包。</strong> 引擎把 seq 列表转成 <code>SequenceMetadata</code>——这是给 GPU 侧看的轻量快照，只带 forward 需要的字段（token ids、block_table、seqlen_q/k、sampling 标量），不带整个 <code>Sequence</code> 对象的全部历史。为什么要多这一层？因为 <code>Sequence</code> 是长期存活的，而 <code>SequenceMetadata</code> 每步借一次、用完就还，走对象池。</p>
+<p><strong>第三拍：执行。</strong> 交给 driver worker 的 <code>execute_model_step</code>（<code>deepinfer/worker/worker.py:84</code>）。这个函数里写着清清楚楚的四拍循环，注释就贴在函数顶部：</p>
+<pre><code class="language-python"># 1. forward curr step
+# 2. post process prev step
+# 3. sample curr step
+# 4. post process curr step
+</code></pre>
+<p>第 2 步插在第 1 步和第 3 步之间，是 <strong>ZOS（zero-overhead scheduling）</strong> 的手笔：把上一步的采样结果后处理，挪到这一步的前向计算期间做，让 CPU 干活和 GPU 干活重叠。这条流水线的细节在 <a href="06_worker.html">Worker</a> 和 <a href="07_modelrunner.html">ModelRunner</a>。</p>
+<p><strong>第四拍：回写。</strong> 采样出的 token 追加回 <code>Sequence</code>，检查是否命中 <code>max_tokens</code> 或 EOS，命中就把状态改成 <code>FINISHED_*</code> 并释放 block。</p>
+<p>有个小细节值得初学者注意：<code>step()</code> 返回的不是 <code>RequestOutput</code> 对象数组，而是 <code>np.uint64</code> 的<strong>指针数组</strong>——对象本体还在引擎的 <code>request_output_pool</code> 里。所以 <a href="01_llm.html">LLM</a> 的 <code>_run_engine</code> 里必须写 <code>RequestOutput.clone(raw_output)</code> 才能安全持有。这不是故弄玄虚，是为了避免每步都做一次 Python 对象的分配和回收。</p>
+<hr />
+<h2>四、一条请求的一生：状态机</h2>
+<p>上面反复出现 <code>FINISHED_*</code>。它们定义在 C++ 侧：</p>
+<pre><code class="language-cpp">enum class SequenceStatus {
+    WAITING,
+    RUNNING,
+    SWAPPED,
+    FINISHED_STOPPED,
+    FINISHED_LENGTH_CAPPED,
+    ...
+};
+</code></pre>
+<p>（<code>csrc/engine/sequence.hpp:30</code>）</p>
+<p>关键设计在紧跟着的那一行：</p>
+<pre><code class="language-cpp">inline bool is_finished(SequenceStatus status) { return status &gt;= SequenceStatus::FINISHED_STOPPED; }
+</code></pre>
+<p>用<strong>枚举顺序</strong>做区间判断，而不是写一串 <code>||</code>。这样以后再加一个新的结束原因，只要把它排在 <code>FINISHED_STOPPED</code> 后面，所有&quot;是否结束&quot;的判断自动正确。很多引擎会漏掉某一个结束态导致请求永远不回收，这个小技巧就是在防这个 bug。</p>
+<p>常见的几种结局：</p>
+<table>
+<thead>
+<tr>
+<th>状态</th>
+<th>含义</th>
+<th>谁会触发</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>FINISHED_STOPPED</code></td>
+<td>采样到 EOS</td>
+<td>采样器</td>
+</tr>
+<tr>
+<td><code>FINISHED_LENGTH_CAPPED</code></td>
+<td>达到 <code>max_tokens</code></td>
+<td>调度器</td>
+</tr>
+<tr>
+<td><code>FINISHED_IGNORED</code></td>
+<td>prompt 太长，直接拒</td>
+<td>调度器 <code>_schedule_prefill</code></td>
+</tr>
+<tr>
+<td><code>FINISHED_PREEMPTED</code></td>
+<td>KV 不够，被踢出重算</td>
+<td>调度器</td>
+</tr>
+<tr>
+<td><code>FINISHED_ABORTED</code></td>
+<td>外部主动取消</td>
+<td><code>abort_sequence</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>FINISHED_PREEMPTED</code> 是最有意思的一个。它意味着&quot;这条请求没做完，但我不想给你显存了&quot;。引擎会把它扔回 waiting 队列，等以后重新 prefill。代价是<strong>已经算过的 KV 白算了</strong>，要重算；收益是<strong>高优先级/低占用的请求能继续跑</strong>。这是吞吐和公平性之间的一次硬碰硬的交易。</p>
+<hr />
+<h2>五、三种人格：NORMAL / PROMPT / COMPLETION</h2>
+<p><code>EngineType</code> 让 <code>LLMEngine</code> 有三种工作模式：</p>
+<ul>
+<li><code>NORMAL</code>：既做 prefill 也做 decode，离线评测就是这种；</li>
+<li><code>PROMPT</code>：只做 prefill，算完把 KV 传出去；</li>
+<li><code>COMPLETION</code>：只做 decode，从别人那里收 KV。</li>
+</ul>
+<p>后两种合起来就是 PD 分离（Prefill / Decode disaggregation）。</p>
+<p>有意思的是 <code>NORMAL</code> 模式下的调度决策。在数据并行（DP）组里，所有 rank 必须是同一种步型——要么全做 prefill，要么全做 decode，否则有的 rank 在算 prompt、有的在算 decode，通信对不上。于是 <code>_schedule()</code> 里有一场<strong>投票</strong>：</p>
+<pre><code class="language-cpp">bool is_any_point = (decode_step != 0) &amp;&amp; (decode_step % prefill_any_attempt_interval == 0);
+bool is_all_point = (decode_step % prefill_attempt_interval == 0);
+...
+do_prefill = (_dp_allreduce(want ? 1 : 0, c10d::ReduceOp::MIN) == 1);
+</code></pre>
+<p>（<code>csrc/engine/scheduler.hpp</code> 中的 <code>_schedule</code>，「行号待核」）</p>
+<p>两类投票点：ALL 点要求全员都有 prefill 活才做（防止一个人干活九个人陪跑），ANY 点只要有一个 rank 有活就集体做（防止某个孤立 rank 的 prompt 被饿死）。这个机制在两处 <code>_dp_allreduce</code> 之间还夹了第二轮回投——确认这轮真的排出了东西，否则退回 decode。不然就会出现&quot;running 队列满 + waiting 非空 → 空 prompt step → decode_step 归零 → 再投票 → 再空手&quot;的死循环。</p>
+<hr />
+<h2>六、<code>DeferredRelease</code>：为什么不能立刻还东西</h2>
+<p>回到第二拍提到的对象池。每步产出的 <code>SequenceMetadata</code> 和 <code>RequestOutput</code> 都是借来的，用完要还。但&quot;用完&quot;的时间点并不等于 <code>step()</code> 结束的时间点——调用方（上层 Python）还没读完。</p>
+<p>于是引擎做了一个 <code>DeferredRelease</code>：<code>step()</code> 里只做 <code>collect</code>（把要还的东西记下来），真正的 <code>release</code> 推迟到下一轮的 <code>pre_sampler_sync</code>，正好和 GPU 计算重叠。它还顺手处理了 block 的 <code>unpin</code>——克隆出来的 block 要等 clone kernel 跑完才能解引用，所以记一个 CUDA event，<code>synchronize()</code> 之后再还。</p>
+<p>不做这一步会怎样？轻则读到被下一个请求覆写的内存，重则整个 batch 的结果串味。这类 bug 在测试里几乎不出现，只在压测时偶发——是最难查的那一种。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>为什么调度器在 C++ 而引擎在 Python？</strong>
+<code>step()</code> 每几十微秒就要跑一次，调度里包含对 waiting/running 队列的遍历、block 分配、DP 投票。放在 Python 里，GIL 和解释器开销会直接吃掉几个点的吞吐。于是 <code>Scheduler</code>、<code>BlockManager</code> 这些&quot;每步都跑、逻辑纯粹、要加锁&quot;的部分被搬到 C++（<code>csrc/engine/scheduler.hpp</code>），而&quot;生命周期长、要跟 Python 生态打交道&quot;的部分（tokenizer、worker 管理、输出组装）留在 Python。代价是<strong>跨语言边界</strong>：<code>SchedulerOutputs</code> 的字段要手工在 pybind 里暴露，<code>clone_states</code> 这类 vector 甚至是&quot;借用存储&quot;——Python 侧必须在下一次 <code>schedule()</code> 之前消费完，否则被清空。这是个很脆的约定。</p>
+<p><strong>为什么 <code>add_request</code> 只收 token id？</strong>
+把 tokenize 挡在引擎外面，引擎就变成了一个纯粹的数字处理器：不依赖 transformers，不依赖具体 tokenizer 实现，可以独立测。代价是每个调用方（离线 <code>LLM</code>、未来的在线服务）都必须自己先 tokenize 一遍。</p>
+<p><strong>为什么是 iteration-level 而不是 request-level batching？</strong>
+按请求分批的话，一个 batch 里最长的请求决定了整批的完成时间，短请求全在陪跑。按步分批，每一步重新组 batch，短请求做完立刻退出，新请求立刻补位。代价是状态机变复杂、每个 seq 的进度都要单独跟踪、还要处理&quot;这一步到底是 prompt 还是 decode&quot;的步型问题。vLLM 之后几乎所有主流引擎都选了这个方向，因为它对吞吐的提升是数量级的。</p>
+<p><strong>代价与失效模式。</strong>
+KV 池耗尽时，引擎只能抢占——踢掉占用最多的请求，扔回 waiting。如果被踢的请求特别长，重算成本会很高，形成&quot;越长的请求越容易被踢、越容易被踢越算不完&quot;的饥饿。所以 <code>SchedulerConfig</code> 里有个 <code>stop_preempted_request</code> 开关：干脆不重算，直接以 <code>insufficient_system_resource</code> 结束掉。这是把&quot;公平&quot;换成了&quot;可预测的失败&quot;。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：<code>LLMEngine</code> 和 <code>Scheduler</code> 的职责边界在哪？</strong></p>
+<p>答：<code>LLMEngine</code> 是生命周期与资源的所有者——它持有 tokenizer、worker、<code>BlockManager</code>、对象池，负责把一个请求从&quot;进来&quot;管到&quot;出去&quot;。<code>Scheduler</code> 是纯粹的策略执行者，它只回答&quot;这一步跑哪些 seq&quot;，不持有任何跨步状态的所有权（seq 对象是共享指针）。这样拆分的好处是调度策略可以独立替换、独立测试；代价是两者的接口 <code>SchedulerOutputs</code> 变成了一份很重的契约，字段一改两边都要动。
+<em>常见误区</em>：以为调度器负责分配显存。实际上分配是 <code>BlockManager</code> 做的，调度器只是调用 <code>can_allocate_nolock</code> 做决策。</p>
+<p><strong>Q2：为什么需要 iteration-level scheduling？</strong></p>
+<p>答：因为请求长度方差极大。按请求分批时，一个 batch 的实际耗时由最长的请求决定，GPU 在短请求结束后就空转。按步分批后，每步重新组 batch，短请求退出、新请求补位，GPU 利用率显著提高。代价是每步都要重新做一次调度决策（CPU 开销），且在 DP 场景下还要保证组内步型一致。
+<em>常见误区</em>：说&quot;按步调度就没有 padding 浪费了&quot;。实际上 decode 阶段仍然要做 CUDA graph 的 batch padding，浪费只是从&quot;尾部空转&quot;变成了&quot;pad 行&quot;。</p>
+<p><strong>Q3：请求被抢占（preempted）之后会发生什么？</strong></p>
+<p>答：状态被置为 <code>FINISHED_PREEMPTED</code>，引擎把它从 running 队列取出、释放 block、重新塞回 waiting 队列，下一轮重新走 prefill。已经算过的 KV 全部丢弃，要重算——所以抢占是有实际成本的，尤其是长 prompt。如果配置了 <code>stop_preempted_request</code>，则不再重算，直接以失败结束，把不确定性换成了确定性。
+<em>常见误区</em>：以为抢占是&quot;把 KV 换到 CPU&quot;。那是 swap，是另一条路径；这里的默认行为是 recompute。</p>
+<p><strong>Q4：<code>DeferredRelease</code> 解决什么问题？不用会怎样？</strong></p>
+<p>答：解决&quot;对象池回收时机&quot;和&quot;调用方读取时机&quot;不一致的问题。<code>step()</code> 返回的是池子里对象的指针，上层还没读完。如果当场归还，下一轮的对象分配可能复用同一块内存，上层读到的是别人的数据。<code>DeferredRelease</code> 把归还推迟到下一轮 <code>pre_sampler_sync</code>，顺便和 GPU 计算 overlap，还顺带处理了 block unpin 依赖的 CUDA event 同步。
+<em>常见误区</em>：以为它是为了性能。性能是顺带的，首要目的是正确性。</p>
+<p><strong>Q5：PD 分离下，为什么 DP 组内要投票决定步型？</strong></p>
+<p>答：因为 DP 组内每一步都要走集合通信。如果 rank 0 在算 prefill、rank 1 在算 decode，两者的 tensor 形状和通信时机都对不上，allreduce 会挂死。所以必须全组统一步型。ALL 点要求全员有活才做，避免陪跑；ANY 点给孤立 rank 兜底，防止它的 prompt 饿死。投票之后还要再投一次，确认这轮真的排出了东西——否则空 prompt 会把 <code>decode_step</code> 清零，形成死循环。
+<em>常见误区</em>：以为投票只是性能优化。它首先是正确性约束。</p>
+<hr />
+<p>一条请求进来、被调度、被前向、被采样、被判断是否结束、被释放——整条路径上，每一拍都在操作同一个对象：那个装着 token ids、block_table 和状态的 <code>Sequence</code>。</p>
+<p>它是引擎内部唯一贯穿始终的实体，也是下一章的主角。你可能会好奇：为什么它要同时存原始 token 和 compressed token？为什么 <code>block_table</code> 要预留容量？为什么一个 <code>Sequence</code> 可以被 fork 成两个分支？</p>
+<p>这些问题的答案，藏在 <a href="03_sequence.html">Sequence</a> 里。</p>
+<nav class="bottom"><span><a href="01_llm.html">← LLM</a></span><span><a href="03_sequence.html">Sequence →</a></span></nav>
+</body>
+</html>

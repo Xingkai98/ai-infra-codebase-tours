@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — Ollama</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：22 个（server/model_caches.go, server/model_show_cache.go, server/model_show_cache_test.go, mlxrunner/cache/kvcache.go, mlxrunner/cache/rotating_attention_test.go, mlxrunner/model/quant.go, mlxrunner/tokenizer/tokenizer_reference_model_test.go, mlxrunner/model/dflash/cache_test.go…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<h2>先给结论：这条流水线不是“推理”，是“模型打包”</h2>
+<p>对用户来说，这份源码里能完整闭合的端到端流程是 <code>create.Create</code>：把本地 safetensors 模型目录，变成 Ollama 能按名字引用的 manifest + blob 包。它对应类似 <code>ollama create</code> 的导入动作，不会产出文本答案；最终产品是“可运行的模型包”。</p>
+<p>因此下表的 <strong>THE NEURAL NET 是 0 行</strong>：<code>mlxrunner/model/...</code>、<code>cache.KVCache</code>、attention 等是模型运行时的神经网络零件；它们不在这条导入数据流里。训练好的权重是旁边的 checkpoint：被读取、分类、可能量化/重打包、写进 blob，但“前向计算”不是这里的一个 stage。</p>
+<p>形状不一定都是张量，所以部分行用“文件/库存对象”表示。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>输入装载 <code>ReadInventory</code></td>
+<td><code>modelDir（config.json + *.safetensors 原始字节） → Inventory</code></td>
+<td>GLUE</td>
+<td>先把整个模型目录点成库存清单，而不是边读边写；这样后面能在写任何 blob 前完成验证和规划。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>架构预处理 <code>prepare*Inventory</code> / <code>inferSafetensorsConfig</code></td>
+<td><code>Inventory → Inventory' + model.ConfigV2</code></td>
+<td>GLUE</td>
+<td>为特殊架构写显式 prepare hook（如 Phonon、LFM3Speech、Clef、Qwen3_5 的 D3/Pplx、Inkling2），而不是硬塞进一个通用解析器。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>验证与分类 <code>validate*</code> / <code>Classify</code></td>
+<td><code>Inventory' + PipelineOptions → Classification{Kind, Quantize} + TensorImportTransform</code></td>
+<td>GLUE</td>
+<td>先判断来源是 float、block-FP8 还是 prequantized，再决定量化策略；能保留的源量化不无脑反量化重做。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>规划与打包 <code>Plan</code> / <code>planPrequantized</code></td>
+<td><code>Inventory' + Classification + policy → []BlobSpec</code></td>
+<td>GLUE</td>
+<td>把 weight 和它的 scale/bias/global_scale 融合成一个 blob（<code>prequantPatterns</code>），companion 不单独当模型层发布。</td>
+</tr>
+<tr>
+<td>5</td>
+<td>写权重 blob <code>WriteBlobs</code></td>
+<td><code>[]BlobSpec + modelDir → []LayerInfo</code></td>
+<td>GLUE</td>
+<td>用内容寻址的 <code>store.WriteBlob</code> 写大块二进制；层信息只记 digest/name/size，让大文件可缓存、可去重。</td>
+</tr>
+<tr>
+<td>6</td>
+<td>导入 config/tokenizer 旁文件 <code>importConfigBlobs</code></td>
+<td><code>*.json（除 model.safetensors.index.json） → []LayerInfo + configLayer</code></td>
+<td>GLUE</td>
+<td>所有配置（含 <code>tokenizer.json</code>）都作为 <code>application/vnd.ollama.image.json</code> blob 保存，而不是内联进 manifest。</td>
+</tr>
+<tr>
+<td>7</td>
+<td>发布 manifest <code>writeManifest</code></td>
+<td><code>ManifestInfo{ModelConfig, ConfigLayer, Layers, Class} → manifest</code></td>
+<td>GLUE</td>
+<td>manifest 最后写，作为“发布点”；它用 digest 引用 blob，并带 runner/format/capabilities/requires。</td>
+</tr>
+</tbody>
+</table>
+<p>可选支线：<code>opts.DraftDir != &quot;&quot;</code> 时，<code>createDraftLayers</code> 会把 draft 模型按同一套导入逻辑再走一遍，层名/路径加 <code>draft/</code> 前缀，最后一起进 manifest。它不是主模型输入必经阶段，所以不占主表行。</p>
+<h2>这条流水线没有的阶段</h2>
+<ul>
+<li><strong>没有 Encoder / Decoder 前向</strong>：不跑 <code>selfAttention</code>、MoE、<code>unembed</code> 这些运行时模型层。</li>
+<li><strong>没有文本 tokenizer 的 prompt → token ids</strong>：只把 <code>tokenizer.json</code> 当 JSON 字节导入，不调用 tokenizer。</li>
+<li><strong>没有 label map</strong>：没有分类标签映射。</li>
+<li><strong>没有 decoding strategy</strong>：没有 greedy / beam search / sampling。<code>dflash</code> 的 draft、KV cache、rollback 是推测解码运行时，没接在这条导入流里。</li>
+</ul>
+<p>相邻但不同的流程是 <code>compatmigrate</code>：它从已有 manifest 加载 GGUF，再写转换后的 manifest；那是另一条数据搬运线。这里选 <code>create.Create</code>，因为它是源码里最完整、从原始 safetensors 字节开始、到最终 manifest 结束的入口。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p>从片段看，这是 Ollama 的“模型导入 + MLX 推理”链路，不是单一模型脚本；下面按槽位给卡。未成卡的是完整用户文本预处理和最终采样器（beam search / top-p / temperature），片段里只看到 tokenizer 合同测试和投机解码回滚测试。</p>
+<p><strong>Card 1（input loading）：<code>create/pipeline.go</code> 的 <code>Create</code> 用 <code>ReadInventory</code> → <code>Classify</code> → <code>Plan</code> → <code>WriteBlobs</code> 串起导入，并在写 blob 前拒绝不支持架构。</strong>
+用户交给系统的是一个包含 <code>config.json</code> 和 <code>model.safetensors</code> 的目录（以及可选 draft 目录）；入口先把张量名、dtype、shape 读成 <code>Inventory</code>，再按架构分流，最后写成 <code>Manifest.Layers</code>。它接受 Qwen3_5、Phonon、LFM3、Clef、Inkling2 等分支，但用 <code>validateMLXSource</code> 和 <code>validateRequires</code> 在写盘前拒绝不支持的架构和非法 semver；<code>TestCreatePipelineRejectsUnsupportedArchitectureBeforeWriting</code> 证明失败时不会写 blob 或发布 manifest。配置导入明确跳过 <code>model.safetensors.index.json</code>，只把其余 <code>.json</code> 写成 <code>application/vnd.ollama.image.json</code> blob。关键常量包括 <code>phononMinOllamaVersion</code> 和 <code>mediaTypeImageJSON</code>；指针见 <code>create/pipeline.go:36</code>（<code>Create</code>）、<code>:42</code>（<code>ReadInventory</code>）、<code>:81</code>（<code>validateRequires</code>）、<code>:90</code>（<code>validateMLXSource</code>）。输入形状不是固定图像张量，而是“张量名 + shape + dtype”的清单；输出是 manifest 层列表。</p>
+<p><strong>Card 2（preprocessing / 权重预处理）：<code>create/prequant.go</code> 用 <code>prequantPatterns</code> 表把 NVFP4/MXFP8 的权重、scale、global scale 融合成 loader 可读的 <code>&lt;base&gt;.weight</code> 三元组，默认 group 16/32。</strong>
+这里预处理的不是用户文本，而是训练好的 checkpoint 张量；用户上传的压缩权重会被重新解释、打包和命名，之后运行时才能按统一格式加载。压缩张量的 U8 权重每 4 个字节重排成一个 U32 word，所以 <code>[rows, cols]</code> 变成 <code>[rows, cols/4]</code>；FP8 scale 可重标为 U8，global scale 可做倒数变换。<code>compressed-tensors-nvfp4</code> 用 <code>.weight_packed</code> + <code>.weight_scale</code> + <code>.weight_global_scale</code>，<code>modelopt-mxfp8</code> 用 <code>.weight</code> + <code>.weight_scale</code>，<code>mlx</code> 用 <code>.weight</code> + <code>.scales</code>，三种 producer 靠表驱动而不是各写一套逻辑。硬编码常量包括 NVFP4 的 <code>group_size=16</code>、MXFP8 的 <code>group_size=32</code>、<code>TransformRepackFP4</code>/<code>TransformRelabelU8</code>；指针见 <code>create/prequant.go:46</code>（<code>prequantPatterns</code>）、<code>:127</code>（<code>planPrequantized</code>）、<code>:260</code>（<code>matchPrequant</code>）。这个阶段把“别人家的量化文件”变成 Ollama loader 能读的 blob 规格，不改变模型数学。</p>
+<p><strong>Card 3（encoder）：<code>mlxrunner/model/inkling2/attention.go</code> 的 <code>attend</code> 把 q/k/v 投影、相对位置偏置、sink、gate 和滑动窗口合成上下文，测试常量是 24 个 query head / 8 个 KV head、head width 128、距离表 1024。</strong>
+用户输入的一串 token hidden state 在这里被压成“每个 token 看哪些历史 token”的上下文向量；<code>selfAttention.attend</code> 先做 <code>project</code>，再算 <code>q</code>、<code>k</code>、<code>v</code>、相对位置表 <code>table</code> 和 sink，最后用 <code>RelativeAttentionInputs</code> 或 <code>relativeSDPA</code> 输出。输入大致是 <code>(rows, tokens, width)</code> 的投影结果和 <code>(rows, tokens, kvWidth)</code> 的 K/V，输出回到 <code>(rows, tokens, heads*headDim)</code>；<code>qwen4_exp/linear_attention.go</code> 的另一条路是 Gated DeltaNet 线性注意力，输入 <code>[B,L,H]</code>，输出 <code>[B,L,valueDim]</code>。权重依赖的硬常量包括 <code>headDim</code>、<code>heads</code>、<code>kvHeads</code>、<code>window</code>、<code>qkClip</code>、<code>relativeClip</code>、<code>rmsEpsilon</code>、<code>logFloor</code>、<code>logAlpha</code>，以及 <code>shortTargetRows</code> 这个短块融合阈值；测试文件把关键值钉在 <code>gateTestHeads=24</code>、<code>gateTestKVHeads=8</code>、<code>gateTestWidth=128</code>、<code>distances=1024</code>。指针见 <code>mlxrunner/model/inkling2/attention.go:42</code>（<code>attend</code>）、<code>:113</code>（<code>gatedShortAttention</code>）、<code>mlxrunner/model/qwen4_exp/linear_attention.go</code> 的 <code>Forward</code>，以及 <code>mlxrunner/model/inkling2/attention_gate_test.go:17</code> 的常量。注意这里既有全局注意力也有 1024 窗口的局部注意力，改窗口会直接改变模型看到的历史长度。</p>
+<p><strong>Card 4（decoder/head）：<code>mlxrunner/model/inkling2/weights.go</code> 把 <code>unembed.weight</code> 当输出头，<code>laya</code> 的 <code>Unembed</code> 把 hidden 变成 4 个决策分数；自回归的“上一轮输出”则靠 <code>mlxrunner/cache/kvcache.go</code> 的 <code>step=256</code> KV 缓存续上。</strong>
+用户看到的下一个 token 或分类分数来自这一层：模型先把 hidden state 映射到词表 logits（或决策头分数），再把新 token 写回上下文；<code>inkling2/weights.go</code> 读 <code>textPrefix+&quot;unembed.weight&quot;</code>，形状是 <code>(VocabSize, HiddenSize)</code>，并可按 <code>UnpaddedVocab</code> 切掉 padding 词表。<code>laya/attention_test.go</code> 的 <code>m.Unembed(hidden).Reshape(-1)</code> 展示决策头：输入 <code>(B,T,H)</code> 的 hidden，输出每行 4 个分数；<code>draft_quant_test.go</code> 里还把 <code>LogitCap</code> 设为 30，说明输出分数会被截断。自回归解码时，上一轮 K/V 存在 <code>KVCache</code>，<code>NewKVCache</code> 的 <code>step: 256</code> 决定按 256 个位置扩容，读出的历史形状是 <code>[B,H,offset,D]</code>；<code>PrepareSnapshots/TakeSnapshots/Restore</code> 让投机解码能回滚。指针见 <code>mlxrunner/model/inkling2/weights.go:13</code>（<code>LoadWeights</code>）、<code>:17</code>（<code>unembed.weight</code>）、<code>:25</code>（<code>UnpaddedVocab</code> 切片）、<code>mlxrunner/cache/kvcache.go:37</code>（<code>step: 256</code>）、<code>:48</code>（<code>appendKV</code>）。完整采样器不在片段里，所以这里只到“输出头 + KV 缓存”为止。</p>
+<p><strong>Card 5（tokenizer / label map）：<code>mlxrunner/tokenizer/tokenizer_reference_model_test.go</code> 从 manifest 的 <code>tokenizer.json</code> 层按 sha256 校验并缓存词表，下载超时 2 分钟、manifest 上限 16 MiB。</strong>
+这一层是“字节 ↔ token id”的字典合同；用户文本先按 <code>tokenizer.json</code> 切成 token id 序列，模型输出 id 后再反查成文本。片段没有展示 encode/decode 实现，只展示了这些 tokenizer 资产如何定位：测试从 <code>m.ConfigLayer(&quot;tokenizer.json&quot;)</code> 找到层，按 <code>layer.Size</code> 和 <code>sha256</code> 校验，再缓存到 <code>.cache/tokenizers</code>，避免每次重新下载。输入是 UTF-8 字节串，输出是 int32 token id 序列；词表大小由 JSON 和模型 config 决定，不是固定张量形状。硬编码常量包括环境开关 <code>FETCH_TOKENIZERS</code>/<code>VERIFY_TOKENIZERS</code>、<code>2*time.Minute</code> 超时、<code>16 &lt;&lt; 20</code> 的 manifest 上限，以及层名 <code>&quot;tokenizer.json&quot;</code>；指针见 <code>tokenizer_reference_model_test.go:25</code>（<code>loadTokenizerReference</code>）、<code>:61</code>（<code>ConfigLayer</code>）、<code>:117</code>（<code>maxManifestSize</code>）。所以这张卡标记为“有词汇表合同和缓存校验，生产 tokenizer 实现未在片段中展开”。</p>
+<p><strong>Card 6（checkpoints）：<code>mlxrunner/model/quant.go</code> 与 <code>inkling2/weights.go</code> 把 manifest/blob 里的 GGUF/safetensors 变成有形状校验的 <code>*mlx.Array</code>，header 最大 100 MiB，Qwen4 RMSNorm 读入后要 +1。</strong>
+用户下载的模型不是一堆散文件，而是 manifest 指向的 blob；这一层从 <code>manifest.BlobsPath(layer.Digest)</code> 打开 GGUF 或 safetensors，读 <code>config.json</code>、projector、tokenizer 等层，再把张量名映射成运行时权重。<code>readBlobTensorQuantInfo</code> 先读小端 header，拒绝超过 <code>100*1024*1024</code> 的 header，并解析 <code>quant_type</code>/<code>group_size</code>；<code>inkling2</code> 的 <code>weightReader.tensor</code> 会逐个校验名字和 shape，例如 <code>model.llm.embed.weight</code> 必须是 <code>(VocabSize, HiddenSize)</code>。<code>qwen4_exp/weights.go</code> 的 <code>loadNorm</code> 把零中心 RMSNorm 权重 <code>AddScalar(weight, 1)</code>，这是训练时约定，忘了 +1 会静默改变激活尺度。硬常量/前缀包括 <code>textPrefix = &quot;model.llm.&quot;</code>、NVFP4 <code>group_size=16</code>、MXFP8 <code>group_size=32</code>、<code>UnpaddedVocab</code> 切片和 <code>fp32Output</code> 分支；指针见 <code>compatmigrate/source_model.go:15</code>（<code>loadSourceModelFromManifest</code>）、<code>mlxrunner/model/quant.go:23</code>（<code>readBlobTensorQuantInfo</code>）、<code>:34</code>（100 MiB 限制）、<code>mlxrunner/model/inkling2/weights.go:13</code>、<code>mlxrunner/model/qwen4_exp/weights.go:28</code>（<code>loadNorm</code>）。这也是模型迁移/兼容层所在：<code>compatmigrate</code> 会把源 manifest 的 GGUF 重写成新的 config 和 manifest。</p>
+<p><strong>Card 7（decoding strategy / 可靠性层）：<code>mlxrunner/model/dflash/cache_test.go</code> 的投机解码一次写 2/5/8 行草稿、窗口 8，拒绝时用 <code>Restore(snapshot, offset)</code> 回滚，保证废提案不污染上下文。</strong>
+用户看到的是“模型一次猜多个 token，再逐段验证”；系统先把 proposal 行写进 KV cache，用 <code>PrepareSnapshots</code> 记下 accepted offset，验证失败就 <code>Restore</code> 回滚，成功才保留。测试 <code>TestRepeatedBlockRollback</code> 用 <code>width=2/5/8</code>、<code>window=8</code>、<code>initial=1/7/8/9/17</code> 覆盖每个接受位置，并用标量可见性 oracle 检查输出和 cache 偏移；<code>TestNoncausalWindowAndRollback</code> 还检查 proposal 行不能被错误因果 mask。输入形状是 <code>proposals [1,width,2]</code> 和 context <code>[1,1,n,2]</code>，输出是 attention 值并伴随 cache offset；<code>kvcache.go</code> 的 <code>PrepareSnapshots/TakeSnapshots/Restore</code> 是回滚边界。硬常量包括窗口 <code>8</code>、块宽 <code>2/5/8</code>、KV 扩容 <code>step: 256</code>，以及测试里的 <code>math.Max(1e-3, ...)</code> 容差；指针见 <code>dflash/cache_test.go:18</code>（<code>TestNoncausalWindowAndRollback</code>）、<code>:63</code>（<code>TestRepeatedBlockRollback</code>）、<code>mlxrunner/cache/kvcache.go:37</code>、<code>:190</code>（<code>Restore</code>）。这不是 beam search，也不是最终 top-k/top-p 采样器；片段没有温度、阈值或 fallback 的实现，所以只把“投机解码回滚”算作可靠性层。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>代表输入：一个 <strong>safetensors 模型导入任务</strong>。具体取测试里的 <code>model.safetensors</code>，其中含 <code>model.embed_tokens.weight</code>（BF16，<code>[8,8]</code>）和 <code>model.norm.weight</code>（BF16，<code>[8]</code>）。这个代码切片里也有推理缓存、KV cache 和模型 show 缓存，但模型导入是这里能完整从原始字节追到最终 manifest 的端到端路径；它不是音频/图像，而是 Ollama 常见的模型文件输入。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Step</th>
+<th>阶段（anatomy）</th>
+<th>What runs</th>
+<th>Where</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>读模型目录</td>
+<td>input</td>
+<td><code>ReadInventory(modelDir)</code> 把 <code>model.safetensors</code> 和 <code>config.json</code> 的原始字节读成库存：<code>Inventory.RawConfig []byte</code>，以及 <code>map[string]SourceTensor</code>；示例 tensor 记录为 <code>model.embed_tokens.weight</code>，<code>BF16 [8,8]</code>。</td>
+<td><code>create/pipeline.go:41</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>解析模型配置</td>
+<td>preprocess</td>
+<td><code>inferSafetensorsConfig(...)</code> 从 <code>config.json</code> 的 <code>{\&quot;architectures\&quot;:[\&quot;TestModel\&quot;],\&quot;dtype\&quot;:\&quot;bfloat16\&quot;}</code> 生成 <code>model.ConfigV2</code>，记录模型格式、能力和文件类型。</td>
+<td><code>create/pipeline.go:75</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>判断来源类型</td>
+<td>preprocess</td>
+<td><code>Classify(inv, opts.Quantize)</code> 把大库存压成小枚举 <code>Classification{Kind: SourceFloat, Quantize: \&quot;\&quot;}</code>，决定后面是量化还是直接拷贝。</td>
+<td><code>create/pipeline.go:101</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>建张量变换策略</td>
+<td>preprocess</td>
+<td><code>newTensorImportTransform(inv)</code> 根据架构和量化选项生成 <code>policy</code>，规定每个 tensor 是原样写、重打包还是量化。</td>
+<td><code>create/pipeline.go:120</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>规划输出 blob</td>
+<td>preprocess</td>
+<td><code>Plan(inv, class, policy)</code> 把 tensor 清单变成 <code>[]BlobSpec</code>；示例里两个权重 tensor 变成两个权重 blob 计划，每个计划带输出名、形状和源 tensor。</td>
+<td><code>create/pipeline.go:131</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>写权重 blob</td>
+<td>checkpoints</td>
+<td><code>WriteBlobs(ctx, specs, modelDir, store)</code> 按计划读取原始权重字节并写入 blob store，返回 <code>[]LayerInfo</code>；<code>model.embed_tokens.weight</code> 变成带 digest 的 <code>BF16 [8,8]</code> blob，<code>model.norm.weight</code> 变成 <code>BF16 [8]</code> blob。</td>
+<td><code>create/pipeline.go:145</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>导入配置文件</td>
+<td>tokenizer/label map</td>
+<td><code>importConfigBlobs(...)</code> 把 <code>config.json</code> 等 JSON 文件写成 layer；<code>config.json</code> 的 JSON 字节变成名为 <code>config.json</code> 的 <code>LayerInfo</code>，并单独返回 <code>configLayer</code>。</td>
+<td><code>create/pipeline.go:151</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>写 manifest</td>
+<td>checkpoints</td>
+<td><code>writeManifest(ctx, modelName, ManifestInfo{...})</code> 把 <code>model.ConfigV2</code>、<code>configLayer</code> 和 <code>layers</code> 组装成最终 manifest；测试里调用者拿到 3 个 layer（2 个权重 + <code>config.json</code>），<code>ModelFormat=safetensors</code>、<code>FileType=BF16</code>，最后状态是 <code>successfully imported ...</code>。</td>
+<td><code>create/pipeline.go:169</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 显示 ML 导入管道把“大块二进制数据”和“轻量控制信息”分开：原始权重只在 <code>WriteBlobs</code> 时流向内容寻址的 blob store，前面的步骤只传 <code>Inventory</code>、<code>Classification</code>、<code>policy</code> 和 <code>BlobSpec</code> 这类小描述。最终 manifest 是调用方和运行时之间的契约，后续只需要 digest 和 layer 元数据就能找到权重与配置。数据形状也从文件字节 <code>[]byte</code> 收缩成 tensor 描述、blob 计划，再展开成可寻址的 checkpoint 层，每一跳都有明确边界，便于缓存、重试和增量写入。</p>
+
+</body>
+</html>

@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异步队列、后台任务与事件 — LMDeploy</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>异步队列、后台任务与事件 — LMDeploy</h1>
+<blockquote>
+<p>Lens：<code>ch11-queues-jobs-events</code> · 模型 <code>deepseek-flash</code> · 2026-11-29
+选读文件：20 个（lmdeploy/pytorch/engine/executor/base_worker.py, lmdeploy/pytorch/engine/mp_engine/base_worker.py, lmdeploy/pytorch/engine/mp_engine/zmq_engine.py, lmdeploy/pytorch/engine/mp_engine/zmq_rpc.py, lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py, lmdeploy/pytorch/kv_connector/mooncake/store/worker.py, lmdeploy/pytorch/kv_connector/mooncake/store/worker_threads.py, lmdeploy/pytorch/paging/prefill_scheduler.py…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the async architecture</h2>
+<h2>1. 架构选择</h2>
+<p><strong>按进程和背压边界分层。</strong> 这个代码库没有统一的 Redis/Celery 任务队列；它把异步工作拆在几种边界上：API 进程用 <code>asyncio</code> 和 SSE 流式响应，PyTorch engine 可以放进独立 spawn 子进程并通过 ZMQ RPC 通信，KV cache 搬运再下沉到 Mooncake 的 daemon 线程和 <code>queue.Queue</code>，C++ 侧则用带 <code>std::condition_variable</code> 的请求队列。最不寻常的是“没有一张全局任务表”，每一层靠自己的队列、future、lease 或进程 sentinel 做背压和停机，所以读代码时要先认清当前工作在哪个进程、哪个事件循环里。</p>
+<h2>2. 五条异步泳道</h2>
+<p><strong>后台任务 — Mooncake KV 收发线程。</strong> 用户拿到 token 不必等 KV cache（键值缓存，模型推理时保存的注意力缓存）写入远端；调度器决定保存或加载时，把请求交给后台线程。触发点是把 <code>MooncakeStoreSaveRequest</code> 或 load 请求交给 <code>KVCacheStoreSendingThread</code> / <code>KVCacheStoreRecvingThread</code>，工作方向是“模型进程 -&gt; 线程队列 -&gt; 远端 Store”。具体约定是 <code>add_request()</code> 入队、<code>completion_callback</code> 回写 <code>_mark_save_finished()</code> / <code>_mark_load_finished()</code>，调度器再用 <code>_inflight_saves</code>、<code>_inflight_loads</code> 和 lease 判断哪些 block 还不能复用。教科书做法是直接在 forward 里同步 <code>store.put/get</code>，但网络或对象存储一慢就会拖住整个模型循环。所以团队把慢 I/O 移到 daemon 线程（随主进程退出的后台线程），用后台完成通知换吞吐，代价是状态从“函数返回值”变成“稍后回写的完成标记”。文件：<code>lmdeploy/pytorch/kv_connector/mooncake/store/worker_threads.py</code>、<code>lmdeploy/pytorch/kv_connector/mooncake/store/worker.py</code>、<code>lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py</code>。</p>
+<p>与上一条由调度器一次性派发的 KV 搬运不同，这一条由每个模型 step 的 tick 驱动，属于“定时代替项”，因为代码里没有 cron。<strong>定时代替项（无 cron）— 每 step 的 paging/prefill 调度。</strong> 用户不会直接看到 cron，但请求排队、长上下文分片和远端 KV load 是否进入 batch 都由它决定。每轮 forward 前，<code>Scheduler.tick()</code> 推进一次调度时钟，<code>_PrefillScheduler</code> 重新排序 waiting 请求、决定长上下文是否分 chunk、以及是否允许远端 KV load 进入。触发不是墙钟时间，而是模型下一次要组 batch 的时刻；工具是 <code>_PrefillTurnPolicy</code>、<code>KVLoadCoordinator</code> 和 <code>Scheduler.tick()</code> 这套进程内调度器。教科书替代是 cron 或独立定时器周期扫描队列，但那和 LLM 的 token budget、显存块、长 prefill 分片对不上，容易产生空转或延迟抖动。团队选择按 step 需求驱动，让调度和实际 forward 同一个节奏，代价是调度逻辑必须自己维护等待、加载、保存的中间状态。文件：<code>lmdeploy/pytorch/paging/scheduler.py</code>、<code>lmdeploy/pytorch/paging/prefill_scheduler.py</code>。</p>
+<p>和进程内的 step 调度不同，这一条把调用方向翻到进程外，是“外发 webhook 替代项”，因为代码里没有 webhook。<strong>外发 webhook 替代项 — ZMQ 跨进程 RPC。</strong> API 侧不直接碰 GPU，而是通过 <code>ZMQMPEngine</code> 把调用发给独立的 <code>mp_engine_proc</code> 子进程，这样 GPU 侧的长任务或崩溃不会直接把 API 进程拖死。触发点是 <code>_collective_rpc_async()</code> 或 <code>_collective_rpc_streaming_async()</code>，底层用 <code>AsyncRPCClient</code> 连到子进程里的 <code>AsyncRPCServer</code>，消息走 <code>zmq.ROUTER</code>，流式结果走 <code>StreamMailbox</code> 合并。教科书替代是 REST/HTTP webhook 或直接在 API 进程内调用 engine，但 HTTP 对高频小消息和流式 token 太重，直接调用又会让 GPU 崩溃或长任务拖死 API 进程。团队选 ZMQ（ZeroMQ，一个异步消息/套接字库）是因为它能做多路复用、流式回包和进程存活检测，<code>RPCServerDeadError</code> 会在子进程死掉时快速失败。文件：<code>lmdeploy/pytorch/engine/mp_engine/zmq_engine.py</code>、<code>lmdeploy/pytorch/engine/mp_engine/zmq_rpc.py</code>、<code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code>。</p>
+<p>与后台 RPC 的请求/响应不同，这一条从服务器向客户端持续推送，属于真正的实时连接。<strong>实时连接 — SSE 流式响应。</strong> 用户看到的是 token 一个个冒出来，而不是等整段生成完；API 进程返回 <code>StreamingResponse</code>，用 async generator 逐个 token 拼成 SSE（Server-Sent Events，服务器单向事件流）。触发点是 <code>stream_messages_response()</code> 或 <code>stream_response()</code> 开始迭代解析后的 engine 输出，<code>_format_sse()</code> / <code>_sse()</code> 负责把每个 delta 包成 <code>event:</code> + <code>data:</code> 帧。教科书替代是 WebSocket 或轮询；WebSocket 对单向 token 流更重，轮询又浪费请求，所以团队用 HTTP SSE，并让 <code>ManagedStreamingResponse</code> 的 <code>cleanup_callbacks</code> 在客户端断开时只执行一次清理。<code>ProxyStreamingResponse</code> 还专门处理“第一个 chunk 就报错”的情况，避免已经发出 200 后无法改状态码。文件：<code>lmdeploy/serve/anthropic/streaming.py</code>、<code>lmdeploy/serve/openai/responses/streaming.py</code>、<code>lmdeploy/serve/utils/streaming_response.py</code>、<code>lmdeploy/serve/proxy/streaming_response.py</code>。</p>
+<p>和前面所有显式派发不同，这一条不是把工作交给队列，而是在请求路径上顺手记录事件，属于“副作用级联”的轻量替代。<strong>副作用级联 — 请求内事件与追踪，不是全局事件总线。</strong> 用户不一定感知，但排障时能看到请求在 KV lookup、流式帧等节点发生了什么；调度器在 KV lookup 开始时会 <code>request.record_event(EventType.KV_LOOKUP_STARTED)</code>，把 <code>EngineEvent</code> 挂到该请求的 <code>engine_events</code> 上。流式层用 <code>trace_frame()</code> 包住每个 SSE 帧，<code>AsyncEngine</code> 里还接了 <code>metrics_processor</code> 和 <code>RequestStats</code> / <code>IterationStats</code> 这类统计。触发点是请求生命周期本身：谁处理这个请求，谁就顺手把事件写进请求本地的列表或 trace，而不是 publish 到一个全局 bus。教科书替代是进程内 pub/sub（发布/订阅）事件总线，让多个监听者各自订阅；这里没有采用，因为推理链路更怕额外 dispatcher 和跨请求耦合，请求本地事件更容易保持顺序和隔离。代价是它更像 observability hook，而不是可扩展的业务事件系统；要加新的副作用，通常得改请求路径或 trace writer。文件：<code>lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py</code>、<code>lmdeploy/serve/anthropic/streaming.py</code>、<code>lmdeploy/serve/openai/responses/streaming.py</code>、<code>lmdeploy/serve/core/async_engine.py</code>。</p>
+<h2>3. 架构图</h2>
+<pre class="mermaid">flowchart LR
+  subgraph APP["LMDeploy 应用内异步层（API 进程 + MP Engine 子进程）"]
+    REQ["请求入口<br/>HTTP / AsyncEngine"]
+    BG["后台任务<br/>Mooncake KV 收发线程<br/>queue.Queue + daemon threads"]
+    SCH["定时代替项<br/>Paging/Scheduler tick<br/>每 step 调度"]
+    RPC["外发 webhook 替代项<br/>ZMQ 跨进程 RPC<br/>AsyncRPCClient ↔ AsyncRPCServer"]
+    RT["实时连接<br/>SSE 流式响应<br/>async generator"]
+    EVT["副作用级联<br/>Request trace / EngineEvent"]
+  end
+
+  STORE[("Mooncake Store<br/>分布式 KV")]
+  GPU["GPU / CUDA streams"]
+  CLIENT["客户端 / 浏览器"]
+
+  CLIENT -->|"HTTP 流式请求"| REQ
+  REQ --> RT
+  REQ --> RPC
+  REQ -.->|"记录事件"| EVT
+  RT -->|"逐 token SSE"| CLIENT
+  RT -.->|"trace_frame"| EVT
+  RPC <-->|"ZMQ ROUTER / async_stream_call"| SCH
+  RPC <-->|"ZMQ ROUTER / streaming"| BG
+  SCH -.->|"KV load/save 请求"| BG
+  BG <-->|"batch_is_exist / put / get"| STORE
+  SCH -->|"forward dispatch"| GPU
+  SCH -.->|"EngineEvent"| EVT
+</pre>
+<h2>2. Read each background job as a state machine</h2>
+<p>我按“状态数 + 失败路径”从低到高挑了 5 个真正有状态机的后台任务；<code>Queue&lt;T&gt;</code>、CUDA <code>Stream/Event</code>、<code>EngineInstancePool</code>、<code>AsyncEngine</code> 构造这些只是库默认或一次性 helper，不单独展开。</p>
+<p><strong>Job 1 — 流式 HTTP 响应结束后只清理一次。</strong><br />
+它保护的是服务端资源：客户端提前断开、fan-out 丢掉子响应、或 body 还没开始迭代时，也要把 engine session/生成器关掉，避免泄漏。代码在 <code>lmdeploy/serve/utils/streaming_response.py</code>，由 HTTP/ASGI 响应生命周期触发。<br />
+States: <code>active</code>（响应已返回，body 可能还没跑）→ <code>closing</code>（<code>_close_task</code> 第一次被创建）→ <code>closed</code>（body iterator 的 <code>aclose</code> 和 cleanup callbacks 都跑完）。<br />
+Failure mode: 每个 close/callback 单独 try/except；<code>CancelledError</code>/<code>GeneratorExit</code> 在清理内部被吞掉，其他异常只记日志，不阻断后续 callback；<code>asyncio.shield</code> 保证调用方被取消时清理任务不被二次打断。</p>
+<pre><code class="language-python">class ManagedStreamingResponse(StreamingResponse):
+    def __init__(self, content, *, cleanup_callbacks=(), **kwargs):
+        self._cleanup_callbacks = tuple(cleanup_callbacks)
+        self._close_task = None
+        super().__init__(content, **kwargs)
+
+    async def _close(self):
+        close_iterator = getattr(self.body_iterator, 'aclose', None)
+        if close_iterator is not None:
+            try:
+                await close_iterator()
+            except (asyncio.CancelledError, GeneratorExit):
+                pass
+            except Exception:
+                logger.exception('Close response body iterator failed.')
+
+        for callback in self._cleanup_callbacks:
+            try:
+                await callback()
+            except (asyncio.CancelledError, GeneratorExit):
+                pass
+            except Exception:
+                logger.exception('Streaming response cleanup callback failed.')
+
+    async def close(self):
+        if self._close_task is None:
+            self._close_task = asyncio.create_task(self._close())
+        await asyncio.shield(self._close_task)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.close()
+</code></pre>
+<p>这段代码把“关闭”做成一个幂等任务：<code>_close_task</code> 只建一次，<code>__call__</code> 的 <code>finally</code> 保证 ASGI 生命周期结束后一定走到 <code>close()</code>。</p>
+<p><strong>Job 2 — Anthropic 兼容的 SSE 流式输出。</strong><br />
+清理任务只关心“关没关”；下一个任务要把一条生成流拆成多个可切换的内容块，于是出现“当前块打开/关闭”的细状态。用户看到的是逐字/逐工具参数的流式回复；服务端把内部 token 流转成 <code>message_start</code>、<code>content_block_start</code>、<code>content_block_delta</code>、<code>content_block_stop</code>、<code>message_stop</code> 这些 SSE（Server-Sent Events，服务器推送事件）事件。代码在 <code>lmdeploy/serve/anthropic/streaming.py</code>，由 HTTP 流式请求触发。<br />
+States: <code>message_start</code> → <code>current_block</code>（<code>thinking</code> / <code>text</code> / <code>tool_use</code>）→ <code>content_block_stop</code> → 下一个 block → final <code>message_delta</code>/<code>message_stop</code>；<code>RequestError</code> 进入 <code>error</code> 分支。<br />
+Failure mode: <code>_results_or_error</code> 把 <code>RequestError</code> 变成可处理值；循环先 <code>_close_current_block</code> 发 <code>content_block_stop</code>（thinking 还补 <code>signature</code>），再发 <code>ErrorEvent</code> 并 return，客户端不会收到半开块。</p>
+<pre><code class="language-python">@dataclass
+class _StreamBlockState:
+    next_block_index: int = 0
+    current_block: dict[str, Any] | None = None
+    tool_blocks: dict[int, dict[str, Any]] = field(default_factory=dict)
+
+def _close_current_block(state: _StreamBlockState) -&gt; list[str]:
+    block = state.current_block
+    if block is None:
+        return []
+    events = []
+    if block['kind'] == 'thinking':
+        events.append(_format_sse(ContentBlockDeltaEvent(
+            index=block['block_index'],
+            delta=SignatureDelta(signature=LOCAL_THINKING_SIGNATURE))))
+    events.append(_format_sse(ContentBlockStopEvent(index=block['block_index'])))
+    state.current_block = None
+    return events
+
+def _start_text_or_thinking(state, kind):
+    if state.current_block is not None and state.current_block['kind'] == kind:
+        return []
+    events = _close_current_block(state)
+    block_index = state.next_block_index
+    state.next_block_index += 1
+    state.current_block = dict(kind=kind, block_index=block_index)
+    content_block = StreamTextBlock(text='') if kind == 'text' else StreamThinkingBlock(thinking='')
+    events.append(_format_sse(ContentBlockStartEvent(index=block_index, content_block=content_block)))
+    return events
+
+# RequestError 分支
+for event in _close_current_block(block_state):
+    yield event
+yield _format_sse(ErrorEvent(error=anthropic_error_from_request(chunk)))
+return
+</code></pre>
+<p><code>current_block</code> 是唯一活动块；切换类型先 close 再 start，错误分支也先 close 当前块再发 <code>ErrorEvent</code>。</p>
+<p><strong>Job 3 — Mooncake Store 的 KV cache 保存线程。</strong><br />
+SSE 状态机仍在请求协程里；下一个任务把真正慢的 Store 写入丢到后台线程，于是出现队列、线程关闭和完成回调这些并发状态。它把 scheduler 判定可保存的 KV cache（推理时缓存的注意力键值，避免重复计算）异步写到 Mooncake Store，后续请求命中远程 prefix cache 就能少算一段 prompt，降低首 token 延迟；模型 forward 不被 Store I/O 卡住。代码在 <code>lmdeploy/pytorch/kv_connector/mooncake/store/worker_threads.py</code> 和 <code>worker.py</code>，由 worker 的 offload 线程触发。<br />
+States: <code>accepting</code>（<code>_closed=False</code>，<code>sender.start()</code>）→ <code>queued</code>（<code>_SaveTask</code> 进 <code>request_queue</code>）→ <code>saving</code>（<code>batch_is_exist</code> 找 missing，再 <code>put</code>）→ <code>completed/failed</code>（<code>completion_callback(save_id, success)</code> 写 <code>_completed_saves</code>）→ <code>closed</code>（<code>_closed=True</code>，stop sentinel）。<br />
+Failure mode: 关闭后 <code>add_request</code> 直接 <code>RuntimeError</code>；<code>batch_is_exist</code> 返回长度/类型不对会抛错并记日志；发送线程通过 completion callback 把失败记为 <code>False</code>，scheduler 侧可回退 save frontier，后续再补。</p>
+<pre><code class="language-python"># worker.py：启动发送线程
+sender = KVCacheStoreSendingThread(
+    store=store,
+    registrations=registrations,
+    row_block_sizes=row_block_sizes,
+    num_gpu_blocks=self._cache_config.num_gpu_blocks,
+    key_metadata=self.key_metadata,
+    global_rank=self.global_rank,
+    tp_rank=self.tp_rank,
+    tp_size=self.tp_size,
+    completion_callback=self._mark_save_finished,
+    replicate_config=self._replicate_config,
+    state_registrations=self._registered_state_regions,
+)
+sender.start()
+
+# worker_threads.py：入队 + 完成登记
+def add_request(self, request, ready_event):
+    with self._state_lock:
+        if self._closed:
+            raise RuntimeError('Mooncake KV-cache sender is closed')
+        self.request_queue.put(_SaveTask(
+            request=request, ready_event=ready_event, enqueue_time=time.perf_counter()))
+
+def _mark_save_finished(self, save_id: int, success: bool) -&gt; None:
+    with self._completion_lock:
+        self._inflight_save_ids.discard(save_id)
+        self._completed_saves[save_id] = success
+</code></pre>
+<p>生产者只往 <code>request_queue</code> 塞 <code>_SaveTask</code>，<code>_closed</code> 挡住关闭后的新任务，<code>completion_callback</code> 把成功/失败写回 <code>_completed_saves</code>。</p>
+<p><strong>Job 4 — ZMQ MP Engine 子进程。</strong><br />
+保存线程只写不读；下一个任务要跑一整颗引擎进程，失败不再是一个回调，而是进程死亡和所有 pending RPC 一起失败。它把 PyTorch engine 放进独立子进程，通过 ZMQ RPC（远程过程调用）提供推理和流式接口，让 API 进程不被 GPU 计算拖住；子进程死了父进程要快速失败，而不是挂住。代码在 <code>zmq_engine.py</code> 和 <code>zmq_rpc.py</code>，由 boot（构造函数 spawn）和 RPC 调用触发。<br />
+States: <code>starting</code>（spawn，等 <code>rpc_server_port</code>）→ <code>ready</code>（<code>AsyncRPCClient</code> 建好）→ <code>serving</code>（子进程注册 <code>EngineWorkerBase</code> 方法，<code>server.run()</code>）→ <code>shutting_down</code>（SIGINT/SIGTERM 取消当前 task）→ <code>dead/closed</code>（<code>close</code> terminate/join/kill）。<br />
+Failure mode: 子进程没发布端口就退出 → <code>RuntimeError</code>；sentinel/<code>is_alive</code> 检测死亡 → <code>_RPCServerLiveness.mark_dead</code> 把 <code>pending</code> futures 全部设 <code>RPCServerDeadError</code>；<code>close</code> 先 <code>terminate</code>，超时再 <code>kill</code>；<code>get_health_status</code> 直接返回 <code>alive=False</code>。</p>
+<pre><code class="language-python">with mp.Manager() as manager:
+    self.shared_dict = manager.dict()
+    condition = manager.Condition()
+    self.proc = self.mp_ctx.Process(
+        target=self._mp_proc, args=(self.shared_dict, condition),
+        kwargs=target_kwargs, name='mp_engine_proc')
+    self.proc.start()
+    with condition:
+        while 'rpc_server_port' not in self.shared_dict:
+            if not self.proc.is_alive():
+                raise RuntimeError('PyTorch ZMQ engine process exited before publishing RPC server port.')
+            condition.wait(timeout=1)
+    self.port = self.shared_dict['rpc_server_port']
+
+# 子进程里
+server = AsyncRPCServer()
+with condition:
+    shared_dict['rpc_server_port'] = server.port
+    condition.notify()
+engine = Engine.from_pretrained(...)
+worker = EngineWorkerBase(engine)
+for name, value in inspect.getmembers(EngineWorkerBase):
+    if not name.startswith('_') and inspect.isfunction(value):
+        server.register_method(name, getattr(worker, name))
+try:
+    await server.run()
+finally:
+    server.stop()
+    engine.close()
+    await engine.wait_tasks()
+</code></pre>
+<p>父进程用 <code>Condition</code> 等子进程发布 <code>rpc_server_port</code>；子进程注册 <code>EngineWorkerBase</code> 方法后跑 <code>server.run()</code>，<code>finally</code> 负责停 server、关 engine、等任务。</p>
+<p><strong>Job 5 — Mooncake 远程 KV lookup/load 准入。</strong><br />
+子进程管理只关心进程活着；最后一个任务跨越调度器和 worker 两侧，要同时追踪 lookup、paging（分页式 KV block 分配）和 load 完成，失败后还要避免重试。它让请求在 prefill 前先问 Mooncake Store 有没有可复用的远程 KV 前缀；命中后等 paging 分配目标 block，再发 load，用户看到的是更低的重复 prefill 成本。代码在 <code>lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py</code>（worker 侧在 <code>worker.py</code> / <code>worker_threads.py</code>），由调度器的 inline admission 触发，查询和加载是异步/offload。<br />
+States: <code>no lookup</code> → <code>submitted</code>（<code>client.submit</code> / <code>client.lookup</code>）→ <code>positive plan</code>（<code>_lookup_plans</code>，等 paging 分配）或 <code>zero</code> → <code>pending load</code>（<code>_pending_loads</code>）→ <code>inflight load</code>（<code>_inflight_loads</code>）→ <code>completed</code>；失败进入 <code>_failed_load_requests</code>（该 request 的终态，不再重试 Store）。<br />
+Failure mode: lookup 抛异常会取消 trace 并向上抛/回退本地；load 失败被记入 <code>_failed_load_requests</code>，之后 <code>_lookup_range</code> 直接返回 <code>(0, 0)</code>，同一 sequence 不再打 Store；<code>bind_compact_state_manager</code> 必须且只能在 admission 前绑定一次，<code>shutdown</code> 时 fail closed。</p>
+<pre><code class="language-python">def prefetch_lookups(self, requests: Sequence[SchedulerSequence]) -&gt; None:
+    client = self.client
+    if client is None:
+        return
+    for request in requests:
+        if len(client.queries) &gt;= self._cache_config.max_batches:
+            break
+        req_id = int(request.seq_id)
+        if (req_id in client.queries or req_id in self._lookup_plans
+                or req_id in self._pending_loads or req_id in self._inflight_loads):
+            continue
+        token_len, recompute_blocks = self._lookup_range(request, request.num_history_ids)
+        if token_len == 0:
+            continue
+        hashes = self._get_request_block_hashes(request, req_id, token_len, self._cache_config.block_size)
+        try:
+            client.submit(req_id, token_len, hashes, recompute_blocks=recompute_blocks)
+        except Exception:
+            self._cancel_trace_lookup(req_id)
+            raise
+
+# get_num_new_matched_tokens 里复用正结果
+plan = self._lookup_plans.get(req_id)
+if plan is not None:
+    if plan.remote_token_len &gt; num_computed_tokens:
+        return plan.remote_token_len - num_computed_tokens, True
+    self._lookup_plans.pop(req_id)
+
+# _lookup_range 里的熔断
+if int(request.seq_id) in self._failed_load_requests:
+    return 0, 0
+</code></pre>
+<p><code>prefetch_lookups</code> 只提交查询，<code>_lookup_plans</code> 保存正结果等 paging 分配；<code>_failed_load_requests</code> 是熔断标记，命中后 <code>_lookup_range</code> 直接返回 0，不再打 Store。</p>
+<h2>3. Trace one user action across the async lanes it fires</h2>
+<p>我选最中心的动作：<strong>用户在聊天 UI 点 Send，发送一条消息并接收流式回复</strong>；以 PyTorch backend + Mooncake Store 为例。turbomind 的 C++ <code>RequestQueue</code> 是平行实现，不在这次 trace 里。</p>
+<ul>
+<li>
+<p><strong>t = +0 ms — 接入/流式响应 lane</strong> (<code>lmdeploy/serve/utils/streaming_response.py</code> L26–L80).<br />
+用户点 Send 后，API 先把 session、result generator 等资源挂到 <code>ManagedStreamingResponse</code> 上，再交给服务器发送 SSE（Server-Sent Events，服务器推送事件）。<code>close()</code> 保证正常结束和客户端断连都只清理一次，响应对象先于第一个 token 存在。</p>
+</li>
+<li>
+<p><strong>t = +5 ms — 预处理/会话 lane</strong> (<code>lmdeploy/serve/core/async_engine.py</code> L90–L100, L150–L214).<br />
+<code>AsyncEngine</code> 把请求包装成单次使用的 <code>PreprocessedRequest</code>，tokenizer 和 chat template 生成 <code>inputs</code> 与 <code>GenerationConfig</code>。<code>SessionManager</code> 从请求句柄池取一个 handle，后续取消、结束都靠它找回同一条会话。</p>
+</li>
+<li>
+<p><strong>t = +20 ms — 引擎实例池 lane</strong> (<code>lmdeploy/pytorch/engine/mp_engine/base_worker.py</code> L109–L153, L221–L224).<br />
+<code>EngineWorkerBase.instance_async_stream_infer</code> 从 <code>EngineInstancePool</code> 借一个 engine instance，pool 用有界 <code>asyncio.Queue(maxsize=max_batch_size * 2)</code> 限制并发。取不到 instance 时请求就在这里 await，不会无限创建执行体。</p>
+</li>
+<li>
+<p><strong>t = +25 ms — ZMQ 跨进程 lane</strong> (<code>lmdeploy/pytorch/engine/mp_engine/zmq_engine.py</code> L208–L219).<br />
+<code>ZMQMPEngine._collective_rpc_streaming_async</code> 通过 <code>AsyncRPCClient.async_stream_call</code> 发起 streaming RPC（远程过程调用），把 <code>sess_event</code> 和启动通知一起送到引擎子进程。HTTP 进程只持有 RPC 句柄，模型和 KV cache（模型生成时缓存的 Key/Value 张量）都在另一个进程里。</p>
+</li>
+<li>
+<p><strong>t = +30 ms — RPC 服务端/邮箱 lane</strong> (<code>lmdeploy/pytorch/engine/mp_engine/zmq_rpc.py</code> L230–L300).<br />
+子进程的 <code>AsyncRPCServer._method_async_streaming_task</code> 为这次流创建 <code>StreamMailbox</code>，异步迭代模型 generator 并把结果 <code>publish</code> 进去；<code>get_stream_output</code> 再 <code>drain</code> 出快照。单槽邮箱会合并/替换尚未取走的输出，<code>EngineOutputGather</code> 则累积 token_ids 和 logprobs，慢消费者不会把内存撑爆。</p>
+</li>
+<li>
+<p><strong>t = +40 ms — 调度/分页 lane</strong> (<code>lmdeploy/pytorch/paging/scheduler.py</code> L45–L62, L73–L160).<br />
+<code>SchedulerOutput</code> 为本步选出 running 序列、swap/copy map，并携带 <code>connector_block_ids</code> 与 <code>connector_logical_block_ids</code>。<code>Scheduler</code> 里已经建好 <code>kv_load_coordinator</code>、<code>_PrefillScheduler</code> 和 <code>kv_save_coordinator</code>，所以一次请求会同时影响“现在算哪些 token”和“之后哪些 block 可以异步保存”。</p>
+</li>
+<li>
+<p><strong>t = +50 ms — 远端 KV 查询 lane（启用 Mooncake Store 时）</strong> (<code>lmdeploy/pytorch/kv_connector/mooncake/store/scheduler.py</code> L145–L175, L212–L260).<br />
+<code>MooncakeStoreScheduler.prefetch_lookups</code> 在等待窗口里提交有界 lookup，<code>get_num_new_matched_tokens</code> 再按本地已匹配前缀决定远端还能复用多少 token。命中时请求先进入 load coordinator，等 worker 把 KV 写进目标 block 后才继续 prefill。</p>
+</li>
+<li>
+<p><strong>t = +100 ms — 模型前向/输出 lane</strong> (<code>lmdeploy/pytorch/engine/executor/base_worker.py</code> L202–L210).<br />
+worker 的 <code>forward_async</code> 把输入塞给 model agent，<code>get_output_async</code> 取回本步 <code>EngineOutput</code>，再经 <code>pack_output</code> 回到 RPC 邮箱。用户看到的文字就是在这里一步步产生，但 HTTP/SSE 响应可能已经先发了一半。</p>
+</li>
+<li>
+<p><strong>t = +150 ms — SSE 回传 lane</strong> (<code>lmdeploy/serve/anthropic/streaming.py</code> L172–L330; <code>lmdeploy/serve/openai/responses/streaming.py</code> L40–L220; <code>lmdeploy/serve/proxy/streaming_response.py</code> L16–L64).<br />
+<code>stream_messages_response</code> 或 <code>stream_response</code> 把引擎 chunk 转成 Anthropic/OpenAI 格式的 SSE 事件，<code>ProxyStreamingResponse.stream_response</code> 先发第一个 chunk，再持续 <code>send</code> 后续 body。用户端看到逐字输出，服务端仍在同时推进模型、调度和可能的 KV load。</p>
+</li>
+<li>
+<p><strong>t = +2 s — 完成/清理 lane</strong> (<code>lmdeploy/serve/utils/streaming_response.py</code> L37–L70).<br />
+最后一个 chunk 后，<code>ManagedStreamingResponse.close()</code> 对 body iterator 调 <code>aclose()</code>，并逐个执行 cleanup callbacks。无论正常完成还是客户端提前断开，都走同一条 exactly-once 清理路径；用户已经拿到回复，但后台 save 可能还没结束。</p>
+</li>
+<li>
+<p><strong>t = +5 s — KV 保存入队 lane</strong> (<code>lmdeploy/pytorch/kv_connector/mooncake/store/worker.py</code> L167–L172, L197–L230).<br />
+<code>MooncakeStoreWorker._start_sender</code> 起一个 <code>KVCacheStoreSendingThread</code>，保存请求通过 <code>add_request</code> 放进线程安全队列，完成回调指向 <code>_mark_save_finished</code>。这一步只做入队和记账，不把 GPU 计算流卡住。</p>
+</li>
+<li>
+<p><strong>t = +10 s 到数分钟 — KV Store 写入 lane</strong> (<code>lmdeploy/pytorch/kv_connector/mooncake/store/worker_threads.py</code> L232–L330).<br />
+后台线程 <code>_find_missing</code> 先 <code>batch_is_exist</code> 查重，<code>_put_missing</code> 再把 <code>connector_block_ids</code> 指向的 GPU block 片段写到 Mooncake Store。写完 <code>_mark_save_finished</code> 标记成功/失败，<code>connector_logical_block_ids</code> 的 lease（租约/占位）这时才释放，保证 block 不会在 I/O 完成前被复用。</p>
+</li>
+</ul>
+<p><strong>这条 trace 揭示了什么：</strong> 这条 trace 的关键不是“请求进了模型”，而是响应路径和持久化路径被刻意拆开了：HTTP/SSE 只负责把增量 token 尽快送回浏览器，模型执行在另一个进程里通过 ZMQ 流式 RPC 推进，KV 落盘再往后排到 Mooncake 发送线程。<code>StreamMailbox</code> 的单槽合并和 <code>EngineOutputGather</code> 的累积让生产者和消费者速度不一致时不会无限堆积，而 <code>connector_logical_block_ids</code> 的 lease 把“用户已经看完”和“后台还能安全写盘”分开。失败路径也按同一套异步拓扑传播：后端进程一死，pending futures 和本地 stream waiters 会一起被唤醒，而不是让请求悬着。</p>
+<p><strong>变体 A：用户中途点“停止生成”或直接关页面。</strong><br />
+用户不再等回复，触发的是取消/断连 lane，而不是正常完成。<code>ManagedStreamingResponse.close()</code> 先关闭 body iterator 并执行 cleanup，<code>EngineWorkerBase.instance_async_cancel</code> 再从 instance pool 里取消 session；RPC 端收到 <code>CancelledError</code> 后 <code>stream_out.finish()</code>，<code>drop_stream_output</code> 丢弃被遗弃的流，避免后台继续占着执行体。</p>
+<p><strong>变体 B：第二个用户发送相同长前缀，命中 Mooncake Store。</strong><br />
+换一个触发：不是取消，而是“另一个请求来复用缓存”——这覆盖远端 KV 加载 lane。用户感觉是首 token 更快；调度侧 <code>prefetch_lookups</code> 先提交 lookup，<code>get_num_new_matched_tokens</code> 得到远端可复用长度，<code>KVLoadCoordinator</code> 把请求放进远程加载队列而不是普通 waiting。worker 侧 <code>KVCacheStoreRecvingThread</code> 把 KV 写进目标 block，完成后请求才回到 prefill/decode。</p>
+<p><strong>变体 C：引擎子进程被 OOM kill，请求还在飞。</strong><br />
+再换一个触发：不是正常流量，而是“模型进程突然没了”——这覆盖后端死亡/失败传播 lane。用户看到的是错误而不是一直转圈；<code>_RPCServerLiveness</code> 通过 sentinel 或 <code>is_alive</code> 发现后端死亡，<code>mark_dead</code> 失败所有 pending futures，并调用 <code>server_dead_callback</code> 唤醒本地 stream-init waiters。<code>ZMQMPEngine.get_health_status</code> 也会返回 <code>alive=False</code>，让上层把这次请求标成失败。</p>
+<p><strong>变体 D：运维滚动重启，服务端发 SIGTERM。</strong><br />
+最后一个触发：不是用户请求，而是“部署系统要关掉实例”——这覆盖服务端关闭/排干 lane。<code>ZMQMPEngine.close()</code> 停 RPC client、<code>terminate</code> 子进程，并按 <code>_process_shutdown_timeout</code> 等待；KV connector 实例给 60 秒释放外部 buffer。子进程里 <code>_mp_proc_async</code> 的 signal handler 取消 server task，<code>finally</code> 中 <code>server.stop()</code>、<code>engine.close()</code>、<code>await engine.wait_tasks()</code> 完成收尾，用户侧可能看到连接被优雅关闭。</p>
+
+</body>
+</html>

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AsyncLLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 9: AsyncLLM</h1>
+<p>想象一个聊天网站：1000 个用户同时打开页面，每个人都在等模型一个字一个字地回复。如果服务器给每个用户分一个线程，每个线程阻塞着等 GPU 算完再返回，那 1000 个线程就会把内存和调度器压垮。可如果不阻塞，GPU 在后台算出来的 token，又怎么实时送到对应那一个浏览器窗口？</p>
+<p>这就是在线推理和离线批处理的根本区别：<strong>请求不是一个一个来、一个一个走的，而是同时来、陆续走</strong>。前八章里，<a href="01_vllmconfig.html">VllmConfig</a> 定好了开业计划，<a href="08_llmengine.html">LLMEngine</a> 把一条 prompt 串成一条同步流水线。可流水线一次只服务一个客户，线下的印刷厂模式没法当餐厅用。</p>
+<p>本章的主角 <code>AsyncLLM</code> 就是餐厅前台：它同时接下几十张订单，把订单塞进后厨（EngineCore），后厨每做好一道菜，前台就立刻端到对应那桌，而不是等整桌菜全齐了再一起上。</p>
+<hr />
+<h2>一、为什么不能直接用 LLMEngine</h2>
+<p>先看一眼第 8 章的 <a href="08_llmengine.html">LLMEngine</a> 长什么样。它的核心方法是 <code>step()</code>：</p>
+<pre><code class="language-python"># vllm/v1/engine/llm_engine.py:391（待核）
+def step(self) -&gt; list[RequestOutput | PoolingRequestOutput]:
+    outputs = self.engine_core.get_output()
+    processed_outputs = self.output_processor.process_outputs(outputs.outputs)
+    return processed_outputs.request_outputs
+</code></pre>
+<p>一个 <code>step()</code> 调用会阻塞，直到后厨返回这一轮的产出。离线批量推理没问题：你一次喂 100 条 prompt，<code>LLM.generate</code> 在循环里反复 <code>step()</code>，等所有请求都结束，一次性返回结果。这正是<a href="10_llm.html">第 10 章 LLM</a> 要讲的故事。</p>
+<p>但把这个模式平移到在线服务，就出问题了。假设 1000 个 HTTP 请求各自开一个线程去调 <code>step()</code>，同一时刻只能有一个线程真正持有引擎，剩下 999 个线程阻塞在锁上。线程内存白白浪费，上下文切换吵得要命，而且某个请求在等第 3 个 token 的时候，另一个请求可能 prompt 刚提交，两者的时间片根本没法公平分配。</p>
+<p><code>AsyncLLM</code> 的设计回答是：<strong>别让每个请求去抢引擎，让引擎在后台跑一个循环，每个请求只在前台挂一个异步队列等自己的 token</strong>。</p>
+<hr />
+<h2>二、餐厅前台的三个抽屉</h2>
+<p>打开 <code>vllm/v1/engine/async_llm.py</code> 的构造函数，能看到前台准备了三个抽屉（<code>vllm/v1/engine/async_llm.py:150</code>，行号待核）：</p>
+<pre><code class="language-python">self.renderer = renderer = renderer_from_config(self.vllm_config)
+self.input_processor = InputProcessor(self.vllm_config, renderer)
+self.output_processor = OutputProcessor(
+    renderer.tokenizer,
+    collect_stats=self.collect_stats,
+    stream_interval=self.vllm_config.scheduler_config.stream_interval,
+    ...
+)
+</code></pre>
+<p>这三个组件各管一段：</p>
+<ul>
+<li><strong><code>renderer</code> / <code>input_processor</code></strong>：把用户传来的 prompt（可能是字符串、token id、多模态输入）翻译成引擎认识的 <code>EngineCoreRequest</code>。相当于前台把客人手写的点菜单翻译成后厨能看懂的格式。</li>
+<li><strong><code>output_processor</code></strong>：反方向，把引擎吐回来的 token id 拼成文字、按 <code>request_id</code> 找到对应的请求、决定“这一批 token 是立刻推给客户端，还是攒一攒再推”。这叫 detokenize 和流式分发。</li>
+<li><strong><code>engine_core</code></strong>：真正跑后厨循环的进程/客户端，下一节单独说。</li>
+</ul>
+<p>为什么要把 renderer 和 output_processor 放在 AsyncLLM 这一侧，而不是塞进 GPU 进程？因为分词、反分词、拼字符串是纯 CPU 活，放在 API server 进程里做，不占 GPU 那一侧的算力，也不占它的内存。这是典型的<strong>控制面与数据面分离</strong>：GPU 只管算，文本处理在前台做。</p>
+<hr />
+<h2>三、后台引擎循环：EngineCore 客户端</h2>
+<p>AsyncLLM 和 LLMEngine 最大的结构差异，就在 <code>engine_core</code> 这一行：</p>
+<pre><code class="language-python"># vllm/v1/engine/async_llm.py:174（待核）
+self.engine_core = EngineCoreClient.make_async_mp_client(
+    vllm_config=vllm_config,
+    executor_class=executor_class,
+    collect_stats=self.collect_stats,
+    client_addresses=client_addresses,
+    ...
+)
+</code></pre>
+<p>注意方法名里的 <code>async_mp</code>：<strong>异步多进程</strong>。LLMEngine 那边用的是 <code>make_client(..., asyncio_mode=False)</code>，一个同步客户端；AsyncLLM 用异步版本，底层是一个独立的 EngineCore 子进程，通过 ZMQ 或共享内存和前台通信。</p>
+<p>为什么非得开子进程？三个原因：</p>
+<ol>
+<li><strong>崩溃隔离</strong>。模型跑飞了、CUDA OOM 了，坏的只是后厨那个进程，前台还能返回一个 500，而不是整个 HTTP server 一起死。</li>
+<li><strong>GIL 隔离</strong>。EngineCore 里跑 Python 循环、调度器、采样后处理，API server 里跑 JSON 解析、分词、HTTP 收发——两边抢一个 GIL 会互相拖慢。</li>
+<li><strong>多 API server 共享一个引擎</strong>。<code>client_addresses</code>、<code>client_count</code>、<code>client_index</code> 这几个参数就是给这个场景准备的：多个 API server 进程连同一个 EngineCore，像多家分店共用一个中央厨房。<code>SharedAdmissionStats</code> 就是在这种共享模式下统计全局排队长度的（<code>vllm/v1/engine/async_llm.py:160</code>，行号待核）。</li>
+</ol>
+<p>代价是每次请求/响应都要跨进程序列化。所以 vLLM 不会把每个 token 当成一条独立消息发，而是把一批 <code>EngineCoreOutputs</code> 打包传输，反序列化后再由 <code>output_processor</code> 拆开。</p>
+<hr />
+<h2>四、流式输出的最后一公里</h2>
+<p>现在到了本章最关键的问题：后厨做好一道菜，怎么端到指定那桌？</p>
+<p>答案藏在 <code>__init__</code> 的末尾：</p>
+<pre><code class="language-python"># vllm/v1/engine/async_llm.py:206（待核）
+self.output_handler: asyncio.Task | None = None
+try:
+    asyncio.get_running_loop()
+    self._run_output_handler()
+except RuntimeError:
+    pass
+</code></pre>
+<p><code>_run_output_handler</code> 是一个<strong>常驻的 asyncio 后台任务</strong>。它做一件很朴素的事：循环从 <code>engine_core</code> 拿 <code>EngineCoreOutputs</code>，交给 <code>output_processor.process_outputs</code>，后者把每个 request 的新 token 塞进那个 request 专属的 <code>RequestOutputCollector</code>。如果当前没有请求，它就 <code>await</code> 在引擎的输出队列上，不占 CPU。</p>
+<p>每个 <code>generate()</code> 调用在注册请求时，会拿到自己的 collector。之后的伪代码大致是：</p>
+<pre><code class="language-python"># 示意，非源码
+yield await collector.get()        # 等到下一个 token 或一批 token
+if output.finished:
+    break
+</code></pre>
+<p>所以整个链路是：后厨每轮算完 → output_handler 醒来 → 分发到每桌的小铃铛 → 等在铃铛上的 <code>generate()</code> 被唤醒 → 把 <code>RequestOutput</code> yield 给上层 HTTP handler。因为是 asyncio，一个前台进程可以同时挂几千个“等铃铛”的协程，每个协程只占几 KB 栈，而不是一个线程。</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as Client
+    participant A as AsyncLLM
+    participant E as EngineCore
+    participant O as OutputProcessor
+    participant Q as Collector
+
+    C->>A: Send HTTP streaming request
+    A->>E: Add request to engine queue
+    E->>O: Return generated token batch
+    O->>Q: Push output to request queue
+    Q-->>A: Wake up waiting generator
+    A-->>C: Stream token to client
+</pre>
+<p>图中 <code>EngineCore</code> 是那个后台循环，<code>OutputProcessor</code> 是分拣台，<code>Collector</code> 是每桌的小铃铛。注意 AsyncLLM 从来不主动“轮询”后厨，它只是 await 在铃铛上，由 output_handler 负责叫醒。</p>
+<hr />
+<h2>五、背压：前台排不下的时候怎么办</h2>
+<p>餐厅有个物理上限：等位区就那么大。硬往里塞，客人体验反而更差——所有人一起等，谁都等很久。</p>
+<p><code>AsyncLLM</code> 的应对是 <code>check_admission()</code>（<code>vllm/v1/engine/async_llm.py:392</code>，行号待核），它在请求真正进入引擎之前做两道检查：</p>
+<pre><code class="language-python">max_num_reqs = self.scheduler_config.max_num_queued_reqs
+if max_num_reqs is not None:
+    current_requests = (
+        self.admission_stats.get_num_requests()
+        if self.admission_stats is not None
+        else self.get_num_unfinished_requests()
+    )
+    if current_requests + n &gt; max_num_reqs:
+        raise QueueOverflowError()
+</code></pre>
+<p>第一道是<strong>请求数上限</strong> <code>max_num_queued_reqs</code>：等待中 + 运行中的请求总数不能超过这个值。一个 <code>n&gt;1</code> 的并行采样请求会占 <code>n</code> 个名额。</p>
+<p>第二道是<strong>排队 token 上限</strong> <code>max_num_queued_tokens</code>：所有还在 prefill 阶段的请求，prompt token 总数不能超过这个值。这一道保护的是 TTFT（首 token 延迟）——如果 50 个长 prompt 同时在做 prefill，第 51 个请求的首 token 可能要等十几秒。</p>
+<p>有意思的是这两个异常都被设计成返回 <strong>HTTP 503 Service Unavailable</strong>。源码注释写得很直白：</p>
+<blockquote>
+<p>Both limits return HTTP 503 so that load balancers and client SDKs retry on a different instance.</p>
+</blockquote>
+<p>也就是说，拒绝不是终点，而是<strong>负载均衡的路由信号</strong>：这台机器满了，去别的机器试试。这比让请求在本地无限排队、最后超时失败要友好得多。</p>
+<hr />
+<h2>六、关闭：别把后厨落在半路</h2>
+<p>在线服务要能优雅重启。<code>shutdown()</code> 的顺序值得一看（<code>vllm/v1/engine/async_llm.py:330</code>，行号待核）：</p>
+<pre><code class="language-python">def shutdown(self, timeout: float | None = None) -&gt; None:
+    shutdown_prometheus()
+    if renderer := getattr(self, &quot;renderer&quot;, None):
+        renderer.shutdown()
+    if engine_core := getattr(self, &quot;engine_core&quot;, None):
+        engine_core.shutdown(timeout=timeout)
+    handler = getattr(self, &quot;output_handler&quot;, None)
+    if handler is not None:
+        cancel_task_threadsafe(handler)
+</code></pre>
+<p>先停指标上报（Prometheus），再停 renderer（涉及多模态预热线程），再停 EngineCore（等它把在途请求处理完或超时强制退出），最后取消前台的 output_handler。顺序反了会怎样？如果先取消 <code>output_handler</code>，EngineCore 还在往输出队列里写东西，但没有消费者，队列会堆积；如果先关 EngineCore，renderer 可能还在等一个永远不会回来的回调。<strong>关闭顺序本质上是在拆一条有依赖关系的流水线，必须从下游往上游拆</strong>。</p>
+<p><code>__del__</code> 里也调了 <code>shutdown()</code>，算是一道保险，但不要依赖它——Python 的析构时机不确定，显式关闭永远是更好的习惯。</p>
+<hr />
+<h2>设计取舍</h2>
+<p><strong>1. 单事件循环 vs 每请求一线程</strong></p>
+<p>AsyncLLM 选择让所有请求共享一个 asyncio 事件循环。好处是几千个并发请求只占一个线程的调度开销，内存也省。代价是：任何一段同步阻塞代码（比如一次很慢的分词、一个忘记 <code>await</code> 的 CPU 密集操作）都会卡住<strong>所有</strong>请求。这就是为什么 renderer 和 detokenizer 必须足够快，也是为什么 vLLM 要把重活挪到 EngineCore 子进程。如果某个自定义 Renderer 写了个 O(n²) 的字符串处理，受影响的不只是一个请求，而是整台机器上的所有客户端。</p>
+<p><strong>2. 进程隔离 vs 同进程调用</strong></p>
+<p>EngineCore 放在子进程，换来崩溃隔离和 GIL 隔离，代价是 IPC。每个 token 批次都要序列化、过 socket、反序列化。对短请求来说，这个开销占比不小。替代方案是同进程直接调 <code>EngineCore</code> 对象（LLMEngine 的非 multiprocessing 模式就是这么干的），省掉 IPC，但失去隔离。vLLM 用 <code>VLLM_ENABLE_V1_MULTIPROCESSING</code> 这个环境变量在两者之间切换，让离线场景可以选轻量模式。</p>
+<p><strong>3. 主动拒绝 vs 无限排队</strong></p>
+<p><code>check_admission</code> 选择在入口处返回 503，而不是让请求在内部队列里慢慢等。这个取舍是<strong>牺牲单机吞吐，换集群整体延迟</strong>。如果所有机器都满了，客户端会收到 503，需要自己退避重试。对没有重试逻辑的客户端来说，这看起来像“服务不稳定”；但对有负载均衡的集群来说，这比“所有请求都超时”要好，因为 503 至少是快速失败，不会占着连接不放。</p>
+<p><strong>4. 流式分发用每请求队列 vs 全局广播</strong></p>
+<p>每个请求一个 <code>RequestOutputCollector</code>，output_handler 按 <code>request_id</code> 精确投递。这比“全局广播 + 每个请求自己过滤”要高效，但要求 output_processor 维护一张 request_id 到 collector 的映射表。请求取消时，这张表必须及时清理，否则会泄漏 collector 和它缓存的所有 token。<code>abort</code> 路径的正确性直接影响长时间运行的服务会不会内存慢涨。</p>
+<hr />
+<h2>面试视角</h2>
+<p><strong>Q1：AsyncLLM 和 LLMEngine 的本质区别是什么？</strong></p>
+<p>答：LLMEngine 是同步的，调用方主动调 <code>step()</code> 拉取输出，适合离线批处理；AsyncLLM 是异步的，内部有一个后台 output_handler 持续把引擎输出推给每个请求的队列，调用方 <code>await</code> 自己的队列即可，适合在线流式服务。机制上，AsyncLLM 把 EngineCore 放到独立进程，前台用 asyncio 协程承载成千上万个并发请求；LLMEngine 默认可以同进程。取舍是 AsyncLLM 多了 IPC 和事件循环调度的开销，换来了并发能力和崩溃隔离。</p>
+<p>常见坑：以为 AsyncLLM 只是“给 LLMEngine 套了个 async 壳”。实际上两者的请求生命周期管理、输出分发模型、关闭顺序都不同。</p>
+<p><strong>Q2：一个 token 从 GPU 算出来到浏览器收到，中间经过哪些环节？</strong></p>
+<p>答：EngineCore 每轮前向产生 <code>EngineCoreOutputs</code> → 通过 IPC 送到前台 → output_handler 调用 <code>output_processor.process_outputs</code> 做 detokenize 和按 request 分组 → 每个 request 的新 token 被 push 进对应的 <code>RequestOutputCollector</code> → 挂在 collector 上的 <code>generate()</code> 协程被唤醒 → yield 出 <code>RequestOutput</code> → 上层 HTTP handler 序列化成 SSE 或 chunked response 发给客户端。关键点是每一段都是异步的，没有轮询，也没有每请求一线程。</p>
+<p>常见坑：把 detokenize 说成在 GPU 进程里做。实际上它在 API server 进程的 <code>OutputProcessor</code> 里做，这是有意的 CPU/GPU 分离。</p>
+<p><strong>Q3：为什么 AsyncLLM 要用后台任务 <code>_run_output_handler</code>，而不是让每个 <code>generate()</code> 自己去 EngineCore 拉数据？</strong></p>
+<p>答：如果每个 <code>generate()</code> 都去 EngineCore 拉，就变成 N 个消费者抢一个输出队列，需要额外加锁和路由逻辑，而且每个请求都可能拿到不属于自己的输出。用一个后台任务统一消费，再按 request_id 分发，路由逻辑只写一遍，EngineCore 也只需要面对一个消费者。这本质上是把“多路复用”收拢到一个点，和前台的“分拣台”角色一致。</p>
+<p>常见坑：认为后台任务会阻塞事件循环。它 await 在引擎输出队列上，没有输出时让出控制权，不会空转。</p>
+<p><strong>Q4：<code>check_admission</code> 为什么要返回 503 而不是 429？</strong></p>
+<p>答：503 表示“服务暂时不可用”，语义上更接近“这台机器过载了，换一台”；429 是“你请求太频繁”，暗示是客户端的问题。vLLM 的场景是水平扩展的推理集群，503 能让负载均衡器和 SDK 的重试逻辑把请求导到别的实例，而 429 通常触发的是客户端降速。源码注释明确说了这个设计意图：让 load balancer 和 client SDK 去别的 instance 重试。</p>
+<p>常见坑：只答“503 是标准错误码”，不解释负载均衡语义。</p>
+<p><strong>Q5：如果客户端中途断开连接，AsyncLLM 怎么清理？</strong></p>
+<p>答：上层 HTTP handler 检测到断连后会调用 <code>abort(request_id)</code>，AsyncLLM 把 abort 转给 EngineCore，让调度器把该请求从队列里摘掉、释放 KV cache；同时 output_processor 会清理该 request 对应的 collector 和中间状态。如果不清理，collector 会一直留在映射表里，缓存已经生成但没人消费的 token，长时间运行就是内存泄漏。设计上要求 abort 路径和正常完成路径一样可靠，这也是为什么 <code>EngineClient</code> 协议把 <code>abort</code> 作为一等公民。</p>
+<p>常见坑：只提“取消 asyncio task”，忘了 EngineCore 侧的调度器状态和 KV cache 也要释放。</p>
+<hr />
+<p>到这里，在线服务这一侧的故事基本完整了：前台接单（AsyncLLM）、后厨做菜（EngineCore）、传菜分拣（OutputProcessor）。但还有一类用户，他们根本不需要 HTTP，只想在 Python 脚本里写 <code>llm.generate(prompts)</code>，一次跑完一万条离线数据。对他们来说，事件循环和流式队列都是不必要的复杂度。下一章 <a href="10_llm.html">LLM</a> 会展示 vLLM 如何把同一套引擎包装成一个“批处理印刷厂”，让离线推理的代码短到只有几行。</p>
+<nav class="bottom"><span><a href="08_llmengine.html">← LLMEngine</a></span><span><a href="10_llm.html">LLM →</a></span></nav>
+</body>
+</html>

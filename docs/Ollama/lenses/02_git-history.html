@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git 历史 — Ollama</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>Git 历史 — Ollama</h1>
+<p><em>6,022 次提交，读作数个时代与一座墓地。</em></p>
+<p>ollama 是一个基于 Go 的本地 LLM 运行时：一个 CLI 加 HTTP 服务器，负责拉取并打包模型、解析 Modelfiles、调度 runner 子进程，并通过本地端点提供生成服务。其 6,022 次提交的历史显示出五个截然不同的时代——本地启动、产品加固、拥有推理引擎、扩大硬件支持，以及整合为单一 runner 并减少表面积——因此这些代码读起来像是一个运行时，它超越了包装器出身，随后又刻意缩减了抽象数量。贯穿始终的主线是一个模型服务守护进程，其核心难题从“它能不能运行？”转移到了 runner 生命周期、后端选择和 API 表面控制。</p>
+<h2>各个时代</h2>
+<h3>时代 1：让它在本地运行（2023-06 → 2023-12）</h3>
+<p>第一个赌注很简单：让本地语言模型能在你自己的机器上运行。团队在 <code>server/</code> 中构建了第一个 HTTP 服务器，在 <code>cmd/</code> 中构建了命令行入口点，并在 <code>api/</code> 中构建了一个轻量 API。早期 <code>llm/</code> 和 <code>llama/</code> 的工作封装了 llama.cpp——一个 C++ 推理引擎，也就是真正把提示词变成生成文本的东西——通常通过将其作为子进程启动，就像把一台单独的引擎放在车库里，并通过一个舱口与它对话。<code>docs/</code> 因为安装配置很棘手而增长。胜利在于证明了核心循环：请求一个模型，在本地运行它，取回文本。</p>
+<pre class="mermaid">flowchart LR
+  A["CLI prompt"] --> B["HTTP server"]
+  B --> C["Llama engine"]
+  C --> D["Local text"]
+</pre>
+<p><strong>转折点：</strong> 一个新的基于 Go 的桌面应用（<code>29e90cc</code>）将产品带出了终端，并使下一个赌注围绕更友好的界面展开。（<code>29e90cc</code>）</p>
+<h3>时代 2：让它成为真正的产品（2023-12 → 2024-10）</h3>
+<p>下一个赌注是把可用的本地循环变成普通用户和其他应用真正能用的东西。一个 Go 桌面应用、<code>openai/</code> 中与 OpenAI 兼容的端点、<code>convert/</code> 中的模型转换、<code>integration/</code> 中的集成测试，以及 <code>gpu/</code> 中的 GPU 工作，都指向同一个方向：在用户已经所在的地方与他们相遇。<code>llm/generate/</code> 和 <code>.github/workflows/</code> 显示团队正在收紧生成和发布自动化。这个时代关乎便利：任何人都不应该仅仅为了运行模型就需要了解引擎室。</p>
+<pre class="mermaid">flowchart LR
+  A["Local engine"] --> B["OpenAI API"]
+  B --> C["Desktop app"]
+  C --> D["Existing tools"]
+</pre>
+<p><strong>转折点：</strong> 重新引入 <code>llama</code> 包（<code>96efd90</code>）是一个信号：团队将拥有运行时，而不是把 llama.cpp 当作外部子模块。（<code>96efd90</code>）</p>
+<h3>时代 3：拥有引擎（2024-10 → 2025-10）</h3>
+<p>既然服务器现在归他们所有，团队做出了更大的赌注：拥有引擎。他们将 <code>llama/</code> 重新引入为一等包（<code>96efd90</code>），移除了子模块并转向 Go 服务器（<code>b754f5a</code>），并在 <code>ml/backend/</code> 和 <code>runner/ollamarunner/</code> 下构建了新的后端层。“next build”检查点落地了新的形态。模型文件、分词器和 GGML——许多本地模型底层的张量库——成为 <code>model/models/</code> 和 <code>fs/ggml/</code> 中的一等组成部分。这与其说是关于一个新按钮，不如说是关于谁控制引擎室。</p>
+<pre class="mermaid">flowchart LR
+  A["Wrapped engine"] --> B["Owned llama package"]
+  B --> C["Go server"]
+  C --> D["GPU backends"]
+</pre>
+<p><strong>转折点：</strong> 添加 Vulkan（<code>2aba569</code>）——一种与 GPU 通信的跨平台方式——将目标从拥有一个引擎扩大到支持多种硬件路径。（<code>2aba569</code>）</p>
+<h3>时代 4：触达更多硬件（2025-10 → 2026-05）</h3>
+<p>下一个赌注是广度：在更多机器上良好运行，并给人们更多方式接触产品。Vulkan 支持（<code>2aba569</code>）开辟了一条跨平台 GPU 路径；<code>app/ui/</code> 将桌面界面带入仓库；<code>cmd/launch/</code> 成为新的入口点；<code>x/mlxrunner/</code> 以及 <code>model/renderers/</code> 中的 MLX 工作探索了 Apple 芯片和更丰富的输出。MLX 是 Apple 用于在 Apple 芯片上进行机器学习的框架。团队不再只是交付一个服务器；它试图成为一个本地 AI 平台，在一个启动器后面有多个运行器。</p>
+<pre class="mermaid">flowchart LR
+  A["One engine"] --> B["Vulkan path"]
+  B --> C["MLX runner"]
+  C --> D["Desktop app"]
+</pre>
+<p><strong>转折点：</strong> 移除 862 个文件的 CGO 引擎（<code>9db4bdb</code>）结束了不计代价追求广度的时代：维护多个 C 到 Go 的引擎桥接太过繁重，因此他们选择 llama-server 作为 GGML 路径。（<code>9db4bdb</code>）</p>
+<h3>时代 5：一个运行器，更少界面（2026-05 → 2026-11）</h3>
+<p>最终的赌注是整合：保留一个强大的运行器，并移除支线任务。团队终止了 CGO 引擎桥接，移除了 <code>cmd/</code> 中的内置代理（<code>c16bf989</code>），移除了 MLX 图像生成（<code>4713800b</code>），添加了服务端 MLX 导入并放弃了一条 GGUF 转换路径（<code>98acec40</code>），并清理了无用的分词器和 <code>ml/</code> 代码（<code>bef41f71</code>）。GGUF 是一种常见的模型文件格式；在这里放弃一条转换路径意味着产品正在收窄其保留开放的模型大门。当前工作与其说是“添加另一个界面”，不如说是“让主路径显而易见且维护成本低廉”。</p>
+<pre class="mermaid">flowchart LR
+  A["Many runners"] --> B["Drop CGO engines"]
+  B --> C["llama-server path"]
+  C --> D["Fewer surfaces"]
+</pre>
+<p><strong>转折点：</strong> 还没有收尾转折；当前时代仍在修剪实验，并围绕 llama-server 和 MLX 收窄运行器的叙事。</p>
+<h2>角色与基调</h2>
+<h3>时代 1：让它在本地运行</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>Michael Yang (32.4%) — 核心引擎和服务器管道工；推动了 llama.cpp 封装、模型下载以及进度/聊天管道。</li>
+<li>Jeffrey Morgan (25.4%) — 创始人；塑造了 Go 引擎、CLI、桌面应用和发布脚本的整体形态。</li>
+<li>Bruce MacDonald (16.7%) — 早期共同构建者；维持了 CLI、模型下载和 llama.cpp 运行器正常工作。</li>
+<li>Matt Williams (6.2%) — 文档与示例负责人；编写教程、清理 API 文档，并扩展了 Python/TypeScript 示例。</li>
+<li>Michael Chiang (3.5%) — 文档与示例贡献者；协助编写 Modelfile 文档、示例、图标和社区链接。</li>
+</ul>
+<p><em>一个紧密、由创始人领导的核心：Jeffrey Morgan 和 Michael Yang 占抽样提交的 58%，Bruce MacDonald 稳居第三；其余是由文档/示例贡献者组成的薄薄一圈。</em></p>
+<p><strong>基调：</strong></p>
+<ul>
+<li>服务器、API 与 CLI 管道 (34%) — 路由、API 客户端、pull/push 命令、模型创建和聊天端点——让本地运行可用的机制。</li>
+<li>文档、示例与社区 (25%) — 人们尝试自己运行模型时的安装指南、Modelfile 文档、教程和社区集成。</li>
+<li>桌面应用与发布打包 (16%) — 系统托盘应用、自动更新、安装程序、Dockerfiles 和公证，用于把本地构建装到机器上。</li>
+<li>本地推理与 GPU 运行时 (14%) — 封装 llama.cpp、加载模型、停止条件、GPU 内存检查以及 cgo/子进程工作。</li>
+<li>项目维护与依赖更新 (11%) — 合并清理、go mod tidy、CVE 升级以及 linter/配置整理。</li>
+</ul>
+<p><em>大部分工作是围绕本地模型的管道——服务器路由、CLI 命令、下载——同时文档和示例不断增长以让设置不那么繁琐，而 llama.cpp 运行时仍是较小但关键的一部分。</em></p>
+<h3>时代 2：让它成为真正的产品</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>Daniel Hiltgen (28%) — 负责显卡支持、动态加载和构建/发布管道，使模型能在 CUDA、ROCm、Metal 和 CPU 上运行。</li>
+<li>Michael Yang (28%) — 持续推动模型管道——服务器处理器、转换、模板，以及将模型文件变成可运行产品的 CLI。</li>
+<li>Jeffrey Morgan (17%) — 创始人；引导产品界面和运行时默认值，从 API 行为到模型支持和文档。</li>
+<li>Patrick Devine (5%) — 处理 CLI 易用性、文档与故障排查、图像处理以及模型转换后续工作。</li>
+<li>Blake Mizerany (2%) — 收紧模型命名和存储类型，使清单和摘要行为可预测。</li>
+</ul>
+<p><em>一个紧密的三人核心现在承担了大部分提交——Daniel 和 Michael 各约 28%，创始人 Jeffrey 紧随其后——还有一长串专家和社区文档贡献者。</em></p>
+<p><strong>基调：</strong></p>
+<ul>
+<li>GPU 与运行时管道 (32%) — 显卡支持和模型运行时管道：CUDA/ROCm/Metal 检测、动态加载、内存适配和运行器修复。</li>
+<li>API 与模型兼容性 (24%) — OpenAI 兼容端点、服务器路由、模型转换与导入、聊天模板和嵌入。</li>
+<li>桌面应用、安装程序与发布自动化 (17%) — 托盘应用、Windows 生命周期、Docker 和安装脚本、CI 以及跨平台构建。</li>
+<li>可靠性、测试与清理 (15%) — 竞态修复、lint 检查、单元和集成测试、重构以及错误/日志清理。</li>
+<li>文档、示例与社区集成 (12%) — README 和文档更新、示例应用，以及源源不断的社区集成链接。</li>
+</ul>
+<p><em>基调是产品化：让 Ollama 在更多硬件上运行，并让安装变得普通，同时 API 和模型兼容层成长为其他应用可以构建的基础。</em></p>
+<h3>时代 3：掌控引擎</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>Michael Yang (18%) — 负责模型架构、分词器，以及新 Go 引擎的视觉和采样路径。</li>
+<li>Daniel Hiltgen (16%) — 持续推动引擎构建、GPU 发现、CI 和新运行器跨平台接线。</li>
+<li>Jesse Gross (14%) — 负责新引擎中的运行器行为、KV 缓存内部和性能修复。</li>
+<li>Jeffrey Morgan (9%) — 创始人；仍然亲力亲为于 llama/GGML 集成、解析器、工具和发布修复。</li>
+<li>Patrick Devine (4%) — 处理模型转换、API/CLI 边界以及思考模式/OpenAI 行为。</li>
+</ul>
+<p><em>时代 2 的 Daniel/Michael 产品核心让位于四人引擎核心——Michael、Daniel、Jesse 和创始人 Jeffrey——Patrick Devine 和 Devon Rifkin 以 4% 并列紧随其后。</em></p>
+<p><strong>基调：</strong></p>
+<ul>
+<li>引擎与模型内部 (36%) — 新的 Go 运行器、模型架构、GGML 张量库、KV 缓存工作内存、采样、视觉和转换工作。</li>
+<li>文档与社区目录 (23%) — README 集成列表、模型公告和技术文档保持稳定的侧通道。</li>
+<li>服务器、API 与 CLI (19%) — 结构化输出、工具调用流式传输、OpenAI 兼容性、CLI 修复以及调度器/错误行为。</li>
+<li>硬件与构建矩阵 (16%) — GPU 发现、CUDA/ROCm/Vulkan/Jetpack 支持、CI 发布和跨平台集成测试。</li>
+<li>清理与依赖维护 (6%) — 依赖升级、lint/测试重构和小型代码清理。</li>
+</ul>
+<p><em>与早期“让它运行”和产品打磨时代相比，重心转移到掌控引擎室——运行器/模型内部和硬件/构建管道——而 API 打磨和社区文档让表面保持可用。</em></p>
+<h3>时代 4：触达更多硬件</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>Daniel Hiltgen (19%) — 维持硬件底线：GPU 发现、CUDA/ROCm/Vulkan/Metal 构建，以及每个后端背后的运行器管道。</li>
+<li>Parth Sareen (16%) — 构建入口：<code>ollama launch</code>、TUI/配置流程，以及 Claude、Codex、OpenClaw 和其他工具的设置路径。</li>
+<li>Jeffrey Morgan (11%) — 推动模型接入和图像生成实验，从 GLM/Qwen 支持到 MLX 和服务器端修复。</li>
+<li>Jesse Gross (9%) — 负责 MLX 运行器内部——缓存、调度、内存，以及保持 Apple 芯片推理稳定的小修复。</li>
+<li>Eva Ho (8%) — 打磨桌面应用和启动体验——UI 修复、设置、模型下载和集成设置。</li>
+</ul>
+<p><em>一个紧密的五人核心承担了该时代约 64% 的工作——不再由创始人领导，Daniel 和 Parth 领先，还有一长串专家和文档贡献者填补剩余部分。</em></p>
+<p><strong>基调：</strong></p>
+<ul>
+<li>硬件与运行器管道 (21%) — GPU 检测、计算后端（CUDA/ROCm/Vulkan/Metal）、内存适配、调度器和运行器修复，让更多机器真正运行起来。</li>
+<li>桌面应用、API 与云兼容性 (19%) — 桌面应用、OpenAI/Anthropic 兼容端点、云代理和中间件，让其他工具更容易接入 Ollama。</li>
+<li>模型支持、解析器与分词器 (16%) — 新架构、用于工具调用和思考的渲染器/解析器、分词器和转换修复——让新模型可用的兼容层。</li>
+<li>MLX 与 Apple 芯片/图像生成 (16%) — MLX 运行器（Apple 的机器学习栈）、图像生成以及 Apple 构建/加载工作，探索服务器之外的本地 AI。</li>
+<li>启动器与集成 (15%) — <code>ollama launch</code> 命令、TUI/配置流程，以及面向 Claude、Codex、OpenClaw、Cline 和 VSCode 的一键设置，把 CLI 变成了入口。</li>
+</ul>
+<p><em>基调是广度：开放更多硬件路径和更多接触产品的方式，使 Ollama 成为一个本地 AI 平台，在一个启动器背后有多个运行器。</em></p>
+<h3>时代 5：一个运行器，更少表面</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>Daniel Hiltgen (38%) — 引擎枢纽：承担 MLX/llama-server 更新、GPU 和构建管道，以及大部分运行器加固工作。</li>
+<li>Parth Sareen (15%) — 持续推动启动器和应用集成——Claude Code、Codex/ChatGPT、OpenCode 和代理清理——让这一个运行器仍可从其他工具使用。</li>
+<li>Eva H (12%) — 负责大部分应用/启动器体验和集成文档，尤其是桌面引导和 Claude/ChatGPT/OpenCode 打磨。</li>
+<li>Jesse Gross (11%) — 深入 MLX 运行器内部——缓存、投机解码、结构化输出和音频/媒体——保持本地引擎快速稳定。</li>
+<li>Patrick Devine (4%) — 处理模型转换、llama-server 升级、嵌入和路由修复——模型与运行器之间的连接组织。</li>
+</ul>
+<p><em>一个紧密、由工程师领导而非创始人领导的核心：Daniel 是占 38% 的枢纽，Parth、Eva 和 Jesse 覆盖启动器、应用和 MLX 运行器工作，而创始人 Jeffrey 以约 4% 紧随其后。</em></p>
+<p><strong>基调：</strong></p>
+<ul>
+<li>本地引擎与 MLX 运行器 (44%) — Daniel 和 Jesse 保持唯一本地引擎快速：MLX（Apple 芯片运行器）更新、llama.cpp 升级、缓存、投机解码、结构化输出以及 GPU/构建管道。</li>
+<li>启动器与应用集成 (27%) — Parth、Eva 和 Jonathan 让这一个运行器可从 Claude Code、Codex/ChatGPT、OpenCode 和桌面应用访问，包括 API 兼容性修复。</li>
+<li>模型支持与转换 (12%) — 添加值得保留的模型类型——语音、视觉、嵌入、决策模型——并将 GGUF（常见模型文件）转换收窄到受支持路径。</li>
+<li>整合与清理 (10%) — 支线任务被显式关闭：旧的 CGO 引擎桥接、内置代理、MLX 图像生成、OCI rootfs 和已弃用的 API 开关。</li>
+<li>文档与社区 (7%) — 文档围绕剩余集成和云退役重新组织，并更新 README 和社区链接。</li>
+</ul>
+<p><em>核心主题是整合——关闭支线表面并让主路径显而易见——但日常工作仍是加固一个运行器并将客户端接到它上面，同时清理和文档修剪边缘。</em></p>
+<h2>墓地</h2>
+<h3>⚰ runner：移除 CGO 引擎，GGML 模型仅使用 llama-server（#16031）</h3>
+<p><em>2026-05-29 · <code>9db4bdb</code> · 862 个文件 · <code>/</code></em></p>
+<p><strong>它曾是什么：进程内引擎。</strong> Ollama 过去在自己的进程内运行 GGUF 模型（llama.cpp 使用的文件格式）：一个 CGO runner（让 Go 调用 C/C++ 代码的桥接层）、一份随源码引入的 llama.cpp 及其 GGML 数学库副本、Go 模型实现，以及一个示例，全都放在仓库里。</p>
+<p><strong>他们曾相信：拥有整套技术栈能换来速度。</strong> 如果团队维护自己的 llama.cpp 副本并自行编写 Go 模型代码，就能不依赖外部服务器来调优硬件支持和模型特性，让 Ollama 成为一个能覆盖更多机器的本地 AI 平台。</p>
+<p><strong>它为何消亡：上游超越了副本。</strong> 每个 llama.cpp 修复和每个模型特性都必须重新移植到进程内的 CGO/Go 路径，而 llama-server——由上游 llama.cpp 构建的独立进程——可以直接获得这些改进；团队让它成为唯一的 GGUF 引擎，并为 safetensor 模型保留 MLX（Apple 的框架）。</p>
+<p><strong>它意味着什么：编排，而不是克隆。</strong> 产品现在押注于成为围绕上游引擎的本地 AI 启动器和兼容层，而不是拥有每个推理内核；它自己的代码转向发现、runner 和模型处理。</p>
+<pre class="mermaid">flowchart LR
+  A["Ollama old"] --> B["CGO runner"]
+  B --> C["Vendored llama.cpp"]
+  D["Ollama new"] --> E["llama-server"]
+  E --> F["Upstream llama.cpp"]
+</pre>
+<p><em>名称：</em> 自研 Runner。 <em>标语：</em> 当拥有引擎代价过高时。 <em>墓志铭：</em> 它在 Ollama 内部运行模型，直到上游跑得更快。</p>
+<h3>⚰ app：移除旧版基于 JavaScript 的 macOS 应用源代码（#13067）</h3>
+<p><em>2025-11-13 · <code>54a76d3</code> · 31 个文件 · <code>macapp/</code></em></p>
+<p><strong>它曾是什么：可点击的 Mac 之家。</strong> 它把本地模型服务器包装进一个 TypeScript/React Electron 应用（桌面窗口中的 Web 代码），包含 <code>src/app.tsx</code>、托盘图标、安装程序，以及内部打包的 <code>ollama</code> 二进制文件。</p>
+<p><strong>他们曾相信：本地模型应该待在菜单栏里。</strong> README 承诺“运行模型的桌面体验”，所以赌注是：一个托盘加窗口的应用会让从不打开终端的 Mac 用户觉得本地 AI 很正常。</p>
+<p><strong>它为何消亡：Go 应用取代了它。</strong> 提交信息说这份 JavaScript 源代码已被“<code>app</code> 目录中的新 Go 版本”取代，因此 Mac 体验保留了下来，而这个代码库被移除。</p>
+<p><strong>它意味着什么：桌面保留，技术栈改变。</strong> Ollama 仍然想要一个桌面界面，但它希望该界面共享 Go 核心，而不是携带一个独立的 JavaScript/Electron 应用。</p>
+<p><em>名称：</em> 旧 Mac 包装器。 <em>标语：</em> 当 Mac 应用学会 Go。 <em>墓志铭：</em> 它给了 Ollama 一张友好的 Mac 面孔，然后退到一旁，让 Go 应用戴上它。</p>
+<h3>⚰ app：在 'app' 下添加 macOS 和 Windows 应用代码（#12933）</h3>
+<p><em>2025-11-04 · <code>d3b4b99</code> · 23 个文件 · <code>app/</code></em></p>
+<p><strong>它曾是什么：Windows 托盘助手。</strong> 它于 2025 年 11 月 4 日被删除，是时钟旁的小图标——由 <code>app/lifecycle</code> 和 <code>app/tray</code> 支撑——用于启动和停止本地 Ollama 服务器、写日志、查找安装路径，以及检查更新。</p>
+<p><strong>他们曾相信：本地 AI 服务器应该是一个安静的实用工具。</strong> 像打印机驱动一样，它应该待在托盘里，让引擎保持运行，并且不碍事，直到有人需要启动、停止或更新它。</p>
+<p><strong>它为何消亡：托盘对这个产品来说太小了。</strong> 同一个提交添加了一个完整的桌面外壳——原生 macOS 和 Windows 应用代码、webview UI（包裹网页的窗口）、用于聊天的本地存储、内嵌服务器，以及工具——所以旧的托盘菜单被一个可以显示聊天、模型、设置和下载的窗口取代了。</p>
+<p><strong>它意味着什么：桌面成为一等界面。</strong> 产品不再只是一个带托盘菜单的后台本地服务器；它正在变成一个完整的本地 AI 应用，在一个启动器背后有多个 runner。</p>
+<p><em>名称：</em> 托盘图标。 <em>标语：</em> 当后台助手长出一个窗口。 <em>墓志铭：</em> 它让引擎保持温暖，直到应用学会说话。</p>
+<h3>⚰ tools：放宽工具解析以允许更多格式（#11030）</h3>
+<p><em>2025-06-12 · <code>9f8a18e</code> · 22 个文件 · <code>tools/</code></em></p>
+<p><strong>它曾是什么：工具调用的翻译器。</strong> 工具调用是指聊天模型请求应用运行诸如 <code>get_weather</code> 之类的函数；这个 2025 年 6 月 12 日的提交删除了旧的 <code>tools_utils.go</code> 辅助层，以及按模型划分的 <code>tools/testdata/*.gotmpl</code> 和 <code>.out</code> 测试夹具，这些夹具用于检查 Mistral、Qwen、Llama、Command-R 等的翻译。</p>
+<p><strong>他们曾相信：每个模型家族都说不同的方言。</strong> 如果团队为每种新方言编写解析器和预期输出夹具，工具调用就能在整个本地模型世界中继续工作。</p>
+<p><strong>它为何消亡：方言列表增长到超出了手写短语手册。</strong> <code>tools/template.go</code> 中的替代方案会读取模型的 Go 聊天模板，找到 <code>.ToolCalls</code> 块，并取它前面的任意标签，因此新的模型格式不再需要自定义解析器和夹具。</p>
+<p><strong>它意味着什么：读取模型，而不是记住它。</strong> 工具支持现在来自模型自带的模板，符合团队更大的赌注：他们可以拥有引擎，并通过一条路径让许多格式工作。</p>
+<p><em>名称：</em> 短语手册书架。 <em>标语：</em> 当每个模型都需要自己的翻译器。 <em>墓志铭：</em> 它教会了每种方言，直到一个模板读取器让书架变得不再必要。</p>
+<h3>⚰ 子进程 llama.cpp 服务器（#401）</h3>
+<p><em>2023-08-30 · <code>42998d7</code> · 21 个文件 · <code>llm/</code></em></p>
+<p><strong>它曾是什么：进程内引擎。</strong> 大约 44,000 行 llama.cpp 和 ggml C/C++ 代码——真正把提示词变成 token（模型输出的小段文本）的部分——位于 <code>llm/</code> 中，藏在 Go 绑定（<code>llama.go</code>、<code>llama_darwin.go</code>）之后，并通过 CGO 直接编译进 Ollama 二进制文件，CGO 是 Go 通往 C 的桥接；该提交把这一切全部删除，同时删除了 API 中的 <code>sample_count</code> 和 <code>sample_duration</code> 字段。</p>
+<p><strong>他们曾相信：一次下载，零活动部件。</strong> 如果推理引擎住在 Ollama 进程内部，那么本地运行模型就意味着一个自包含程序——无需额外安装、启动任何东西，也无需与应用保持同步。</p>
+<p><strong>它为何消亡：分叉税。</strong> 维持一份私有的 llama.cpp 副本意味着要手动吸收每个上游变更和每个 GPU 后端（Metal、CUDA、OpenCL、MPI）；该提交以此换来了一个 git 子模块、一个 <code>go generate</code> 构建步骤，以及一个作为子进程启动的 llama.cpp runner——一个由 Ollama 启动、与之通信，并在关闭时杀掉的独立程序。</p>
+<p><strong>它意味着什么：编排，而不是编译。</strong> Ollama 不再拥有引擎源代码，而开始拥有围绕它的产品——模型下载、管理，以及干净的本地 API。</p>
+<pre class="mermaid">flowchart LR
+A["Ollama server"] --> B["Spawn llama runner"]
+B --> C["Load ggml model"]
+C --> D["Stream tokens back"]
+A --> E["Kill runner on shutdown"]
+</pre>
+<p><em>名称：</em> 内部引擎。 <em>标语：</em> 当引擎移出二进制文件。 <em>墓志铭：</em> 它从二进制文件内部生成每个 token，直到团队决定引擎应该待在车库里。</p>
+<h3>⚰ server：移除未使用的 internal/ 代码（#17071）</h3>
+<p><em>2026-07-07 · <code>f3d69a3</code> · 18 个文件 · <code>server/internal/</code></em></p>
+<p><strong>它曾是什么：第二个模型文件缓存。</strong> 被删除的 <code>server/internal/cache/blob</code> 是一个完整的磁盘存储，用于模型文件（称为 blob）以及命名它们的小型指针文件（manifest），以 SHA-256 指纹为键——一种根据内容标识文件的哈希——布局为 <code>blobs/sha256-&lt;digest&gt;</code> 和 <code>manifests/&lt;host&gt;/&lt;namespace&gt;/&lt;name&gt;/&lt;tag&gt;</code>，带有 <code>Put</code>、<code>Get</code>、<code>Import</code>、<code>Resolve</code>、<code>Link</code> 和 <code>Unlink</code> 操作，并配有一些小型内部辅助程序，用于名称解析、重试、字符串处理、行同步和测试工具：18 个文件共 2,770 行，包括一个 688 行的测试套件。</p>
+<p><strong>他们曾相信：存储值得一次仔细的重写。</strong> 解析模型名称会读取其 manifest、对其进行哈希，并复制到 blob 存储中，以便之后可以通过指纹获取；写入受到保护，避免两个下载互相覆盖；名称大小写被保留，但被视为不重要。这是一个衣帽寄存处，它按你的外套是什么材质来贴标签，而不是按你的票据。</p>
+<p><strong>它为何消亡：它从未被接入。</strong> <code>server/internal/</code> 之外没有任何东西调用这个缓存——运行中的服务器仍使用现有存储路径——所以团队没有迁移，而是删除了完全构建好的备用品。</p>
+<p><strong>它意味着什么：整合重于优雅。</strong> 在“一个 runner，更少表面”的时代，即使测试良好的代码，如果不在主路径上，也是一种负担；产品正在选择更少、更明显的部件来维护。</p>
+<pre class="mermaid">flowchart LR
+    A["Model name"] --> B["Manifest file"]
+    B --> C["SHA-256 digest"]
+    C --> D["Blob on disk"]
+</pre>
+<p><em>名称：</em> 备用缓存。 <em>标语：</em> 当一个更干净的缓存从未被接入。 <em>墓志铭：</em> 一间完全整理好的储藏室，服务器却从未找到它的门。</p>
+
+</body>
+</html>

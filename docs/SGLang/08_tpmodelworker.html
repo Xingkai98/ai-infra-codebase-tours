@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TpModelWorker</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: TpModelWorker</h1>
+<h2>一个开端问题</h2>
+<p>假设你要用 8 张 GPU 跑一个 70B 模型。模型太大，单卡装不下；但用户只看到一个 API，它不关心后面有几张卡、怎么切的。你要想办法让 8 个进程看起来像<strong>一台机器</strong>：每个进程只拿到自己那一份权重，跑自己那一份前向，然后把结果凑起来。</p>
+<p>可是“凑起来”这件事每个进程都得知道：什么时候 all-reduce？跟谁 all-reduce？tokenizer 放在哪张卡？采样种子要不要统一？LoRA 是新加的还是旧的？权重怎么在不停机的情况下热更新？如果让 8 个进程各自写一遍，不出一个月就会有人漏掉某个同步点，然后生成结果在某个 rank 上悄悄和别的不一样。</p>
+<p><code>TpModelWorker</code> 就是解决这件事的。它像流水线上的<strong>车间班组长</strong>：一个班组长只管自己这台机器和它的工位（一张 GPU、一个 <code>ModelRunner</code>、一份 KV 池），班组之间的协作靠班长之间的对讲机（NCCL 组）完成。厂长（调度器）只要冲所有班组长喊一声“开始干活”，剩下的班组内部流程不需要厂长操心。</p>
+<p>读完本章，你会明白三件事：</p>
+<ol>
+<li><code>TpModelWorker</code> 到底比 <code>ModelRunner</code> 多了哪些“进程级职责”——随机种子、tokenizer、权重 / LoRA 的同步；</li>
+<li>为什么“构造顺序”在它身上比在别的类上更敏感（谁先建、谁后建会决定能否启动）；</li>
+<li>权重热更新和 LoRA 加载为什么都在它这里收口，而不是在 <code>ModelRunner</code> 里。</li>
+</ol>
+<h2>它到底持有什么</h2>
+<p>先定位这个类。打开 <code>python/sglang/srt/managers/tp_worker.py:291</code>，会看到：</p>
+<pre><code class="language-python">class TpModelWorker(BaseTpWorker):
+    &quot;&quot;&quot;A tensor parallel model worker.&quot;&quot;&quot;
+</code></pre>
+<p>注意它在 <code>managers/</code> 目录下，不在 <code>model_executor/</code> 下。这不是随手一放——<code>managers</code> 是“进程级协调层”，<code>model_executor</code> 是“单卡执行层”。<code>TpModelWorker</code> 是<strong>一张 GPU 的进程入口</strong>，它内部才持有真正的执行者 <code>ModelRunner</code>。</p>
+<p>它的构造函数形参可以分成三类：</p>
+<ul>
+<li><strong>全局输入</strong>：<code>server_args</code>、<code>gpu_id</code>、<code>nccl_port</code>；</li>
+<li><strong>共享资源注入</strong>：<code>req_to_token_pool</code> 和 <code>token_to_kv_pool_allocator</code>——草稿 worker 会复用目标 worker 的这两样东西，而不是自己再开一份；</li>
+<li><strong>角色标记</strong>：<code>is_draft_worker</code>、<code>is_multi_layer_eagle</code>——同一个类承担“目标模型”和“草稿模型”两种角色。</li>
+</ul>
+<p>另外，<code>model_runner_list</code> 是一个容易忽略但很关键的字段（<code>python/sglang/srt/managers/tp_worker.py:327</code>）：</p>
+<pre><code class="language-python">self.model_runner_list: List[ModelRunner] = []
+</code></pre>
+<p>它让一个 <code>TpModelWorker</code> 可以持有多个 <code>ModelRunner</code>，为 MTP（multi-layer Eagle）或 dLLM 这类“同一进程里放主干 + 草稿层”的场景做准备。</p>
+<h2>构造流程：从参数到“第一个可用的前向”</h2>
+<p><code>TpModelWorker.__init__</code> 的顺序很讲究。它先把参数存下来，然后进入模型配置、<code>ModelRunner</code>、MTP、dLLM 这几段初始化：</p>
+<pre><code class="language-python">self.model_runner_list: List[ModelRunner] = []
+
+self._init_model_config()
+self._init_model_runner()
+
+if is_multi_layer_eagle:
+    self._init_multi_layer_eagle_model_runners()
+
+self._init_dllm_algorithm()
+</code></pre>
+<p>为什么拆成 <code>_init_model_config</code> 和 <code>_init_model_runner</code> 两个门槛？因为模型结构解析（<code>config</code>）可以先完成，让 <code>ModelRunner</code> 拿去做参数推导；而权重真正加载到 GPU、通信组真正可用，要等 <code>ModelRunner</code> 构造完成。如果有 MTP 或 dLLM，还要在这两条基础之后按顺序追加 <code>ModelRunner</code>——<code>model_runner_list</code> 就是给这种“一条链上有多个 runner”的场景准备的。阅读 <code>graph_memory_usage</code> 之类的属性时，会看到 <code>self.model_runner_list or [self.model_runner]</code> 这种写法，意思就是“如果有多个 runner，就把它们的统计合起来；没有就用单 runner 的”。</p>
+<p>接着是 tokenizer。这里有一个明确分支（<code>python/sglang/srt/managers/tp_worker.py:337</code>）：当 <code>skip_tokenizer_init</code> 为真，或当前 worker 是草稿 worker 时，tokenizer 和 processor 都置空。草稿 worker 不加载 tokenizer，原因写在旁边（<code>python/sglang/srt/managers/tp_worker.py:340</code>）：草稿模型永远看的是目标 worker 已经 tokenize 好的 <code>input_ids</code>，再挂一份纯属浪费 CPU 内存。多模态模型则走 <code>get_processor</code>，普通模型走 <code>get_tokenizer</code>。</p>
+<p>然后是设备与通信组：</p>
+<pre><code class="language-python">self.device = self.model_runner.device
+self.pp_group = get_parallel().pp_group
+self.world_group = get_parallel().world_group
+</code></pre>
+<p><code>pp_group</code> 是流水线并行组，<code>world_group</code> 是全局组。TP 通信本身在 <code>ModelRunner</code> 的线性层里走 <code>tp_group</code>，这里是进程级的组，用于构造阶段的对齐。</p>
+<p>最后是随机种子同步。正常路径是在 <code>world_group</code> 上做一次 broadcast，然后调用 <code>set_random_seed</code> 把种子装进当前进程（<code>python/sglang/srt/managers/tp_worker.py:399</code>）。但分支里要特别处理两种情况：<code>ep_joiner</code> 是弹性扩容进来的进程，没赶上第一次 broadcast；PP+spec 的草稿 worker 只存在于最后一个 PP stage，其它 stage 根本没这个进程，如果进 world broadcast 会死锁，所以退化成“在 stage 内的 TP 组里同步”。这背后的原则很硬：<strong>所有 TP worker 的采样种子必须一致</strong>，否则第 8 张卡和第 3 张卡可能用不同随机数采出不同 token，整条流水线的输出立刻对不上。</p>
+<h2>前向：<code>forward_batch_generation</code> 与 <code>forward_batch_embedding</code></h2>
+<p><code>BaseTpWorker</code> 定义了两个抽象入口：生成前向和 <code>model_runner</code> property。为什么 <code>model_runner</code> 是 abstract property 而不是具体字段？因为子类可能是 <code>TpModelWorker</code>（持有单 <code>ModelRunner</code>），也可能是 spec worker（可能持有多个 <code>ModelRunner</code>，需要在 <code>model_runner_list</code> 上做切换）。把“怎么拿到当前正在跑的那个 runner”塞进 property，抽象层就不需要知道内部结构。</p>
+<p><code>forward_batch_generation</code> 的<strong>具体实现</strong>在本章片段中不完整，待核；但它的契约是清晰的：吃一个 <code>ForwardBatch</code>，走 <code>model_runner.forward(forward_batch)</code>，返回一个 <code>GenerationBatchResult</code>。返回结构里既带 token 也带 logprobs。对比 <code>forward_batch_embedding</code>（<code>python/sglang/srt/managers/tp_worker.py:281</code>）：</p>
+<pre><code class="language-python">forward_batch = ForwardBatch.init_new(
+    batch,
+    self.model_runner,
+    return_hidden_states_before_norm=False,
+)
+output = self.model_runner.forward(forward_batch)
+return output.logits_output, output.can_run_graph
+</code></pre>
+<p>这两个方法的差别，恰好划出了“生成”和“嵌入”两条路径在 GPU 层的分叉：生成路径的 <code>ForwardMode</code> 会被标成 <code>EXTEND</code> / <code>DECODE</code>，由 <code>BaseRunner</code> 决定走 eager 还是 CUDA graph；嵌入路径只走一次 <code>EXTEND</code>，不采样，直接返回 <code>logits_output</code>。</p>
+<p>注意 <code>can_run_graph</code> 的返回。<code>forward_batch_embedding</code> 把“这次前向能不能进 CUDA graph”这个判断也一并带回来，是因为上游调度器需要根据这个决定下一次走 graph 还是走 eager。这个信号的存在提醒我们：<code>TpModelWorker</code> 并不是一个只负责“跑完就完事”的壳，它需要把执行细节反向汇报给调度层。</p>
+<h2>一张 TP worker 的“一天”</h2>
+<p>下面这张时序图把本章出现的活动按顺序串起来（<code>TpModelWorker</code> 与它的 peer 之间的交互只是一个简化视图，真实通信发生在 <code>ModelRunner</code> 的线性层里）：</p>
+<pre class="mermaid">sequenceDiagram
+    participant S as Scheduler
+    participant W as TpModelWorker
+    participant R as ModelRunner
+    participant P as Peer workers
+    S->>W: forward batch
+    W->>R: hand batch to runner
+    R->>R: run local layers on this GPU slice
+    R->>P: all reduce hidden states
+    P-->>R: reduced hidden states
+    R-->>W: logits and token ids
+    W-->>S: generation result
+</pre>
+<p>这张图想强调的是“边界”：<code>Scheduler</code> 只看 <code>TpModelWorker</code>；<code>TpModelWorker</code> 只看 <code>ModelRunner</code>；真正的 peer 通信藏在 <code>ModelRunner</code> 的 <code>tp_group</code> 里。</p>
+<h2>权重热更新：为什么都收口在 <code>BaseTpWorker</code></h2>
+<p><code>BaseTpWorker</code> 把三条权重相关的链路都平铺到同一个抽象层上。</p>
+<p>第一条是<strong>建组</strong>。<code>init_weights_update_group</code> 把训练框架传来的地址、端口、rank offset、world size、组名和 backend 交给 <code>model_runner.weight_updater</code>（<code>python/sglang/srt/managers/tp_worker.py:156</code>）。这是一次性开销，建好之后后续更新可以复用。</p>
+<p>第二条是<strong>远端实例建组 + 发权重</strong>。<code>init_weights_send_group_for_remote_instance</code> 和 <code>send_weights_to_remote_instance</code> 分别对应“建发送组”和“按组名把权重推过去”；其中发送入口在 <code>python/sglang/srt/managers/tp_worker.py:190</code>。建组与发送分开后，训练框架可以在训练开始时建一次组，之后每个 step 只发一次权重，省掉反复建组的开销。</p>
+<p>第三条是<strong>取回</strong>。<code>get_weights_by_name</code> 走 <code>weight_exporter</code>，让上层可以按参数名把某一份权重取回来。</p>
+<p>为什么这些操作放在 <code>TpModelWorker</code> 而不是 <code>ModelRunner</code>？因为<strong>建组需要知道“这一组里有谁”</strong>——<code>master_address</code>、<code>world_size</code>、<code>rank_offset</code> 这些元信息不属于模型执行层，属于“进程级拓扑”。如果放到 <code>ModelRunner</code> 里，每换一个训练框架就要改一次执行层的代码；放到 <code>TpModelWorker</code>，训练框架只需要发几条 <code>ReqInput</code> 到调度器，调度器广播给所有 worker，worker 内部再调 <code>model_runner.weight_updater</code>。这是一个很典型的“把拓扑元数据留在协调层、把张量操作留给执行层”的切分。</p>
+<p>这里还有一个非常容易被忽略的细节：<code>deserialize_own_rank</code>（<code>python/sglang/srt/managers/tp_worker.py:202</code>）。它只反序列化当前 rank 的那一份 payload：</p>
+<pre><code class="language-python">return MultiprocessingSerializer.deserialize(
+    serialized_named_tensors[
+        parallel.tp_size * parallel.pp_rank + parallel.tp_rank
+    ]
+)
+</code></pre>
+<p>这个下标不是性能优化，而是<strong>语义必须</strong>：如果某个 rank 反序列化了别人的 payload，producer 端的 CUDA-IPC 引用计数会失衡，后面一旦某个 tensor 被释放，要么早释放要么泄漏。因此每个 rank 只能碰属于自己的那一份。</p>
+<h2>LoRA 加载：三段式</h2>
+<p>LoRA 的加载路径和权重的“发 / 收”是同一套模式，但多了一步校验。普通入口在 <code>python/sglang/srt/managers/tp_worker.py:220</code>：</p>
+<pre><code class="language-python">def load_lora_adapter(self, recv_req: LoadLoRAAdapterReqInput):
+    result = self.model_runner.load_lora_adapter(recv_req.to_ref())
+    return result
+</code></pre>
+<p>如果是从张量加载，会先反序列化当前 rank 的 payload，再把“打平的张量桶”还原成字典。<code>flattened_bucket</code> 是训练框架侧常用的高效传输格式，能减少 IPC 头的开销。然后是可选的 checksum 校验（<code>python/sglang/srt/managers/tp_worker.py:242</code>）：对期望 checksum 里的每个张量计算 sha256，发现值不一致、缺失或多余就抛 <code>RuntimeError</code>。这段校验的意义不是“防御性编程”这么简单，而是因为 LoRA 是<strong>后挂载</strong>的，来源通常是训练框架临时塞过来的张量；一旦某个 rank 收到的字节和一个字节不同，后面每一次前向都会 subtly wrong，而且极难复现。权重加载走的是“从 GPU 直接 IPC”，路径短、出错概率低，所以只靠 CUDA-IPC 的引用计数保护就够了。</p>
+<p>校验通过后，再把张量和配置交给 <code>model_runner.load_lora_adapter_from_tensors</code>，把 TP 切分留给 <code>ModelRunner</code>；切片逻辑在 LoRA 层内部完成，本章不展开。</p>
+<h2>设计取舍</h2>
+<p><strong>第一，为什么不把 tokenizer 放进 <code>ModelRunner</code>？</strong> 因为 <code>ModelRunner</code> 是“每 GPU 一份的执行者”，它的生命周期和 GPU 绑定；tokenizer 是 CPU 侧、跨 rank 共享的请求解析工具。如果放在 <code>ModelRunner</code>，8 张卡会各自加载一份 tokenizer，浪费几十 MB 不说，还要担心“用户请求到 rank 0 的 tokenizer 里被 tokenize 完后怎么广播给其它 7 张卡”。现在放在 <code>TpModelWorker</code>（而且草稿 worker 直接置空，见 <code>python/sglang/srt/managers/tp_worker.py:337</code> 和 <code>python/sglang/srt/managers/tp_worker.py:340</code>），路径短、责任也清晰。代价是：如果以后想让所有 rank 都能应付“引擎直连”的场景，得再加一条“tokenizer 副本按需懒加载”的分支；当前请求入口的 tokenizer 究竟由哪一层最终负责，本章片段外，待核。</p>
+<p><strong>第二，为什么 <code>model_runner_list</code> 而不是单 <code>model_runner</code>？</strong> MTP 或 dLLM 在一个 TP worker 里要放多个模型（主干 + 多个草稿层），每个都有独立的 <code>ModelRunner</code>。用 list 把“主干 + 草稿”统一成“同一进程里的一组 runner”，好处是“建组”“权重更新”“LoRA 加载”这类操作天然可以 for-each 循环到每个 runner 上，不需要为 spec 场景另写一套。坏处是所有单 runner 的访问都必须经过 <code>self.model_runner_list or [self.model_runner]</code> 这种兜底，读代码时容易漏。</p>
+<p><strong>第三，为什么随机种子一定要在构造期同步？</strong> 因为采样在 batch 维度上共享同一份 <code>sampling_info</code>。如果 rank A 和 rank B 用不同的 <code>torch.Generator</code> 种子，即使输入 logits 完全一样，采出来的 token id 也可能不同；把种子在启动阶段就对齐，是最便宜也最稳的做法，<code>set_random_seed</code> 放在构造尾部（<code>python/sglang/srt/managers/tp_worker.py:399</code>）正是这个目的。代价是弹性扩容的进程赶不上第一次 broadcast，所以才需要 <code>ep_joiner</code> 分支去复用上一轮已经同步好的种子。</p>
+<p><strong>第四，为什么权重热更新要分“建组”和“发送”两次 RPC？</strong> 建组是一次性开销（NCCL group 初始化），发送是每次更新都要做。分开之后，训练框架可以在训练开始时建一次组，之后每个 step 只发一次 <code>send_weights_to_remote_instance</code>，省掉了反复建组的几十毫秒。代价是必须显式销毁 group，否则 group 会泄漏；因此 <code>BaseTpWorker</code> 还提供了 <code>destroy_weights_update_group</code>。</p>
+<p><strong>第五，负载下的行为</strong>：<code>forward_batch_generation</code> 是同步阻塞调用，一个 worker 同时只能跑一个 batch。Scheduler 想并发，只能起多个 <code>TpModelWorker</code> 副本，每个副本占满一张卡。Ray 侧的注释也说明每个 actor 管理一张 GPU，并运行 Scheduler + TpModelWorker 栈（<code>python/sglang/srt/ray/scheduler_actor.py:34</code>）。这意味着 <strong>TP worker 的数量 = 卡数</strong>，不存在“一个 worker 同时跑多个请求”的并行度。所有并发都靠 batch 内部塞更多请求，而不是靠多个 worker。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>TpModelWorker</code> 和 <code>ModelRunner</code> 的区别是什么？</strong></p>
+<p>答题骨架：<code>TpModelWorker</code> 是“一张 GPU 的进程级协调者”，持有 tokenizer、NCCL 组、随机种子同步逻辑、权重热更新和 LoRA 加载入口；<code>ModelRunner</code> 是“单卡执行者”，持有权重、KV 池、attention backend、runner。前者管生命周期和跨 rank 协同，后者管单次前向怎么算。常见的错误回答是“它们差不多，只是分层”——其实职责完全不同，<code>TpModelWorker</code> 不直接持有权重，<code>ModelRunner</code> 不关心 group 怎么建。</p>
+<p><strong>Q2：为什么 draft worker 不加载 tokenizer？</strong></p>
+<p>答题骨架：草稿模型永远看的是目标模型已经 tokenize 好的 <code>input_ids</code>，不接触原始 prompt。加载 tokenizer 不但浪费 CPU 内存，还会引入“哪个 tokenizer 是权威的”这种歧义——<code>tokenizer_path</code> 始终指向目标模型，草稿 worker 再挂一份只会增加不一致风险。边界是：如果以后想让 draft 独立处理请求，或者让 draft 承担新的输入解析职责，就需要重新设计这条路径；但在当前“目标模型 tokenize、草稿模型消费 token id”的分工下，置空 tokenizer 是正确且更省资源的选择。</p>
+<nav class="bottom"><span><a href="07_attentionbackend.html">← AttentionBackend</a></span><span><a href="09_radixcache.html">RadixCache →</a></span></nav>
+</body>
+</html>

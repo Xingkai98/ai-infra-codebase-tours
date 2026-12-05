@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llama_model</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: llama_model</h1>
+<p>你已经在第 2 章把 4 GB 权重从磁盘搬进了内存，在第 3 章建好了词表。现在 <code>llama-server</code> 收到第一个请求，<code>&quot;今天天气怎么样&quot;</code> 被切成 6 个 token id。接下来要算注意力了。</p>
+<p>可是算之前，代码得先回答一串非常具体的问题：第 17 层的 Q 权重指针是多少？<code>n_head</code> 是 32 还是 40？这个模型用的是 RMSNorm 还是 LayerNorm？<code>n_embd_head_k</code> 和 <code>n_embd_head_v</code> 相等吗？这 32 层里有没有 MoE 专家？</p>
+<p>这些问题的答案不能每次都去翻 GGUF 文件——那太慢了。它们必须被<strong>一次性解析出来、固定在某个对象里</strong>，之后每次推理直接查。这个对象就是本章的主角 <strong><code>llama_model</code></strong>。</p>
+<p>一句话概括：<code>llama_model</code> 是一台<strong>装好的大脑</strong>。它保存静态结构（多少层、多宽）和静态参数（每个权重张量的指针），但<strong>不保存任何运行时状态</strong>——没有&quot;现在读到第几个 token&quot;，没有 KV cache，没有 logits 缓冲。那些属于 <code>llama_context</code>。</p>
+<blockquote>
+<p>本章所有 <code>path:line</code> 基于当前仓库快照，行号仅供参考；函数名和文件名是稳定的锚点。</p>
+</blockquote>
+<h2>4.1 加载流水线：loader 交货，model 上架</h2>
+<p>回到 <code>src/llama.cpp</code> 里的 <code>llama_model_load</code>。这是整个加载流程的中枢，只有二十来行，但每一行都对应一个阶段（<code>src/llama.cpp:270</code> 附近）：</p>
+<pre><code class="language-cpp">llama_model_loader ml(metadata, set_tensor_data, set_tensor_data_ud, fname, splits,
+                      file, params.load_mode, params.check_tensors,
+                      params.no_alloc, params.load_mtp, ...);
+ml.print_info();
+std::unique_ptr&lt;llama_model&gt; model_ptr(llama_model_create(ml, params));
+</code></pre>
+<p>注意这里的分工。第 2 章的 <a href="02_llama_model_loader.html">llama_model_loader</a> 是<strong>仓库管理员</strong>：它拿着文件句柄、装箱单（第 1 章的 <a href="01_gguf_context.html">gguf_context</a>）、以及一张&quot;每个张量在文件第几个字节&quot;的偏移表。它自己不理解&quot;什么是注意力头&quot;。</p>
+<p>而 <code>llama_model_create</code> 是<strong>工厂</strong>：它读一下 <code>ml.get_arch()</code>，然后按架构名分派到具体子类——<code>llama_model_llama</code>、<code>llama_model_qwen3</code>、<code>llama_model_deepseek2</code>……这些子类都继承自 <code>llama_model_base</code>，因此 <code>llama_model_load</code> 后面可以用统一接口调用它们：</p>
+<pre><code class="language-cpp">model-&gt;load_hparams(ml);
+model-&gt;load_vocab(ml);
+model-&gt;load_stats(ml);
+model-&gt;print_info();
+// ... vocab_only 时到此为止
+model-&gt;load_tensors(ml);
+</code></pre>
+<p>四步，顺序不能乱。这个顺序本身就是本章最重要的设计决策，4.3 节会解释为什么。</p>
+<h2>4.2 它到底存了什么</h2>
+<p>打开 <code>src/llama-model.h</code>，<code>struct llama_model</code> 的字段可以分成四堆：</p>
+<p><strong>第一堆：身份标签。</strong> <code>llm_arch arch</code>（<code>LLM_ARCH_LLAMA</code>、<code>LLM_ARCH_QWEN3</code>……）告诉代码&quot;这模型长什么样&quot;；<code>llm_type type</code>（<code>LLM_TYPE_7B</code>、<code>LLM_TYPE_8x7B</code>、<code>LLM_TYPE_30B_A3B</code>）只是一个<strong>规格标签</strong>，纯给人看的，不参与计算。那个 enum 从 <code>LLM_TYPE_14M</code> 一路排到 <code>LLM_TYPE_2_8T_A50B</code>，像一份模型尺寸的花名册（<code>src/llama-model.h:28</code> 起）。</p>
+<p><strong>第二堆：超参数。</strong> 一个 <code>llama_hparams hparams</code>，里面是 <code>n_embd</code>、<code>n_layer()</code>、<code>n_head()</code>、<code>n_head_kv()</code>、<code>n_ff</code>、<code>n_ctx_train</code>、<code>f_norm_rms_eps</code>、rope 的各个缩放参数、<code>n_expert</code>、<code>n_expert_used</code>……这是整台大脑的<strong>电气规格表</strong>。</p>
+<p><strong>第三堆：词表。</strong> 一个 <code>llama_vocab vocab</code>，第 3 章 <a href="03_llama_vocab.html">llama_vocab</a> 的主角。它挂在 model 下面，因为词表大小 <code>n_vocab</code> 直接决定 embedding 矩阵的第二维。</p>
+<p><strong>第四堆：权重指针。</strong> 这是最大的一块：</p>
+<pre><code class="language-cpp">struct ggml_tensor * tok_embd   = nullptr;
+struct ggml_tensor * output_norm = nullptr;
+struct ggml_tensor * output      = nullptr;
+std::vector&lt;llama_layer&gt; layers;
+</code></pre>
+<p>注意：<strong>不是一个 <code>void*</code> 大块内存</strong>。每个权重都是一个独立的 <code>ggml_tensor *</code>，自带 shape、type、stride 和数据指针。这个选择贯穿整个项目——它让&quot;第 17 层的 Q 权重&quot;这种访问变成一次数组下标加一次成员访问，而不是手工算偏移。</p>
+<p>打个比方：<code>llama_model</code> 像一栋<strong>已经建好的公寓楼</strong>。<code>hparams</code> 是建筑图纸（几层、每层几户），<code>layers</code> 是每户的门牌号，<code>ggml_tensor *</code> 是指向每户家具的地址。而 <code>llama_context</code> 是<strong>住进去的人</strong>——不同的住户（context）共用同一栋楼，但各过各的日子。</p>
+<h2>4.3 为什么 hparams 和 tensors 必须是两遍</h2>
+<p>看 <code>src/models/llama.cpp:3</code> 的 <code>load_arch_hparams</code>：</p>
+<pre><code class="language-cpp">void llama_model_llama::load_arch_hparams(llama_model_loader &amp; ml) {
+    uint32_t n_vocab = 0;
+    ml.get_key(LLM_KV_VOCAB_SIZE, n_vocab, false)
+        || ml.get_arr_n(LLM_KV_TOKENIZER_LIST, n_vocab, false);
+    ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+    // ... 按 n_layer 猜一个 llm_type
+}
+</code></pre>
+<p>这里只读元数据（KV 对），不碰任何一个权重字节。为什么必须先做这一步？因为下一阶段的每一行都依赖它：</p>
+<pre><code class="language-cpp">tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, &quot;weight&quot;),
+                         {n_embd, n_vocab}, 0);
+</code></pre>
+<p><code>{n_embd, n_vocab}</code> 里的两个数，都得从 <code>hparams</code> 来。如果先建张量再读超参，你连&quot;这个张量该是多大&quot;都不知道，更别说校验文件里的形状对不对了。</p>
+<p>所以顺序是硬的：<strong>先读地址簿，再按地址簿取货</strong>。<code>load_arch_hparams</code> 填 <code>hparams</code>，<code>load_arch_tensors</code> 用 <code>hparams</code> 去创建张量（<code>src/models/llama.cpp:40</code> 附近开始）。</p>
+<p>顺带一提，<code>load_arch_hparams</code> 里那个 <code>switch (hparams.n_layer())</code> 是纯粹的<strong>启发式猜测</strong>：40 层猜 13B，80 层且 <code>n_head == n_head_kv</code> 猜 65B，否则 70B。猜错了不影响计算，只影响日志里打印的型号名。这是刻意的——<code>llm_type</code> 不参与任何运算路径。</p>
+<h2>4.4 逐层构造：一个 for 循环，两种分支</h2>
+<p><code>load_arch_tensors</code> 的骨架非常朴素：</p>
+<pre><code class="language-cpp">for (int i = 0; i &lt; n_layer; ++i) {
+    auto &amp; layer = layers[i];
+    layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, &quot;weight&quot;, i),
+                                    {n_embd}, 0);
+    create_tensor_qkv(layer, i, n_embd, n_embd_head_k * n_head,
+                      n_embd_k_gqa, n_embd_v_gqa, 0);
+    layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, &quot;weight&quot;, i),
+                             {n_embd_head_k * n_head, n_embd}, 0);
+    // ...
+}
+</code></pre>
+<p>三个细节值得停下来看。</p>
+<p><strong><code>tn(...)</code> 是名字生成器。</strong> <code>tn(LLM_TENSOR_ATTN_NORM, &quot;weight&quot;, 17)</code> 会拼出 <code>blk.17.attn_norm.weight</code> 这样的字符串，然后交给 loader 去 <code>weights_map</code> 里查。这就是为什么 GGUF 里的张量名必须严格匹配——拼错一个点，加载就失败。</p>
+<p><strong><code>create_tensor_qkv</code> 隐藏了 QKV 的存储差异。</strong> 有些模型（原始的 LLaMA）把 Q、K、V 存成三个独立矩阵 <code>wq</code> / <code>wk</code> / <code>wv</code>；有些模型（很多量化版本和推理优化版）融合成一个大矩阵 <code>wqkv</code>。这个 helper 负责判断当前文件是哪一种，然后填充不同的字段。调用方不需要知道。</p>
+<p><strong>最后一个参数是标志位。</strong> <code>0</code> 表示&quot;必需，缺了就报错&quot;。而可选张量会传 <code>TENSOR_NOT_REQUIRED</code>：</p>
+<pre><code class="language-cpp">layer.wo_b = create_tensor(tn(LLM_TENSOR_ATTN_OUT, &quot;bias&quot;, i),
+                           {n_embd}, TENSOR_NOT_REQUIRED);
+</code></pre>
+<p>绝大多数 LLaMA 系模型的注意力没有 bias，但代码不能假设。<code>TENSOR_NOT_REQUIRED</code> 让缺失变成 <code>nullptr</code>，图构建时再判断。</p>
+<h2>4.5 TENSOR_DUPLICATED：一个指针，两顶帽子</h2>
+<p><code>load_arch_tensors</code> 里有一段特别值得读：</p>
+<pre><code class="language-cpp">output = create_tensor(tn(LLM_TENSOR_OUTPUT, &quot;weight&quot;),
+                       {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+if (output == NULL) {
+    output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, &quot;weight&quot;),
+                           {n_embd, n_vocab}, TENSOR_DUPLICATED);
+}
+</code></pre>
+<p>大模型通常在最后有一个独立的 <code>output.weight</code>（lm_head），和输入 embedding 矩阵是两份不同的参数。但小模型为了省参数，会<strong>把输入 embedding 矩阵转置复用</strong>作为输出投影——这叫 tied word embedding。</p>
+<p><code>TENSOR_DUPLICATED</code> 告诉 loader：&quot;这个张量已经在文件里被读过了，别再复制一份数据，把指针指向原来那块就行。&quot;对 7B 模型来说，这能省下 <code>4096 × 152064 × 2 字节 ≈ 1.2 GB</code>。对 1B 模型来说，这是能不能塞进手机的分水岭。</p>
+<h2>4.6 MoE：同一份代码，靠 nullptr 分叉</h2>
+<p>最精彩的地方是 FFN 部分：</p>
+<pre><code class="language-cpp">if (n_expert == 0) {
+    layer.ffn_gate = create_tensor(..., {n_embd, n_ff}, 0);
+    layer.ffn_down = create_tensor(..., {n_ff, n_embd}, 0);
+    layer.ffn_up   = create_tensor(..., {n_embd, n_ff}, 0);
+} else {
+    layer.ffn_gate_inp  = create_tensor(..., {n_embd, n_expert}, 0);
+    layer.ffn_gate_exps = create_tensor(..., {n_embd, n_ff, n_expert}, ...);
+    layer.ffn_down_exps = create_tensor(..., {n_ff, n_embd, n_expert}, 0);
+    layer.ffn_up_exps   = create_tensor(..., {n_embd, n_ff, n_expert}, 0);
+}
+</code></pre>
+<p>同一栋楼，Dense 模型和 MoE 模型用的是<strong>同一个 <code>llama_layer</code> 结构体</strong>。区别只有两点：形状多了一维 <code>n_expert</code>，字段名多了 <code>_exps</code> 后缀（还有一个 <code>ffn_gate_inp</code> 路由器）。</p>
+<p>后来在图构建的时候，判断依据就一句：<code>layer.ffn_gate_inp == nullptr</code> 就是 dense。用空指针表达&quot;这层没有专家&quot;，比加一个 <code>bool is_moe</code> 字段或者搞个继承体系都便宜——毕竟 <code>llama_layer</code> 里本来就有一百多个可能为空的指针，多一个不算什么。</p>
+<p>顺带说，后面的 <code>if (hparams.n_ff_shexp &gt; 0)</code> 分支是给 Granite MoE 这类&quot;共享专家&quot;架构准备的——所有 token 都会走一遍的专家，和路由专家并列存放。</p>
+<h2>4.7 整个加载的时序</h2>
+<p>把上面这些串起来，一次 <code>llama_model_load_from_file</code> 的完整对话是这样的：</p>
+<pre class="mermaid">sequenceDiagram
+    participant L as Loader
+    participant M as Model
+    participant H as HParams
+    participant V as Vocab
+    participant B as Backend
+
+    M->>L: Open file and parse metadata
+    L-->>M: Architecture name and key value pairs
+    M->>H: Fill embedding width layer count head count rope settings
+    M->>V: Load token list scores and merge rules
+    M->>L: Request tensor by layer name and expected shape
+    L->>L: Check shape against metadata
+    L-->>B: Allocate buffer and copy weight bytes
+    B-->>M: Return tensor pointer
+    M->>M: Attach pointer to the layer slot
+    M-->>M: Repeat for every layer
+</pre>
+<p>注意最后三步在循环里重复 <code>n_layer × (每层张量数)</code> 次。一个 32 层的 LLaMA，每层大概 9 到 12 个张量（加上可选的 bias 和 rope 因子），总共三百多次分配。</p>
+<h2>4.8 静态，所以只读</h2>
+<p>现在来看最关键的一句话。<code>src/llama-context.h</code> 里，<code>llama_context</code> 的成员声明是：</p>
+<pre><code class="language-cpp">const llama_model &amp; model;
+</code></pre>
+<p><strong>引用 + const。</strong> 不是 <code>llama_model *</code>，不是 <code>std::shared_ptr&lt;llama_model&gt;</code>。这意味着：</p>
+<ol>
+<li>一个 <code>llama_model</code> 可以被任意多个 <code>llama_context</code> 同时引用。</li>
+<li>通过 context 永远改不动 model。</li>
+<li>context 的生命周期必须短于 model——<code>llama_model_free</code> 的时候所有 context 必须已经销毁。</li>
+</ol>
+<p>这个设计直接决定了 llama.cpp 的<strong>部署形态</strong>：一个 <code>llama-server</code> 加载一次权重（4 GB），开 8 个 slot（8 个 context），内存只多出 KV cache 和计算缓冲，而不是 8 × 4 GB。这是&quot;服务端并发&quot;和&quot;本地单机跑一个&quot;能共用同一套代码的根本原因。</p>
+<p>代价也很明确：<strong>所有每次推理会变的东西，都必须挤进 <code>llama_context</code></strong>。翻一眼 <code>src/llama-context.h</code> 就知道那有多挤——logits 缓冲、embeddings 缓冲、KV cache 指针、backend scheduler、threadpool、采样器表、output_ids、swap 列表、各种事件对象……context 是个巨大的、可变的、per-request 的怪物。而 model 干干净净，一辈子不变。</p>
+<h2>4.9 print_info：给人类看的那一面</h2>
+<p>加载快结束时有一句 <code>model-&gt;print_info()</code>。你在终端看到的就是它：</p>
+<pre><code>llm_load_print_meta: model type   = 8B
+llm_load_print_meta: model params = 8.03 B
+llm_load_print_meta: n_ctx_train  = 131072
+llm_load_print_meta: n_embd       = 4096, n_layer = 32, n_head = 32, n_head_kv = 8
+llm_load_print_meta: n_ff         = 14336
+llm_load_print_meta: type         = Q4_K - Medium
+</code></pre>
+<p>前几行的数据来源正好对应本章讲的四堆内容：<code>llm_type</code> 是身份标签，<code>model params</code> 是 loader 统计的元素总数，<code>n_ctx_train</code> / <code>n_embd</code> / <code>n_layer</code> / <code>n_head</code> 来自 <code>hparams</code>，<code>type</code> 来自 loader 的 <code>ftype</code>。</p>
+<p>有个细节很妙：<code>n_head = 32, n_head_kv = 8</code> 这一行说明这是 <strong>GQA</strong>（分组查询注意力），4 个 Q 头共享 1 组 KV。这个比例直接决定 KV cache 的大小——第 6 章 <a href="06_llama_kv_cache.html">llama_kv_cache</a> 会用到它。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么权重是一堆散装指针，而不是一整块 buffer？</strong></p>
+<p>散装的好处：每个张量有名字（调试时 <code>ggml_get_name(t)</code> 直接打印 <code>blk.17.attn_q.weight</code>）、有类型（可以在同一模型里混用 Q4_K 和 F16）、可以放在不同 backend（前 20 层在 GPU、后 12 层在 CPU，或者专家权重放 CPU 内存）。第 8 章 <a href="08_ggml_backend_t.html">ggml_backend_t</a> 会展开这一点。</p>
+<p>代价是<strong>字段爆炸</strong>。<code>struct llama_layer</code> 里有一百多个 <code>ggml_tensor *</code> 成员——从 <code>attn_norm</code> 到 <code>dflash_ctx_mix</code>，覆盖几十种架构的所有可能张量。算一下开销：120 个指针 × 8 字节 = 960 字节/层，32 层约 30 KB。相对 4 GB 权重是零。所以内存上无所谓，<strong>贵的是维护成本</strong>：每加一个新架构，都可能要往这个结构体里加几个字段，而所有架构共享它。</p>
+<p><strong>为什么 hparams 和 tensors 分两遍？</strong></p>
+<p>因为张量的名字和形状都依赖超参数。你不可能在不知道 <code>n_embd</code> 的情况下问 loader 要 <code>{n_embd, n_vocab}</code> 形状的 embedding 矩阵。</p>
+<p>代价是<strong>无法流式加载</strong>：必须先把整个 KV 区读完（通常几 MB），才能开始搬第一个权重字节。对 4 GB 模型来说这几 MB 的额外延迟可以忽略；但如果有人想做一个真正的边下边加载，这个两阶段结构就是障碍。</p>
+<p><strong>为什么 model 不可变，而不是把 KV cache 也放进去？</strong></p>
+<p>如果 KV cache 在 model 里，那么&quot;一个模型服务多个会话&quot;就必须做共享内存管理，一崩全崩。分开之后，context 崩了直接销毁重建，model 毫发无损。</p>
+<p>代价是 context 变成了一个两千行的巨型结构体，里面塞了二十几个 <code>std::vector</code> 和 <code>unique_ptr</code>。新人第一次打开 <code>llama-context.h</code> 大概率会晕。</p>
+<p><strong>mmap 下会发生什么？</strong></p>
+<p><code>llama.cpp</code> 里有一句注释很说明问题：<code>t_load_us</code> 会被清零，&quot;loading time will be recalculated after the first eval, so we take page faults deferred by mmap() into consideration&quot;。</p>
+<p>这就是 mmap 模式的真面目：加载时只建立映射，不读数据。第一次前向传播时每碰一个页就触发一次 page fault，从磁盘读 4 KB。<strong>首 token 延迟会因此暴涨几秒到几十秒</strong>，但之后权重留在 page cache 里，就快了。这套设计把加载成本摊到了推理里，用户体验上是&quot;看起来秒开，实际上第一个请求很慢&quot;。<code>t_load_us</code> 重算就是承认这件事。</p>
+<p><strong>MoE 靠 nullptr 分叉，代价是什么？</strong></p>
+<p>省了一次虚函数调用，也省了一个 <code>bool</code> 字段。但判断逻辑散落在图构建代码各处——<code>models/llama.cpp</code> 里一句 <code>if (model.layers[il].ffn_gate_inp == nullptr)</code>，别的地方可能又是别的写法。新增架构时如果忘了初始化某个指针，它默认是 <code>nullptr</code>，会被误判成&quot;这层没有专家&quot;，而不是报错。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>llama_model</code> 和 <code>llama_context</code> 的分工是什么？为什么这样切？</strong></p>
+<p>答：model 保存<strong>静态</strong>的东西——架构类型、超参数、词表、所有 <code>ggml_tensor *</code> 权重指针，加载后只读。context 保存<strong>动态</strong>的东西——KV cache、logits 缓冲、backend scheduler、采样器、当前 batch 状态。切分依据是&quot;是否随请求变化&quot;。收益是多个 context 可以共享一份 4 GB 权重，服务端 8 并发只需一份内存。代价是 context 变成一个巨大的、可变的、难以测试的结构体。</p>
+<p><em>常见误区</em>：说&quot;model 持有 KV cache&quot;。KV cache 在 context 里，而且是由 <a href="06_llama_kv_cache.html">llama_kv_cache</a> 独立管理的对象，通过 <code>llama_memory_i</code> 接口挂到 context 上。</p>
+<p><strong>Q2：为什么加载必须先 <code>load_hparams</code> 再 <code>load_tensors</code>？</strong></p>
+<p>答：张量的名字和形状都依赖超参数。<code>blk.17.attn_q.weight</code> 的形状是 <code>{n_embd, n_embd_head_k * n_head}</code>，里面的三个数全部来自 <code>hparams</code>。而且加载时要拿这个形状去和 GGUF 元数据里的形状比对，形状不匹配直接抛异常——这是防止加载错模型的第一道防线。所以是严格的两阶段：先读规格表，再按规格表取货。</p>
+<p><em>常见误区</em>：以为两遍是为了性能（&quot;先扫一遍算总大小&quot;）。其实不是为了性能，是为了<strong>依赖顺序</strong>——名字生成器 <code>tn(...)</code> 在 <code>n_layer</code> 未知时根本没法工作。</p>
+<p><strong>Q3：<code>TENSOR_DUPLICATED</code> 是干什么的？</strong></p>
+<p>答：处理 tied word embedding。很多小模型不单独存 <code>output.weight</code>，而是复用 <code>token_embd.weight</code> 作为输出投影。<code>TENSOR_DUPLICATED</code> 告诉 loader&quot;这个张量的数据已经在别处读过了，不要再分配一块内存，把指针指过去&quot;。对 7B 模型（<code>n_embd=4096, n_vocab=152064</code>）能省约 1.2 GB；对 1B 模型这是能否跑在手机上的关键。<code>TENSOR_NOT_REQUIRED</code> 是另一回事——那是&quot;可选，缺了就是 nullptr&quot;。</p>
+<p><em>常见误区</em>：把两个标志混为一谈。<code>NOT_REQUIRED</code> 是&quot;可以不存在&quot;，<code>DUPLICATED</code> 是&quot;存在但别复制数据&quot;。</p>
+<p><strong>Q4：一个 <code>llama_model</code> 能同时被多少个 context 用？有什么限制？</strong></p>
+<p>答：代码上没有硬上限，实际受内存和调度限制。因为 <code>llama_context</code> 里是 <code>const llama_model &amp;</code>，所以 model 必须比所有 context 活得久——<code>llama_model_free</code> 时必须先销毁全部 context，否则是悬垂引用。</p>
+<p><em>常见误区</em>：以为并发场景下需要给每个 context 加载一份模型。不是的，权重是只读共享的，每个 context 只额外占 KV cache 和计算缓冲。真正需要多份的场景是<strong>不同量化</strong>或<strong>不同 LoRA</strong>——那才是不同的 model。</p>
+<p><strong>Q5：GGUF 里声明的张量形状和代码里写的不一致会怎样？</strong></p>
+<p>答：<code>llama_model_loader::check_tensor_dims</code> 会在 <code>create_tensor</code> 里被调用，比对期望的 <code>ne[]</code> 和文件里的实际维度。不一致就抛 <code>std::runtime_error</code>，被 <code>llama_model_load</code> 的 catch 块捕获，最终打印 <code>error loading model: ...</code> 并返回 <code>nullptr</code>。这是&quot;加载期失败&quot;而不是&quot;推理期崩溃&quot;——非常重要的设计，因为推理期崩溃通常表现为段错误或静默错误输出，极难排查。<code>TENSOR_ALLOW_RESHAPE</code> 标志允许某些张量在元素总数不变的前提下改变维度划分（主要用于量化块的对齐）。</p>
+<p><em>常见误区</em>：以为会&quot;自动适配&quot;。不会，llama.cpp 在形状上是严格校验的，因为形状错了之后 <code>ggml_mul_mat</code> 会算出垃圾数据而不报错。</p>
+<h2>下一章</h2>
+<p>现在你有一台装好的大脑：<code>hparams</code> 知道它有多宽，<code>layers</code> 知道每层权重在哪，<code>vocab</code> 能做翻译。可是它一次只认一个整数序列。当 10 个用户同时发消息、每个 prompt 有 512 个 token、还要把长 prompt 切成多个 micro-batch 分次喂进去的时候，这些 token 要怎么打包成一个矩形送进计算图？哪些 token 要输出 logits，哪些不用？多个序列怎么在同一个 batch 里互不干扰？</p>
+<p>这就是下一章 <a href="05_llama_batch.html">llama_batch</a> 要解决的问题。</p>
+<nav class="bottom"><span><a href="03_llama_vocab.html">← llama_vocab</a></span><span><a href="05_llama_batch.html">llama_batch →</a></span></nav>
+</body>
+</html>

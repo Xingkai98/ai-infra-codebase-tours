@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Git 历史 — TensorRT-LLM</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>Git 历史 — TensorRT-LLM</h1>
+<blockquote>
+<p><strong>历史窗口说明</strong>：完整历史 11,718 个 commit 在解析时 OOM；本页基于最近 3,000 个 commit（2026-08–2026-11），只反映最近约四个月的演进，不代表项目全史。</p>
+</blockquote>
+<p><em>3,000 次提交，读作若干时代与一座墓地。</em></p>
+<p>TensorRT-LLM 是 NVIDIA 的 C++/Python 推理运行时，用于在 TensorRT 上编译和 serving 大语言模型，具备模型专用内核、量化路径、多 GPU 并行以及面向 serving 的 executor API。其 3,000 次提交的历史揭示了一个技术栈：它反复将并行的模型路径和运行时路径收敛为一条构建与执行路径，随后将优化推向按模型的速度配方和模型工厂。那些命名的时代和六项被删除的特性清晰地展示了架构优先级：更少的旁路入口、更自动化的模型接入，以及按模型编码性能调优，而不是作为临时分支。</p>
+<h2>各时代</h2>
+<h3>时代 1：一个运行时，没有侧门（2026-08 → 2026-09）</h3>
+<p>TensorRT-LLM 是一个推理库——在 NVIDIA GPU 上运行已训练语言模型的代码。第一个时代是团队在清理旧结构：8 月一次大规模重命名把数千个文件中的 <code>forward</code> 改为 <code>_forward_impl</code>，随后移除了 <code>TRTLLMSampler</code> 背后旧的 C++ 解码器栈——即逐 token 生成路径——接着又移除了无用的 C++ 状态和未使用的算法。产品意义很简单：运行同一个模型的方式更少，因此用户和新队友需要理解的机制也更少。<code>tests/unittest/</code> 和 <code>tests/integration/</code> 已经很繁忙，因为每一次删除都必须证明是安全的。</p>
+<pre class="mermaid">flowchart LR
+  A["Old decoders"] --> B["One runtime"]
+  B --> C["AutoDeploy gone"]
+</pre>
+<p><strong>转折点：</strong> 移除 AutoDeploy 是正式的分水岭：AutoDeploy 曾是打包和提供模型的另一种方式，移除它意味着团队把重心押在核心运行时上。（<code>3195913</code>）</p>
+<h3>时代 2：Modeling V2，一条路径（2026-09 → 2026-10）</h3>
+<p>侧门关闭后，下一个押注是让一条模型路径 <code>modeling_v2</code> 成为每个新模型和硬件目标落地的地方。10 月在 <code>tensorrt_llm/_torch/</code> 中的基础设施升级，以及 <code>tensorrt_llm/schemas/</code> 的出现，指向同一个想法：一次描述模型，然后描述它应运行在何种 GPU 布局上。GLM-5.2 和 Kimi K3 的工作开始通过这条路径落地，而 <code>tests/microbenchmarks/</code> 用来检验新路径是否真的够快。</p>
+<pre class="mermaid">flowchart LR
+  A["One model"] --> B["Many targets"]
+  B --> C["Modeling V2"]
+</pre>
+<p><strong>转折点：</strong> 将 Kimi K3 原生建模工作合并进主线，表明 <code>modeling_v2</code> 能够承载一个真实的模型系列，因此下一波工作从基础设施转向逐模型提速。（<code>b72f1c1</code>）</p>
+<h3>时代 3：每个模型一套提速配方（2026-10 → 2026-11）</h3>
+<p>下一个押注是：通用模型路径还不够，每个大型模型系列都需要一套调优过的配方。团队为 GLM-5.2、Kimi K3、MiniMax-M3 和 Qwen3.8 发布了 NVFP4 目标——4 位权重可缩小模型并使用更新的 GPU 数学——同时提供了低延迟解码 megakernel（一个融合 GPU 程序，完成整个 token 步骤），以及在 <code>tensorrt_llm/_torch/</code> 中将模型拆分到多 GPU 的布局。<code>tests/unittest/</code> 和 <code>tests/integration/</code> 在 11 月达到高峰，因为每套配方都有自己的检查。</p>
+<pre class="mermaid">flowchart LR
+  A["Model targets"] --> B["NVFP4 kernels"]
+  B --> C["Faster decode"]
+  C --> D["Main trunk"]
+</pre>
+<p><strong>转折点：</strong> Kimi K3 Modeling V2 目标终于可以在没有 Modeling V1 模型代码的情况下构建，这意味着新工作不再需要背负旧模型路径。（<code>e6ecd28</code>）</p>
+<h3>时代 4：模型工厂（2026-11 → 2026-11）</h3>
+<p>最后的押注不是又一个单一模型，而是一座能平稳接纳下一个模型的工厂。Kimi K3 目标不再需要 Modeling V1 代码，MiniMax-M3.1-Flash 优化被合并回 <code>modeling_v2</code> 主干，并且 MiniMax-H3 和 FastH3 流水线作为可选启用而非默认启用的方式加入。重点不是再多一个快速模型，而是用更安全的方式带出下一个快速模型。</p>
+<pre class="mermaid">flowchart LR
+  A["Model factory"] --> B["Gated onboarding"]
+  B --> C["Perf checks"]
+  C --> D["Safer rollout"]
+</pre>
+<p><strong>转折点：</strong> 这个时代仍未结束；最新举措是让新的 MiniMax-H3 和 FastH3 流水线改为可选启用，这样模型工厂就能在默认不暴露风险工作的前提下扩展。</p>
+<h2>角色与氛围</h2>
+<h3>时代 1：一个运行时，没有侧门</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>TensorRT LLM AI Agent (13%) — 自动化代理，承担了大量机械性工作：测试豁免、小型修复，以及最初对 forward 的重命名。</li>
+<li>brnguyen2 (5%) — CI 与服务修复者，让测试集群持续运转，随后追踪 MoE、FlashInfer 和 KV 缺陷。</li>
+<li>TensorRT LLM (4%) — 发布机器人账号；刷新安全锁文件、测试时长数据和其他夜间例行事务。</li>
+<li>Guoming Zhang (2%) — 文档与内核修复者；在调优 relu2 等小型融合内核的同时清理文档。</li>
+<li>Yi Zhang (2%) — KV cache V2 维护者；添加重计算暂停，修正配额计算，并稳定其测试。</li>
+</ul>
+<p><em>一个机器人位居提交数榜首，就像一台 Roomba 在家中记录的里程比任何人都多；随后，一名人类 CI 修复者和另一个自动化账号位于一条很长的专家长尾之上。</em></p>
+<p><strong>氛围：</strong></p>
+<ul>
+<li>测试套件流量控制 (35%) — 豁免不稳定用例、取消对已修复用例的豁免、修剪陈旧测试，并增加覆盖，使有风险的移除能够落地。</li>
+<li>模型与 GPU 启用 (23%) — 为 Kimi K3、Qwen3.8 和 Nemotron 提供新模型支持，外加 Rubin/SM107 内核和 CUDA-graph 工作。</li>
+<li>正确性与稳定性修复 (20%) — 内存大小计算、竞态、检查点加载，以及真实负载下暴露出的服务缺陷。</li>
+<li>构建、发布与文档 (16%) — Jenkins 管线、依赖升级、锁文件、版本号提升和文档清理。</li>
+<li>运行时简化 (6%) — 该时代的标志性核心：重命名 forward、删除 TRTLLMSampler，并清理无用的 C++ 状态。</li>
+</ul>
+<p><em>日常来看，这是一场机器人密集的测试套件消防演习，但其身份来自少数几次大规模移除以及新的 GPU/模型启用——进入运行时的门更少了，即使内核工作仍在不断扩张。</em></p>
+<h3>时代 2：Modeling V2，一条路径</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>TensorRT LLM AI Agent (11%) — 自动化账号，推动豁免清单和小型测试修复持续进行，常常一天多次。</li>
+<li>TensorRT LLM (6%) — 发布/安全自动化，检入锁文件并刷新测试时长。</li>
+<li>Yuxian Qiu (3%) — 负责注意力与内核修复以及厂商推广工具，从 FMHA 文档到 PrimTS MLA 解码中的 FP8 KV cache。</li>
+<li>Lori Ren (2%) — 拆解引擎组件——多模态编码器调度、LoRA 构建、编码器运行器、解码器执行——使 modeling_v2 能建立在更清晰的接缝之上。</li>
+<li>Michal Guzek (2%) — 负责模型资格验证和权重加载修复，包括 Phi3 稠密模型和 Qwen3.5 视觉语言工作。</li>
+</ul>
+<p><em>两个自动化账号位居提交日志榜首——就像一台记录里程的 Roomba——但其下是一大批专家，各自负责一个狭窄的领域。</em></p>
+<p><strong>氛围：</strong></p>
+<ul>
+<li>CI 豁免与测试维护 (38%) — 取消和施加不稳定测试的豁免、增加覆盖，并让集成与性能列表保持绿色。</li>
+<li>在 modeling_v2 上启用模型 (24%) — Kimi K3、GLM-5.2/5.3、MiniMax-M3、DeepSeek V4、Nemotron、Qwen 及其他模型通过新路径获得特性、修复和特性矩阵覆盖。</li>
+<li>GPU 与内核性能 (16%) — SM107/Rubin、NVFP4/FP8、FMHA、MoE、KDA 和 MiniMax-M3 巨型内核——针对特定硬件的速度工作。</li>
+<li>服务与 KV-cache 管线 (16%) — OpenEngine gRPC、分离式 KV 传输、KV cache manager v2、LoRA 和执行器重构。</li>
+<li>文档、依赖与构建杂务 (6%) — 依赖升级、Sphinx 清理、版本号提升和构建系统修复。</li>
+</ul>
+<p><em>日常噪音是 CI 内务，但这一时代的真正押注是 modeling_v2——一个让 Kimi K3 和 MiniMax-M3 等新模型与各自 GPU 布局和速度检查相遇的地方。</em></p>
+<h3>时代 3：每个模型一份速度配方</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>TensorRT LLM AI Agent (15%) — 自动化账号；401 个抽样提交中有 61 个主要是 CI 豁免、测试恢复和测试框架修复。</li>
+<li>TensorRT LLM (5%) — 发布/安全机器人；检入夜间锁文件并刷新测试时长表，让 CI 持续有输入。</li>
+<li>Ziyi Xiong (3%) — 负责 DeepSeek-V4.1 速度工作，从稀疏注意力解码到小批量 GEMM 和采样图修复。</li>
+<li>JunyiXu-nv (3%) — 让服务解析器保持正确：GLM/DeepSeek 工具调用、聊天与 Responses 行为，以及启动器配置。</li>
+<li>Robin Kobus (3%) — 重构请求边界以及 C++/Python 构建布局，使运行时的遗留入口更少。</li>
+</ul>
+<p><em>自动化仍像一台记录里程的 Roomba 一样位居提交日志榜首，但前五名仅覆盖抽样提交的 29%，因此配方工作建立在广泛的人类阵容之上。</em></p>
+<p><strong>氛围：</strong></p>
+<ul>
+<li>按模型定制的 NVFP4 速度配方 (30%) — MiniMax-M3、GLM-5.2、Qwen3.8、Kimi K3 和 DeepSeek-V4.1 获得 4-bit 权重目标、解码巨型内核和张量并行布局。</li>
+<li>测试豁免、CI 与发布管线 (26%) — AI agent 和发布机器人通过豁免、锁文件升级和时长更新保持流水线运转。</li>
+<li>GPU/内核正确性修复 (22%) — FMHA 等待、集群作用域屏障、KV-cache 大小计算和竞态修复，避免新配方自己绊倒自己。</li>
+<li>服务、解析器与分离式管线 (16%) — OpenEngine gRPC、工具解析器、KV 收发器和请求边界重构，使这些配方可在基准测试之外使用。</li>
+<li>文档、构建与发布杂务 (6%) — 版本号提升、构建清理和文档让工作场所保持整洁。</li>
+</ul>
+<p><em>逐月噪音仍是 CI 内务，但其特征是一本按模型定制的 4-bit 速度配方食谱，每份新配方都拖着自己的测试和内核修复。</em></p>
+<h3>时代 4：模型工厂</h3>
+<p><strong>角色：</strong></p>
+<ul>
+<li>TensorRT LLM AI Agent (16%) — 自动化账号，推动测试豁免清单持续流转，并修补失败的测试夹具。</li>
+<li>TensorRT LLM (4%) — 第二个自动化账号，主要是检入锁文件并刷新测试时长。</li>
+<li>Wanli Jiang (3%) — 负责 Qwen3.8-Flash-Next 和 GLM-5.3 的 modeling_v2 目标及其 GB300 速度配方。</li>
+<li>ruodil (3%) — 守护 KV-cache、基准测试和单元测试行为，并修正部署文档。</li>
+<li>Ziyi Xiong (3%) — 推动 DeepSeek-V4.1-Flash 的性能工作，涵盖 CSA2 注意力、小 M GEMM 和检查点分片加载。</li>
+</ul>
+<p><em>一个机器人像记录里程的 Roomba 一样位居提交日志榜首，随后是第二个自动化账号；在其下，人类工作是一套深厚阵容，Wanli、ruodil、Ziyi 和同侪各自负责一个狭窄切片。</em></p>
+<p><strong>氛围：</strong></p>
+<ul>
+<li>CI 健康与测试豁免 (42%) — 豁免失败用例、刷新测试时长，并调优 Jenkins/SLURM 覆盖选择。</li>
+<li>模型工厂接入 (21%) — Kimi K3、MiniMax-M3.1/H3、GLM-5.x、Qwen3.8 和 DeepSeek-V4.1 获得 Modeling V2 目标、内核和可选启用管线。</li>
+<li>运行时与 KV cache 管线 (19%) — 执行器交接、请求取消、KV cache 管理器、检查点加载和分离式传输。</li>
+<li>内核与性能调优 (12%) — MegaMoE、注意力与 GEMM 内核，以及自动调优和量化加速。</li>
+<li>文档、杂务与发布 (6%) — 技术博客、部署指南、发布合并和版本号提升。</li>
+</ul>
+<p><em>一个机器人像记录里程的 Roomba 一样位居提交数榜首，但这一时代的真正押注是模型工厂：Kimi、MiniMax、GLM、Qwen 和 DeepSeek 获得 Modeling V2 目标和可选启用管线，而不是一次性入口。</em></p>
+<h2>墓地</h2>
+<h3>⚰ [None][chore] 更新 trtllm-gen FMHA 内核和 cubin (#18183)</h3>
+<p><em>2026-08-30 · <code>6c1ce33</code> · 2414 个文件 · <code>cpp/tensorrt_llm/</code></em></p>
+<p><strong>它是什么：预编译的注意力内核。</strong> 一排 zstd 压缩的 <code>.cubin</code> tarball——提前编译好的 GPU 机器码，每个 NVIDIA 芯片家族一个归档——每个都包含一个融合多头注意力（FMHA）内核：这个单一的 GPU 例程让每个新 token 都能回看它之前的 token。名称编码了形状：查询块大小（<code>Q8</code>、<code>Q16</code>、<code>Q128</code>），<code>Kv128</code> 表示头宽，<code>Context</code> 表示读取提示词，而 <code>Gen</code> 表示逐 token 写出答案，<code>Static</code>/<code>Persistent</code> 表示调度是在构建时固定还是在运行时选择，<code>Swaps</code> 表示通过索引表收集缓存页，<code>Keeps</code> 表示让那些索引条目常驻。</p>
+<p><strong>他们相信什么：让内核匹配确切工作负载。</strong> 为每种形状都发布一个编译变体，意味着没人会为糟糕的适配付出代价——短提示词、长提示词、单条批、多条批，每一种都有为它编写的代码。速度来自这种精确性，而不是来自一个通用内核。</p>
+<p><strong>它为什么消亡：形状在它脚下移动了。</strong> 128 token 的上下文变体被淘汰，256 token 的变体取而代之——读取提示词所需的启动次数减半。按序列的 <code>KeepsAbForGen</code> 变体让位于 <code>GroupedKeepsAbForGen</code>，一次启动覆盖多个序列，而不是每个序列启动一次。数千个 <code>Swaps</code> 归档根本没有被删除，只是针对更新的代码重新构建（每个二进制大小移动了一两个字节）。同样的工作，内核更少、更胖。</p>
+<p><strong>它发出什么信号：现在批处理是工作单元。</strong> 团队宁愿携带一个分组内核，而不是一个按请求内核的动物园——需要跨芯片家族保持正确的东西更少，也没有按请求的启动开销。</p>
+<pre class="mermaid">flowchart LR
+  A["Per request keeps"] --> B["Grouped keeps"]
+  C["128 token chunk"] --> D["256 token chunk"]
+</pre>
+<p><em>名称：</em> 按请求内核。<em>标语：</em> 当每个序列都获得自己的私有启动。<em>墓志铭：</em> 为一个批处理已经超出其范围的形状完美调优。</p>
+<h3>⚰ [TRTLLM-15405][refactor] 移除 TRTLLMSampler 背后的 C++ 解码器栈 (#18233)</h3>
+<p><em>2026-09-01 · <code>8355ecf</code> · 161 个文件 · <code>/</code></em></p>
+<p><strong>它是什么：C++ token 循环。</strong> 一个完整的生成引擎——<code>gptDecoder</code> 和 <code>gptDecoderBatched</code>、<code>decoderState</code>、<code>decodingInput/Output</code>、<code>dynamicDecodeLayer</code>，外加用于 top-k/top-p 采样、束搜索、惩罚、停止规则以及像 Medusa、EAGLE 和 lookahead 这样的推测解码的 CUDA 内核——它一步一步地把模型原始的下一 token 分数变成实际的词。</p>
+<p><strong>他们相信什么：快速解码需要手工构建的 C++/CUDA。</strong> 团队认为每种生成技巧都值得拥有自己调优的内核和层，这样 NVIDIA GPU 就能以尽可能低的延迟产生 token。</p>
+<p><strong>它为什么消亡：它已经变成了需要维持存活的第二个运行时。</strong> 由于 <code>TRTLLMSampler</code> 不再使用这个栈，团队删除了它的状态、缓冲区、绑定和测试，而不是维护两种方式来做同一件事。</p>
+<p><strong>它发出什么信号：一个运行时，没有侧门。</strong> 未来的生成特性预计要适配主采样器路径，而不是在它下面长出一个并行的 C++ 解码器。</p>
+<p><em>名称：</em> 第二个解码器。<em>标语：</em> 当速度不再需要一台孪生引擎。<em>墓志铭：</em> 它一次挑一个 token，直到它变成了多出来的一条路径。</p>
+<h3>⚰ [TRTLLM-17612][refactor] 移除 TensorRT 后端移除后未使用的内核 (#21543)</h3>
+<p><em>2026-11-05 · <code>51798b8</code> · 64 个文件 · <code>cpp/</code></em></p>
+<p><strong>它是什么：一个手工调优的内核动物园。</strong> 让压缩模型快速生成 token 的低层数学：INT8 GEMM（transformer 层内部的大矩阵乘法），带有按行和按列缩放尾声（最后的缩放步骤）；仅权重的批处理 GEMV 内核（单个解码步骤中矩阵乘一个向量的工作），针对每种 int4/int8、groupwise/per-channel 和布局组合编译；SM90（Hopper 代）门控 GEMM 构建器，把 SwiGLU 激活融合进 matmul；DoRA 缩放内核；以及守护它们的单元测试。</p>
+<p><strong>他们相信什么：最后一英里值得手工调优。</strong> 更快的 token 能赢得推理客户，而获得它们的方法是把激活融合进 matmul、把反量化缩放保留在尾声里，并为每种权重布局发布一个单独编译的内核，同时把 TensorRT 引擎作为投入这项努力的地方。</p>
+<p><strong>它为什么消亡：调用它们的引擎消失了。</strong> 随着 TensorRT 后端被移除，PyTorch 原生栈中没有任何东西再调用这些内核，而向前移植一个并行的 CUTLASS 库得不偿失，所以 9,667 行代码及其测试被删除了。</p>
+<p><strong>它发出什么信号：一个后端，一个内核栈。</strong> 项目现在把低精度方面的努力投入到 PyTorch 侧的按模型配方——NVFP4 权重目标、融合解码巨内核、张量并行布局——而不是为一个不再交付的引擎维护第二个内核侧翼。</p>
+<pre class="mermaid">flowchart LR
+    A["TensorRT backend"] --> B["INT8 GEMM"]
+    A --> C["Weight-only GEMV"]
+    A --> D["Fused SwiGLU GEMM"]
+    A --> E["DoRA scaling"]
+    B --> F["Orphaned then deleted"]
+    C --> F
+    D --> F
+    E --> F
+</pre>
+<p><em>名称：</em> 被遗弃的动物园。<em>标语：</em> 当 TensorRT 之路在它们脚下关闭。<em>墓志铭：</em> 近一万行调优数学，在唯一调用它们的路径被拔除的那一刻被删除。</p>
+<h3>⚰ [None][refactor] trtllm_modeling_v2：移除 tune 阶段 (#22459)</h3>
+<p><em>2026-11-18 · <code>f1856a4</code> · 28 个文件 · <code>agent-flow/</code></em></p>
+<p><strong>它是什么：一个被拴到入门流程上的速度调优实验室。</strong> <code>tune/</code> 包运行一次基线测量，尝试并行的候选配置，让每个候选通过 <code>keep_gate.py</code>（只有当它更快且其 logits——模型原始输出分数，正确数学的指纹——仍然匹配时才保留），通过 <code>worktree.py</code> 给每次尝试自己的 git checkout，在检查点回滚失败的尝试，在最终树上运行一次准确率基准测试，并把优胜者留在单独的最佳分支上，附带 <code>tune/summary.md</code>；一个 <code>tune</code> 子命令和一个 tuner agent 角色让它能自行运行，其作业排在入门作业之下，并限制为两个 agent 槽位。</p>
+<p><strong>他们相信什么：正确只是入场券；快才是产品。</strong> 这次运行已经持有 GPU 会话、模型配置和测量装置，所以它可以在后台追逐每秒 token 数——针对低延迟解码（逐 token 生成循环）和吞吐量的按家族配方——并交回一个更快的目标，同时从不阻塞正确性门禁。</p>
+<p><strong>它为什么消亡：支线任务长得比主线任务还大。</strong> 这次重构在 73 个文件中删除了 13,177 行——大约 9,000 行调优代码和 2,400 行它自己的测试，比它所服务的工作流还多——并重写了 README，说调优“在交付目标上运行，使用你选择的工具”，因为一场从不把关交付的行动只是没有结论的成本。</p>
+<p><strong>它发出什么信号：入门流程是围栏，不是赛道。</strong> 速度配方——NVFP4 权重（缩小模型的 4 位数字）、融合解码巨内核（一个完成整个 token 步骤的 GPU 程序）、按家族布局——仍然作为成品工件交付，但交付它们的流水线不再假装自己是发现速度的地方。</p>
+<pre class="mermaid">flowchart LR
+    A["Baseline timing"] --> B["Try candidates"]
+    B --> C["Keep gate"]
+    C --> D["Accuracy check"]
+    D --> E["Best branch"]
+</pre>
+<p><em>名称：</em> 测功机房。<em>标语：</em> 入门车库里的速度改装店。<em>墓志铭：</em> 一个能让模型更快却从不能决定它是否交付的调优台。</p>
+<h3>⚰ [None][perf] 为 Blackwell 和 Rubin 更新 MegaMoE 内核 (#17956)</h3>
+<p><em>2026-09-17 · <code>b643ef8</code> · 18 个文件 · <code>tensorrt_llm/_torch/</code></em></p>
+<p><code>b643ef8</code> · 2026-09-17</p>
+<p><strong>它是什么：MegaMoE NVFP4 内核。</strong> 一个手工调优的包，通过 NVLink 在 GPU 之间穿梭 token（<code>token_comm.py</code>、<code>sym_buffer.py</code>），用持久调度器让专家工作常驻 GPU（<code>moe_persistent_scheduler.py</code>），把两个专家前馈层融合进一个内核（<code>kernel_fc12.py</code>、<code>fc1_fc2_fuse_sched.py</code>），并将权重按块缩放到 4 位浮点数（<code>blocked_scale.py</code>、<code>sf_swizzle.py</code>）。</p>
+<p><strong>他们相信什么：一个内核可以服务每一块 GPU。</strong> 把路由、跨 GPU 通信和专家数学栓进一个持久内核，会胜过大堆小内核——而 4 位数字能让每张卡上容纳更多专家。</p>
+<p><strong>它为什么消亡：硬件长得比文件夹还大。</strong> Blackwell 和 Rubin 需要不同的 tensor core 和内存路径，所以这个单一包被拆分成 <code>cutedsl_megamoe</code> 下的 <code>blackwell/</code> 和 <code>rubin/</code> 内核树，MoE 自定义算子也被重新接线以指向新包。</p>
+<p><strong>它发出什么信号：每代一条 MoE 路径，上面一个 API。</strong> 与那个时代其余部分相同的“没有侧门”清理，只是应用在更低一层——淘汰横跨架构的代码，在它们之间保持干净的接缝。</p>
+<pre class="mermaid">flowchart LR
+  A["Old mega_moe_nvfp4"] --> B["Blackwell kernels"]
+  A --> C["Rubin kernels"]
+  B --> D["cutedsl_megamoe"]
+  C --> D
+</pre>
+<p><em>名称：</em> 均码巨内核。<em>标语：</em> 当一个内核必须适配每一块 GPU。<em>墓志铭：</em> 它漂亮地融合了专家，直到专家们换了硅片。</p>
+<h3>⚰ [None][chore] 移除已退役的语义审查自动化 (#22187)</h3>
+<p><em>2026-11-13 · <code>44721e6</code> · 11 个文件 · <code>.github/</code></em></p>
+<p><strong>它是什么：一个 AI 合并裁判。</strong> 一个 GitHub Actions 工作流和 Node 脚本——外加一个提示词和近 2,000 行测试——它会监视拉取请求评论，要求 CodeRabbit 比较固定提交是否存在语义冲突（作为文本可以干净合并但可能破坏行为的变更），解析 <code>SEMANTIC_RESULT</code> 判定，并在提交上发布建议性状态。</p>
+<p><strong>他们相信什么：机器人可以抓住隐藏的破坏。</strong> 审查者想要一张安全网，用来兜住看起来干净却仍会破坏产品的 diff，而尽力而为的 AI 意见可以提供帮助，同时不会成为必需的合并门禁。</p>
+<p><strong>它为什么消亡：裁判是被退役，而不是被修复。</strong> 一个建议性提示仍然需要完整的工作流、严格的解析器、重试处理、身份检查，以及近 2,000 行测试，才能防止过时的机器人评论获胜。</p>
+<p><strong>它发出什么信号：自定义审查机器人必须证明自己值得保留。</strong> 当判定无法阻止合并时，仓库宁愿不携带一个自制的 AI 助手，让它有自己的状态和评论协议。</p>
+<p><em>名称：</em> 软法槌。<em>标语：</em> 一个没有牙齿的合并判定。<em>墓志铭：</em> 它读取提交，发出尽力而为的警告，并在它来得及让任何人停下之前被拔掉了插头。</p>
+
+</body>
+</html>
