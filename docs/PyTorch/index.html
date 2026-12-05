@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PyTorch 源码巡览</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>pytorch</h1><p class="meta">仓库 <a href="https://github.com/pytorch/pytorch">pytorch/pytorch</a> @ <code>7bc2572</code> · 9 章 · 生成模型 <code>deepseek-flash</code></p>
+<p><em>Lens: beginner-tutorial</em></p>
+<p>PyTorch 是一个以 Tensor 为核心的深度学习框架，通过 Dispatcher 和 DispatchKeySet 把算子分派到 CPU、GPU 等后端内核，并围绕 Module、Optimizer、Engine 和 DataLoader 组织训练流程。它同时包含 Python 前端与 C++/CUDA 原生实现，并支持 TorchDynamo/TorchInductor 等编译优化路径。</p>
+<h2>Architecture</h2>
+<pre class="mermaid">flowchart TD
+    A0["Tensor"]
+    A1["DispatchKeySet"]
+    A2["Dispatcher"]
+    A3["DispatchStub"]
+    A4["Module"]
+    A5["Dataset"]
+    A6["DataLoader"]
+    A7["Engine"]
+    A8["Optimizer"]
+    A0 -- "携带并标识分派路径" --> A1
+    A0 -- "通过其执行算子" --> A2
+    A2 -- "依据其选择内核" --> A1
+    A2 -- "使用其选择最快内核实现" --> A3
+    A4 -- "管理参数并组织前向计算" --> A0
+    A5 -- "提供样本张量" --> A0
+    A6 -- "按批次加载样本" --> A5
+    A0 -- "记录计算图供反向传播" --> A7
+    A7 -- "沿计算图累积梯度" --> A0
+    A7 -- "提供梯度供参数更新" --> A8
+    A8 -- "根据梯度更新参数" --> A0
+</pre>
+<h2>Chapters</h2>
+<ul>
+<li><a href="01_tensor.html">Tensor</a></li>
+<li><a href="02_dispatchkeyset.html">DispatchKeySet</a></li>
+<li><a href="03_dispatcher.html">Dispatcher</a></li>
+<li><a href="04_dispatchstub.html">DispatchStub</a></li>
+<li><a href="05_module.html">Module</a></li>
+<li><a href="06_dataset.html">Dataset</a></li>
+<li><a href="07_dataloader.html">DataLoader</a></li>
+<li><a href="08_engine.html">Engine</a></li>
+<li><a href="09_optimizer.html">Optimizer</a></li>
+</ul>
+<h2>源码地图（本次实际读取）</h2>
+<ul>
+<li>CMakeLists.txt — 顶层 CMake 构建配置入口。</li>
+<li>pyproject.toml — Python 项目元数据与构建配置。</li>
+<li>aten/CMakeLists.txt — ATen 子项目的 CMake 构建配置。</li>
+<li>aten/src/ATen/core/Tensor.h — 定义 ATen 张量核心类接口。</li>
+<li>aten/src/ATen/core/dispatch/Dispatcher.h — 声明算子调度器核心接口。</li>
+<li>aten/src/ATen/native/DispatchStub.h — 提供原生算子分发桩模板。</li>
+<li>aten/src/ATen/native/Activation.cpp — 实现激活函数相关原生算子。</li>
+<li>c10/core/DispatchKeySet.h — 定义调度键集合类型与操作。</li>
+<li>torch/autograd/<strong>init</strong>.py — 暴露自动求导公共 API。</li>
+<li>torch/csrc/autograd/engine.h — 声明自动求导引擎核心类。</li>
+<li>torch/nn/modules/<strong>init</strong>.py — 导出神经网络模块实现。</li>
+<li>torch/nn/modules/conv.py — 实现卷积相关网络模块。</li>
+<li>torch/optim/optimizer.py — 定义优化器基类与通用逻辑。</li>
+<li>torch/optim/adam.py — 实现 Adam 优化器。</li>
+<li>torch/_dynamo/<strong>init</strong>.py — 提供 Dynamo 编译入口与 API。</li>
+<li>torch/_inductor/<strong>init</strong>.py — 提供 Inductor 编译入口与 API。</li>
+<li>torch/distributed/<strong>init</strong>.py — 暴露分布式训练公共 API。</li>
+<li>torch/utils/data/<strong>init</strong>.py — 导出数据加载相关组件。</li>
+</ul>
+<h2>如何继续读这个仓库</h2>
+<ul>
+<li>先按上面的章节顺序读，每章末尾的「面试视角」用来自测。</li>
+<li>遇到 <code>path:line</code> 就打开对应源码，对照教材里的数据流。</li>
+<li>用 <code>rg '&lt;symbol&gt;'</code> 追一个符号的调用链，比从头读目录更快。</li>
+<li>想深入某个子系统时，从 index 的架构图挑节点，再回到该章。</li>
+</ul>
+<h2>多维解读</h2><ul><li><a href="lenses/01_product-intent.html">产品意图 — PyTorch</a></li><li><a href="lenses/02_git-history.html">Git 历史 — PyTorch</a></li><li><a href="lenses/05_async.html">异步队列、后台任务与事件 — PyTorch</a></li><li><a href="lenses/07_libraries-frameworks.html">库与框架结构 — PyTorch</a></li><li><a href="lenses/08_ml-pipelines.html">数据与 ML Pipeline — PyTorch</a></li><li><a href="lenses/09_infrastructure.html">基础设施与部署 — PyTorch</a></li><li><a href="lenses/10_tests-traces.html">测试与 Trace — PyTorch</a></li><li><a href="lenses/11_folder-structure.html">目录结构与分层 — PyTorch</a></li></ul>
+</body>
+</html>

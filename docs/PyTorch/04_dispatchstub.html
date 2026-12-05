@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DispatchStub</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 4: DispatchStub</h1>
+<h2>同一行 relu，为什么在两台机器上跑得不一样快</h2>
+<p>设想你把同一份 PyTorch wheel 装到两台机器上：一台是 2015 年的老 Xeon，只支持 SSE；另一台是 2023 年的新 Xeon，支持 AVX-512。同一份二进制、同一行 <code>y = x.relu()</code>，第二台机器上快好几倍。</p>
+<p>如果 <code>relu</code> 的 CPU kernel 在编译时就被写死成一个函数，这件事不可能发生。</p>
+<p>第 3 章我们讲过 <a href="03_dispatcher.html">Dispatcher</a> 怎么根据 <a href="02_dispatchkeyset.html">DispatchKeySet</a> 把一次调用转给「CPU 部门」或「CUDA 部门」。但这里有个粒度问题：Dispatcher 面单上写的 key 是 <code>CPU</code>，它只知道「这是一个 CPU 张量」，<strong>不知道这颗 CPU 到底支持 AVX2 还是 AVX-512</strong>。CPU 这个 key 在编译期就定死了，而「这台机器有没有 AVX-512」是运行时才知道的事实。</p>
+<p>所以 CPU kernel 内部必须再分一次发。这一层分发就是 <code>DispatchStub</code>。</p>
+<p>先垫一句：<strong><code>DispatchStub</code> 像餐厅后厨的领班。菜单上只有一道「宫保鸡丁」，但后厨有燃气灶、电磁炉、柴火灶三套灶具。领班不换菜，只根据今天厨房里哪套灶最快，把同一份配菜交给对应的灶。</strong></p>
+<h2>为什么不能把指令集塞进 DispatchKey</h2>
+<p>你可能会想：既然 Dispatcher 已经能按 key 分发，为什么不加几个 key，叫 <code>CPU_AVX2</code>、<code>CPU_AVX512</code>？</p>
+<p>答案在 <a href="02_dispatchkeyset.html">DispatchKeySet</a> 的内部表示里：key 被压进一个 64 位整数，每个 key 占一位。Dispatcher 的 key 空间已经被 backend × functionality 的笛卡尔积吃得很紧。如果再按「每个 backend × 每种指令集」展开，位数会爆炸。更关键的是，<strong>指令集是运行时属性，不是张量的属性</strong>：一个 CPU 张量在编译期不知道自己会落在哪颗 CPU 上，它的 <code>DispatchKeySet</code> 里也没法提前写「我是 AVX-512 张量」。</p>
+<p>真正合适的位置是「算子实现内部」：同一个 <code>relu</code> 算子，对 CPU 这个 key 只注册一个入口函数，入口函数里再根据 CPU 能力挑具体的 kernel。这正是 <code>DispatchStub</code> 干的事。</p>
+<p><code>aten/src/ATen/native/DispatchStub.h:61</code> 处定义的 <code>CPUCapability</code> 枚举就是这套二级 key：</p>
+<pre><code class="language-cpp">enum class CPUCapability {
+  DEFAULT = 0,
+  AVX2 = 1,
+  AVX512 = 2,
+  NUM_OPTIONS
+};
+</code></pre>
+<p>上面是 x86 分支的取值；ARM 上会换成 <code>SVE128</code>/<code>SVE256</code>，Power 上换成 <code>VSX</code>，s390x 上换成 <code>ZVECTOR</code>，见 <code>aten/src/ATen/native/DispatchStub.h:61-75</code>。</p>
+<h2>三段式：声明、定义、注册</h2>
+<p><code>DispatchStub</code> 的用法被三个宏切成三段，像一张「存根—实体—柜台」的登记流程。</p>
+<p>第一段，在头文件里声明一个 stub：</p>
+<pre><code class="language-cpp">using elu_fn = void(*)(TensorIteratorBase&amp;, const Scalar&amp;, const Scalar&amp;, const Scalar&amp;);
+DECLARE_DISPATCH(elu_fn, elu_stub);
+</code></pre>
+<p><code>DECLARE_DISPATCH</code> 展开后是一个继承自 <code>DispatchStub&lt;fn, 自己&gt;</code> 的空结构体，再 <code>extern</code> 出一个全局实例。它的作用是让其他 <code>.cpp</code> 知道「有这么一张登记表叫 <code>elu_stub</code>」。</p>
+<p>第二段，在某个 <code>.cpp</code> 里给它一块实体内存：</p>
+<pre><code class="language-cpp">DEFINE_DISPATCH(elu_stub);
+</code></pre>
+<p>展开就是 <code>struct elu_stub_DECLARE_DISPATCH_type elu_stub;</code>——把声明变成定义，让链接器有东西可以指。</p>
+<p>第三段，在每个具体 kernel 文件里登记函数指针：</p>
+<pre><code class="language-cpp">REGISTER_DISPATCH(elu_stub, &amp;elu_kernel);
+</code></pre>
+<p>这会在静态初始化时把 <code>&amp;elu_kernel</code> 写进 <code>elu_stub</code> 的某个槽位。CPU 版本走 <code>REGISTER_ARCH_DISPATCH</code>，CUDA 版本走 <code>REGISTER_CUDA_DISPATCH</code>，每个宏对应一个设备槽。</p>
+<p><code>aten/src/ATen/native/Activation.cpp</code> 里能一口气看到二十多个 <code>DEFINE_DISPATCH</code>，比如 <code>DEFINE_DISPATCH(elu_stub);</code>、<code>DEFINE_DISPATCH(threshold_stub);</code>——每个激活函数一张登记表。</p>
+<h2>调用时发生了什么</h2>
+<p>真正调用时，代码只写一行：</p>
+<pre><code class="language-cpp">elu_stub(device_type(), *this, alpha, scale, input_scale);
+</code></pre>
+<p><code>elu_stub</code> 是那个全局结构体实例，<code>operator()</code> 被调用，第一个参数是设备类型，后面是算子参数。<strong>关键就在这个 <code>operator()</code> 里。</strong></p>
+<p>它先走一条针对 CPU 的快路径。<code>aten/src/ATen/native/DispatchStub.h:240</code> 附近的注释说得很直白：CPU 是唯一一个 kernel 在运行时才确定、并惰性缓存在 <code>cpu_dispatch_ptr</code> 里的设备；其他设备的指针在注册时就写死了。所以快路径只做一件事：</p>
+<pre><code class="language-cpp">if (device_type == c10::DeviceType::CPU) {
+  if (void* fptr = impl.cpu_dispatch_ptr.load(std::memory_order_relaxed)) {
+    return reinterpret_cast&lt;FnPtr&gt;(fptr);
+  }
+}
+</code></pre>
+<p>这是一次 relaxed 原子读。如果读到非空，说明之前已经选过 kernel，直接拿去调用。<code>cpu_dispatch_ptr</code> 是「写一次、之后只读」的缓存，值一旦非空就永远指向静态代码，所以 relaxed 就够——见 <code>aten/src/ATen/native/DispatchStub.h:212</code> 的成员声明。<strong>热路径上没有任何锁、没有分支预测失败、没有系统调用。</strong></p>
+<p>如果缓存是空的（第一次调用），或者设备根本不是 CPU，就落到慢路径 <code>impl.get_call_ptr(...)</code>（声明在 <code>aten/src/ATen/native/DispatchStub.h:104</code> 的 <code>try_get_call_ptr</code> 是同一套参数的无异常版本）。慢路径负责查表、挑 kernel、写缓存、并在找不到时报错。</p>
+<p>把它画成时序图：</p>
+<pre class="mermaid">sequenceDiagram
+    participant C as Caller
+    participant S as DispatchStub
+    participant P as Cache
+    participant I as Impl
+    participant K as Kernel
+
+    C->>S: call with device type and arguments
+    S->>P: relaxed load of cached pointer
+    alt pointer already cached
+        P-->>S: return kernel address
+    else first call or non cpu device
+        S->>I: get call pointer on slow path
+        I->>I: choose best cpu capability
+        I-->>S: return kernel address
+        S->>P: store kernel address once
+    end
+    S->>K: indirect call through function pointer
+    K-->>C: return result
+</pre>
+<p>注意图里只有一个间接调用：<code>S-&gt;K</code>。这是 <code>DispatchStub</code> 的全部运行时开销——一次原子读 + 一次函数指针调用。</p>
+<h2>慢路径里到底挑了什么</h2>
+<p>慢路径的核心是 <code>DispatchStubImpl::choose_cpu_impl</code>。它按「从快到慢」的顺序试：先看 <code>AVX512</code> 槽有没有注册，有就用；没有再试 <code>AVX2</code>；再没有就用 <code>DEFAULT</code>。这套优先级顺序由 <code>CPUCapability</code> 的枚举值和构建时的 <code>HAVE_*_CPU_DEFINITION</code> 宏共同决定。</p>
+<p>这里有一个容易被忽略的点：<strong>「注册了什么」和「这台机器支持什么」是两件事。</strong> 一份官方 wheel 通常会把 <code>DEFAULT</code>、<code>AVX2</code>、<code>AVX512</code> 三份 kernel 都编进去（用不同 <code>-mavx2</code>、<code>-mavx512f</code> 编译），但运行时只挑机器真正支持的最高一档。<code>get_cpu_capability()</code> 会去问 cpuinfo。如果 wheel 只为 <code>DEFAULT</code> 编了 kernel（比如某些嵌入式构建），那慢路径就直接落到 <code>DEFAULT</code>，不会因为机器支持 AVX-512 就去调一个不存在的函数。</p>
+<p><code>DEFAULT</code> 槽永远是最后的安全网。<code>REGISTER_NO_CPU_DISPATCH</code> 这个宏会一次性把 <code>DEFAULT</code>、<code>AVX2</code>、<code>AVX512</code> 全部注册成 <code>nullptr</code>，表示「这个 stub 在 CPU 上没有实现」。调用时会命中 <code>ErrorType::MissingDeviceKernel</code>，而不是空指针崩溃。</p>
+<h2>为什么 GPU 不需要这套东西</h2>
+<p>对比一下就很清楚。CUDA 的 kernel 在注册时就用 <code>set_cuda_dispatch_ptr</code> 直接写进 <code>cuda_dispatch_ptr</code>（<code>aten/src/ATen/native/DispatchStub.h</code> 里 <code>DispatchStub</code> 的 <code>set_cuda_dispatch_ptr</code> 方法）。为什么 GPU 不需要「运行时挑最快版本」？</p>
+<p>因为在同一个进程里，你只会用到一个 GPU 后端：要么 CUDA，要么 ROCm，要么没有。GPU 的「能力」也是由驱动在启动时固定的，同一个 wheel 不会在一张 A100 和一张 V100 上跑出两种指令集路径——至少 PyTorch 的 <code>DispatchStub</code> 层不负责这件事（cuDNN/cuBLAS 内部会自己做，但那是它们的事）。CPU 不一样：<strong>同一个 Linux 进程可能跑在任何一代 x86 上，而发行版要发一份通用 wheel。</strong> 这个「一份二进制、多种微架构」的矛盾只能靠运行时选择解决。</p>
+<p><code>DispatchStub</code> 里除了 CPU 还留着 CUDA、HIP、MPS、MTIA、XPU、HPU、PrivateUse1 的槽位，但它们都只是「注册时写死、调用时直接读」的普通指针，没有 CPU 那条 lazy 缓存路径。<code>DispatchStub.h</code> 顶部的注释明确说了：如果你要加新设备，就在 <code>DispatchStubImpl</code> 里加一个 <code>dispatch_ptr</code> 成员，再更新 <code>get_call_ptr</code> 的 switch。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么不用虚函数或 std::function？</strong> 因为每个 stub 都是一个全局静态对象，而且算子调用频率极高。虚函数需要一次 vtable 解引用，<code>std::function</code> 可能带堆分配或至少一次间接跳转；模板化的 <code>DispatchStub&lt;FnPtr, Tag&gt;</code> 把类型信息在编译期就消掉，运行时只剩一个裸函数指针。代价是每个 stub 都要单独实例化一份 <code>operator()</code>，代码体积随 stub 数量线性增长——<code>DispatchStub.h</code> 顶部的注释专门提到这一点，这也是为什么把非模板部分拆进 <code>DispatchStubImpl</code> 来抑制膨胀。</p>
+<p><strong>为什么 <code>cpu_dispatch_ptr</code> 用 <code>std::atomic</code> 而其他设备用裸指针？</strong> CPU 的指针是「第一次调用时才写」的，可能发生在多线程的第一次前向里；两个线程同时首次调用同一个 stub，必须保证只有一个写、另一个看到完整值。其他设备的指针在静态初始化阶段就写完了，之后只读，裸指针足够。这里用的是 <code>memory_order_relaxed</code> 而不是 <code>seq_cst</code>：写入的值是指向静态代码的地址，读者不需要和别的内存操作建立顺序，只需要保证「要么看到空、要么看到完整地址」，relaxed 原子性就够。</p>
+<p><strong>代价是什么？</strong> 三件事。第一，宏污染：<code>DECLARE_DISPATCH</code>、<code>DEFINE_DISPATCH</code>、<code>REGISTER_*_DISPATCH</code> 是一整套必须配套使用的宏，写错一个就链接失败，而且报错信息不友好。第二，每个 stub 是一个全局对象，有静态初始化顺序问题，这也是为什么 <code>DispatchStub</code> 禁止拷贝、禁止移动。第三，<code>DispatchStub.h</code> 里的 <code>TODO</code> 写得很诚实：「CPU instruction set selection should be folded into whatever the main dispatch mechanism is」——这套机制是历史遗留的旁路，理想情况下它应该并进 <a href="03_dispatcher.html">Dispatcher</a> 里，但那样会让 Dispatcher 的 key 空间承担运行时属性，不划算。</p>
+<p><strong>负载下会怎样？</strong> 热路径是一次 relaxed 原子读 + 一次间接调用，没有锁、没有分配、没有 syscall。多线程下所有线程读同一个 <code>cpu_dispatch_ptr</code>，缓存行会处于 shared 状态，不会因为「读」而互相弹缓存。真正的成本在第一次调用：慢路径要查表、可能触发 cpuinfo 初始化，但这是一次性的。如果有很多不同的 stub 在启动时被并发首次调用，会有短暂的原子写竞争，但每个 stub 只写一次，之后彻底安静。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>DispatchStub</code> 和 <code>Dispatcher</code> 有什么区别？为什么不合并？</strong></p>
+<p>答题骨架：先说 Dispatcher 按 <code>DispatchKeySet</code> 在「backend + functionality」层面分发，key 是编译期固定的 64 位集合（见 <a href="02_dispatchkeyset.html">DispatchKeySet</a>）；再说 CPU 指令集是运行时属性，同一个 <code>CPU</code> key 下还要按 AVX2/AVX512 再挑一次，这就是 <code>DispatchStub</code>。合并的障碍是 key 空间：如果给每种指令集开一个 key，位数会随 backend × 指令集爆炸，而且张量本身不该携带「我跑在哪颗 CPU 上」的信息。常见错误答案：「<code>DispatchStub</code> 是 Dispatcher 的 CPU 版本」——它俩是两级分发，不是替代关系。</p>
+<p><strong>Q2：<code>cpu_dispatch_ptr</code> 为什么可以用 relaxed 内存序？</strong></p>
+<p>答题骨架：它是 write-once 缓存，写入的值是指向静态代码的地址，读者不需要和任何其他内存操作建立 happens-before；只需要保证「读到非空时读到的是完整指针」，relaxed 原子性足够。对比：如果写入的是一个需要构造的对象，就必须用 release/acquire 配对。常见错误答案：「因为它是 atomic 所以随便用 relaxed」——原子性不等于顺序性，relaxed 能用的前提是数据本身不可变、且不承担同步其他数据的职责。</p>
+<p><strong>Q3：一个 CPU 上同时注册了 AVX2 和 AVX512 kernel，调用会选哪个？如果机器只支持 AVX2 呢？</strong></p>
+<p>答题骨架：慢路径按 <code>CPUCapability</code> 的优先级从高到低试：AVX512 → AVX2 → DEFAULT；机器只支持 AVX2 时，AVX512 槽虽然有值但不会被选中，最终落到 AVX2。再补一句：如果构建时根本没编 AVX512 kernel，那个槽是空的，选择逻辑会自动跳过。常见错误答案：「按注册顺序选最后一个」——顺序由枚举优先级决定，不由注册顺序决定。</p>
+<p><strong>Q4：为什么 <code>REGISTER_DISPATCH</code> 要在静态初始化阶段完成？如果漏了会怎样？</strong></p>
+<p>答题骨架：<code>REGISTER_*_DISPATCH</code> 展开成一个静态对象，它的构造函数在 <code>main</code> 之前把函数指针写进对应槽位；漏注册时槽位是 <code>nullptr</code>，调用会命中 <code>ErrorType::MissingDeviceKernel</code> 而不是段错误，因为慢路径会检查。补充：这也是为什么 <code>DispatchStub</code> 禁止拷贝/移动——它被设计成全局单例，生命周期贯穿整个进程。常见错误答案：「漏注册会在编译期报错」——宏展开后语法合法，只有链接或运行时才暴露。</p>
+<p><strong>Q5：如果两个线程同时首次调用同一个 stub，会发生什么？</strong></p>
+<p>答题骨架：两个线程都读到 <code>cpu_dispatch_ptr</code> 为空，都进慢路径，都算出同一个 kernel 地址，然后都尝试写。因为是 atomic store，最终值一致；后写的覆盖先写的，但值相同，所以无害。这是一个「幂等竞争」，不需要额外加锁。代价是可能重复计算一次选择逻辑，但只在首次调用发生。常见错误答案：「需要加锁保护」——如果写入的值不依赖竞争结果，CAS 或锁都是过度设计。</p>
+<h2>下一章</h2>
+<p>到这里，一个算子从 Python 调用到真正 kernel 的路径已经完整了：<code>Tensor</code> 带着标签，<code>DispatchKeySet</code> 决定走哪个部门，<code>Dispatcher</code> 转接电话，<code>DispatchStub</code> 在 CPU 部门内部再挑一台最快的灶。但用户平时写的不是 <code>torch.relu</code>，而是 <code>nn.ReLU()</code>、<code>nn.Linear(...)</code>。这些「层」是怎么把参数、前向逻辑、设备迁移串起来的？下一章 <a href="05_module.html">Module</a> 会回答。</p>
+<nav class="bottom"><span><a href="03_dispatcher.html">← Dispatcher</a></span><span><a href="05_module.html">Module →</a></span></nav>
+</body>
+</html>

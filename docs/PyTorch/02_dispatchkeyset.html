@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DispatchKeySet</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 2: DispatchKeySet</h1>
+<h2>一行代码背后的三个问题</h2>
+<p>看这行代码：</p>
+<pre><code class="language-python">y = x.relu()
+</code></pre>
+<p>如果 <code>x</code> 是一个带 <code>requires_grad=True</code> 的 CUDA 张量，这行代码实际上可能触发不止一个内核。先有人检查 view 和版本计数，再有人记录 autograd 图，最后才轮到真正的 CUDA kernel 做逐元素比较。如果你在 <code>torch.no_grad()</code> 里，第二步会被跳过；如果你在 <code>torch.compile</code> 里，中间还会插进来 FakeTensor 和 Functionalize 的 handler。</p>
+<p>那么问题来了：<strong>是谁在决定&quot;先叫谁、后叫谁、谁可以跳过&quot;？</strong></p>
+<p>答案不在 <code>Tensor</code> 的数据里，也不在 <code>relu</code> 的实现里，而在一个你可能从没注意过的 64 位整数上——<code>DispatchKeySet</code>。每一个 <code>TensorImpl</code> 都随身带着它，就像快递面单。第 1 章我们说过 <a href="01_tensor.html">Tensor</a> 是分层叠起来的，这一章我们就专门看最上面那层标签纸。</p>
+<p>先垫一句：<strong><code>DispatchKeySet</code> 不是&quot;这个张量是什么类型&quot;，而是&quot;这个张量希望被哪些人处理、按什么顺序处理&quot;。</strong></p>
+<h2>面单上的标签不是一个，是一叠</h2>
+<p>你以为一张面单只有一个目的地。实际上一张面单可以同时贴「冷链」「易碎」「加急」三张标签，分拣中心从优先级最高的那张开始看。</p>
+<p><code>DispatchKeySet</code> 就是这样一叠标签。一个普通的 CUDA 训练张量，它的标签可能是：</p>
+<ul>
+<li><code>AutogradCUDA</code> — &quot;我是求导图的一部分，别绕过我&quot;</li>
+<li><code>ADInplaceOrView</code> — &quot;如果有人要原地改我或者取我的 view，先过我这一关&quot;</li>
+<li><code>CUDA</code> — &quot;我住在显存里，计算请找 GPU&quot;</li>
+</ul>
+<p>三个标签，一个 64 位整数。</p>
+<p>这就是 <code>DispatchKeySet</code> 名字里 &quot;Set&quot; 的意思：它不是单个 <code>DispatchKey</code>，而是一个<strong>集合</strong>。<code>DispatchKey</code> 是&quot;标签的种类&quot;，<code>DispatchKeySet</code> 是&quot;这一张面单上贴了哪几张&quot;。</p>
+<h2>为什么不给每个 key 一个 bit</h2>
+<p>最直觉的做法是：<code>DispatchKey::CPU</code> 占第 1 位，<code>DispatchKey::CUDA</code> 占第 2 位，<code>DispatchKey::SparseCPU</code> 占第 3 位……一位一个 key，简单直接。</p>
+<p>PyTorch 一开始也想这么干，然后撞上了一面墙。<code>c10/core/DispatchKeySet.h:87</code> 附近的注释把这个墙写得很清楚：</p>
+<blockquote>
+<p>The problem is that total number of keys grows quadratically with [#backends] x [#functionalities]</p>
+</blockquote>
+<p>翻成人话：后端有 12 个（CPU、CUDA、XLA、MPS、XPU、HIP、MTIA、HPU、PrivateUse1……），功能有 5 类（Dense、Sparse、SparseCsr、Quantized、Autograd）。但用户真正想要的是两者的<strong>组合</strong>——<code>SparseCUDA</code>、<code>QuantizedCPU</code>、<code>AutogradXLA</code>……12 × 5 = 60 个 key，再加上 functorch、nested tensor、functionalize 这些不带后端的纯功能 key，64 位立刻不够用。</p>
+<p>所以 PyTorch 把 64 位劈成两段：</p>
+<pre><code class="language-text">高位                                                          低位
+┌──────── 功能位：有序，高位优先 ────────┬──── 后端位：无序 ────┐
+│ Autograd │ ADInplaceOrView │ ... │ Dense │ CPUBit │ CUDABit │ ... │
+└────────────────────────────────────────┴──────────────────────┘
+</code></pre>
+<ul>
+<li><strong>功能位</strong>（功能 = &quot;怎么处理&quot;）：<code>Dense</code>、<code>Sparse</code>、<code>Quantized</code>、<code>AutogradFunctionality</code>……这些是<strong>有序</strong>的，位置越高优先级越高。</li>
+<li><strong>后端位</strong>（后端 = &quot;送到哪儿&quot;）：<code>CPUBit</code>、<code>CUDABit</code>、<code>XLAGit</code>……这些是<strong>无序</strong>的，就像&quot;北京&quot;&quot;上海&quot;之间没有谁优先。</li>
+</ul>
+<p>于是 <code>DispatchKey::CUDA</code> 这个组合键，在位集里并不是一个 bit，而是<strong>两个 bit 同时亮起</strong>：<code>Dense</code> 功能位 + <code>CUDABit</code> 后端位。真正的运行时 key 是这两段的笛卡尔积里的一格。</p>
+<p>这个设计把 64 位的容量从&quot;60 多个 key&quot;变成了&quot;12 个后端 × 50 个功能&quot;的可行压缩。代价是：<strong>任何问&quot;这个 key 在不在&quot;的代码，都必须理解组合语义</strong>。</p>
+<h2>拆开那个 64 位整数</h2>
+<p><code>DispatchKeySet</code> 的核心只有一个成员，<code>repr_</code>，一个 <code>uint64_t</code>。<code>c10/core/DispatchKeySet.h:65</code> 那句注释说得很直白：</p>
+<blockquote>
+<p>The internal representation is as a 64-bit bit set (this means only 64 tensor type ids are supported).</p>
+</blockquote>
+<p>构造函数 <code>DispatchKeySet(DispatchKey k)</code> 做的工作，就是把一个枚举值翻译成 bit。它有三个分支（<code>c10/core/DispatchKeySet.h:206</code>）。</p>
+<p><strong>分支一：<code>Undefined</code>。</strong> 直接给 0。这就是第 1 章里&quot;未定义张量&quot;在分派层面的样子——一张空面单，没有任何标签。</p>
+<p><strong>分支二：纯功能键</strong>（<code>k &lt;= EndOfFunctionalityKeys</code>）。</p>
+<pre><code class="language-cpp">uint64_t functionality_val = 1ULL
+    &lt;&lt; (num_backends + static_cast&lt;uint8_t&gt;(k) - 1);
+repr_ = functionality_val;
+</code></pre>
+<p>注意 <code>+ num_backends</code>：功能位是被抬到后端位<strong>之上</strong>的。减 1 是因为 <code>Undefined</code> 占了 0 号位置但不出现在位集里，所以 <code>Dense</code> 得落在最低的那一个功能位上。</p>
+<p><strong>分支三：运行时组合键</strong>（<code>k &lt;= EndOfRuntimeBackendKeys</code>）。这里才是关键：</p>
+<pre><code class="language-cpp">auto functionality_k = toFunctionalityKey(k);   // 例如 CPU -&gt; Dense
+uint64_t functionality_val = 1ULL &lt;&lt; (num_backends + uint8_t(functionality_k) - 1);
+
+auto backend_k = toBackendComponent(k);          // 例如 CPU -&gt; CPUBit
+uint64_t backend_val = backend_k == BackendComponent::InvalidBit
+    ? 0 : 1ULL &lt;&lt; (uint8_t(backend_k) - 1);
+
+repr_ = functionality_val + backend_val;
+</code></pre>
+<p>（<code>c10/core/DispatchKeySet.h:219</code> 和 <code>:238</code> 附近）</p>
+<p>这就是&quot;一个组合键点亮两个 bit&quot;的实现。<code>DispatchKey::CPU</code> 走进去，<code>Dense</code> 位和 <code>CPUBit</code> 位同时亮起；<code>DispatchKey::SparseCUDA</code> 走进去，<code>Sparse</code> 位和 <code>CUDABit</code> 位同时亮起。</p>
+<p>所以 <code>DispatchKeySet(DispatchKey::CPU).has(DispatchKey::CPU)</code> 为真，而且 <code>.has(DispatchKey::Dense)</code> 和 <code>.has(DispatchKey::CPUBit)</code> <strong>也都为真</strong>。注释里那段例子（<code>c10/core/DispatchKeySet.h:109</code>）就是在强调这一点：位集里同时含有&quot;组合后的成品&quot;和&quot;拼装它的零件&quot;。</p>
+<h2>集合运算：并、交、和那个奇怪的减号</h2>
+<p><code>repr_</code> 是一个整数，所以集合运算就是位运算。这三个都是 <code>constexpr</code>，编译器能直接算出来：</p>
+<pre><code class="language-cpp">constexpr DispatchKeySet operator|(DispatchKeySet other) const {
+  return DispatchKeySet(repr_ | other.repr_);
+}
+constexpr DispatchKeySet operator&amp;(DispatchKeySet other) const {
+  return DispatchKeySet(repr_ &amp; other.repr_);
+}
+</code></pre>
+<p>（<code>c10/core/DispatchKeySet.h:315</code> 和 <code>:319</code> 附近）</p>
+<p>并集用于<strong>合并多个输入张量的标签</strong>。<code>relu(x, y)</code> 里 <code>x</code> 在 CUDA、<code>y</code> 在 CPU，分派器要把两边的 keyset 并起来才知道该找谁。交集用于<strong>筛选</strong>，比如&quot;这个张量是否同时满足某几个条件&quot;。</p>
+<p>然后是那个必须单独讲一嘴的减号：</p>
+<pre><code class="language-cpp">// Compute the set difference self - other,
+// but ONLY for the functionality keys.
+constexpr DispatchKeySet operator-(DispatchKeySet other) const {
+  return DispatchKeySet(repr_ &amp; (full_backend_mask | ~other.repr_));
+}
+</code></pre>
+<p>（<code>c10/core/DispatchKeySet.h:327</code> 附近）</p>
+<p>看 <code>full_backend_mask | ...</code> 那一项。它的意思是：<strong>不管你想减掉什么，后端位永远保留。</strong></p>
+<p>用面单的比喻：你可以撕掉「加急」这张标签，但你撕不掉「北京」这个目的地。因为目的地不是&quot;处理方式&quot;，而是这张面单<strong>本身</strong>的属性。一个 CPU 张量减去 <code>CPU</code> 键之后，它不会变成&quot;没有后端的张量&quot;——它仍然住在 CPU 上。</p>
+<p>代码里这条规则有个正式名字，注释里链接到了 <code>Note [Removing keys from DispatchKeySet Only Affects Functionality Keys]</code>。它的实际用途是：<strong>redispatch</strong>。一个 autograd 内核处理完之后，要把 <code>AutogradCUDA</code> 这张标签撕掉、把控制权交还给 <code>CUDA</code> 后端，就写 <code>dispatch_key_set - DispatchKeySet(DispatchKey::AutogradCUDA)</code>。</p>
+<h2>分派现场：谁先拿到包裹</h2>
+<p>现在把镜头拉近到一次真实调用。<code>relu</code> 的调用链大致长这样：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant D as Dispatcher
+    participant A as Autograd
+    participant C as CPU
+    U->>D: Call relu with one tensor argument
+    D->>D: Union the keysets of every input
+    D->>A: Route to the highest priority key
+    A->>D: Redispatch with that key removed
+    D->>C: Route to the remaining backend key
+    C->>U: Return the computed tensor
+</pre>
+<p>四步，每一步都只和那些 bit 打交道：</p>
+<ol>
+<li><strong>取并集</strong>：把 <code>relu</code> 的所有输入张量的 <code>repr_</code> 或起来，得到一个&quot;这次调用涉及的全部标签&quot;。</li>
+<li><strong>找最高位</strong>：在结果里找<strong>最高的那一个 1 位</strong>。因为功能位在高位，最高的 1 位必然是一张功能标签，它就是这个调用的优先级最高处理者。具体方法在 <code>DispatchKeySet</code> 里有专门的接口（<code>highestPriorityTypeId</code>，实现的行号「待核」）。</li>
+<li><strong>查表</strong>：拿着这个 <code>DispatchKey</code> 去该算子的运行时表里查一格，直接拿到 <code>KernelFunction</code>。</li>
+<li><strong>可能重来</strong>：如果拿到的是 autograd 内核，它做完记录工作之后会调用 <code>redispatch</code>，把刚才那张标签减掉，再走一遍 2、3 步。这就是减号存在的理由。</li>
+</ol>
+<p>第 2 步&quot;找最高位&quot;是整条链上唯一有点反直觉的地方。它没有排序、没有比较、没有遍历——就是一次 <code>std::countl_zero</code> 之类的位运算。这也是为什么功能位的<strong>顺序</strong>必须写死在枚举里：优先级不是运行期配置，而是编译期的位序。</p>
+<p><code>aten/src/ATen/core/dispatch/Dispatcher.h</code> 里 <code>redispatch</code> 的注释（行号「待核」）特别强调了一句：这个版本把传入的 keyset <strong>原样当作分派依据</strong>，不会再帮你把最高位掩掉。所以调用方必须自己负责那次减法。</p>
+<h2>你其实每天都在改 keyset</h2>
+<p><code>DispatchKeySet</code> 不是只有 C++ 才会碰。你写的每一行 <code>with torch.no_grad():</code> 都在动它。</p>
+<p>机制是这样的：除了每个张量自己带的 keyset，还有一个<strong>线程局部的 keyset</strong>（TLS）。分派的时候，两者的并集会参与计算。<code>torch.no_grad()</code> 并没有修改任何张量的数据，它只是往 TLS 里加了一张 <code>Autograd</code> 标签的&quot;反向&quot;——让 autograd 那一位在合并时被压下去。</p>
+<p>同样的机制还出现在别的角落。比如 <code>torch/distributed/__init__.py</code> 里的 <code>breakpoint</code> 函数（行号「待核」），在调用集合通信 <code>barrier</code> 之前做了这么两件事：</p>
+<pre><code class="language-python">guard = torch._C._DisableTorchDispatch()
+torch._C._set_meta_in_tls_dispatch_include(False)
+try:
+    barrier()
+finally:
+    ...
+</code></pre>
+<p><code>_DisableTorchDispatch</code> 就是在 TLS 里塞一张&quot;别让 Python 侧的 handler 接单&quot;的标签，<code>_meta_in_tls_dispatch_include</code> 则控制 Meta 键要不要参与合并。之所以要这么绕，是因为调试器希望 <code>barrier</code> 走真实后端，而不是被用户的 <code>__torch_dispatch__</code> 拦截。</p>
+<p>这套设计的好处是：<strong>改行为的成本是一次 TLS 写入，而不是遍历并修改每一个张量。</strong> 坏处是：同一个张量在不同线程、不同 <code>with</code> 块里，行为可以完全不同。调试 <code>torch.compile</code> 时那种&quot;这段代码单独跑没事、放进 <code>no_grad</code> 里就炸&quot;的现象，很多都源于此。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么是 64 位定长，而不是变长容器？</strong></p>
+<p>因为 <code>DispatchKeySet</code> 需要被 <code>TensorImpl</code> 内联持有、被按值传递、被塞进 TLS、被频繁位运算。<code>std::vector&lt;DispatchKey&gt;</code> 每次拷贝都要分配内存，一次 <code>relu</code> 光传参就得 malloc 几十次。用 <code>uint64_t</code> 的话，整个 keyset 就是一个寄存器能装下的值，传给内核是零成本。</p>
+<p>代价写在 <code>c10/core/DispatchKeySet.h:36</code> 的 <code>static_assert</code> 里：</p>
+<pre><code class="language-cpp">static_assert(c10::num_runtime_entries &lt; 65536,
+    &quot;The dispatcher currently only supports up to 2^16 runtime entries&quot;);
+</code></pre>
+<p>运行时表项数被硬性限制在 65536 以内（因为 <code>FunctionalityOffsetAndMask</code> 的 <code>offset</code> 是 <code>uint16_t</code>），而 64 位位集本身也意味着功能位数有上限。想加新 key 的人必须先去 enum 中间腾地方。</p>
+<p><strong>为什么功能位和后端位要分两段，而不是直接一个 key 一个 bit？</strong></p>
+<p>因为 12 × 5 的笛卡尔积装不进 64 位。分成两段后，同一个后端的所有功能共享同一个后端 bit，同一个功能的所有后端共享同一个功能 bit，实际占用从 O(后端 × 功能) 降到 O(后端 + 功能)。</p>
+<p>代价是所有&quot;这个 key 在不在&quot;的判断都变复杂了。<code>has_any</code> 里就有一段很长的 <code>TORCH_INTERNAL_ASSERT_DEBUG_ONLY</code>（<code>c10/core/DispatchKeySet.h:293</code> 附近），专门抓一种错误用法：拿一个&quot;带后端的功能键&quot;去 probe，因为 <code>AutogradCPU | CUDABit</code> 这种组合会产生你意想不到的匹配。这个断言只在 debug 构建里生效——release 构建下写错了不会报错，只会静默分派到错误的内核。</p>
+<p><strong>为什么减号只清功能位？</strong></p>
+<p>如果允许清后端位，就可能造出&quot;没有任何后端&quot;的张量。下游内核拿到它，既不知道数据在哪个设备上，也没法回退。PyTorch 选择让后端位成为不可变的身份，想换后端就得造一个新张量（<code>x.to(&quot;cpu&quot;)</code> 是一次真实的拷贝，不是撕标签）。</p>
+<p>代价是 <code>redispatch</code> 的写法有点绕：你必须精确地只减那一个功能键，减多了会掉到 fallback，减少了会死循环。</p>
+<p><strong>压力下的表现呢？</strong></p>
+<p>位运算本身几乎免费（一两个 CPU 周期）。真正的成本在<strong>查表之后</strong>：如果某个 <code>(算子, DispatchKey)</code> 组合没有注册内核，分派器不会立刻报错，而是去爬一条 fallback 链。注册的 fallback 越多，一次 miss 就越慢。这也是为什么 PyTorch 对&quot;给所有 key 注册通用 fallback&quot;这件事一直很克制。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：为什么 PyTorch 不把每个 <code>DispatchKey</code> 直接映射成 <code>DispatchKeySet</code> 里的一个 bit？</strong></p>
+<p>答题骨架：先说功能 × 后端的笛卡尔积会让 key 数量按乘积增长（12 后端 × 5 功能就已经 60 个），再说 PyTorch 把 64 位切成&quot;高位的功能段 + 低位的后端段&quot;，一个运行时 key 点亮两个 bit。然后指出代价：任何 <code>has</code> 判断都要理解组合语义，<code>has_any</code> 甚至要在 debug 构建里加断言防止误用。最后收边界：如果未来后端数量爆炸，这个压缩也会失效。</p>
+<p>常见错误答案：&quot;因为 64 位够用。&quot;——这是把结论当原因。64 位恰恰是<strong>不够</strong>直接映射才被迫做压缩的。</p>
+<p><strong>Q2：一个 CUDA 训练张量做 <code>relu</code>，autograd 和 CUDA kernel 谁先执行？为什么？</strong></p>
+<p>答题骨架：先讲分派器把所有输入张量的 keyset 并起来，再取其中<strong>最高的一个 1 位</strong>——因为功能位被放在高位，而 <code>Autograd</code> 系列的枚举值高于 <code>Dense</code>，所以 autograd 先拿到。然后讲 autograd 内核做完记录后调用 <code>redispatch</code>，用 <code>keyset - DispatchKeySet(AutogradCUDA)</code> 剥掉自己这张标签，控制权才落到 CUDA 内核。最后收边界：<code>torch.no_grad()</code> 不改变张量，它改的是 TLS 里的 keyset，让合并结果里 autograd 那一位被压掉。</p>
+<p>常见错误答案：&quot;<code>requires_grad=True</code> 会触发一次额外的 Python 回调。&quot;——不，eager 模式下这是纯 C++ 的位运算加查表，没有 Python 参与。</p>
+<p><strong>Q3：<code>DispatchKeySet</code> 的 <code>operator-</code> 为什么只清功能位？如果我想把一个 CUDA 张量变到 CPU，该怎么做？</strong></p>
+<p>答题骨架：先指出实现里 <code>full_backend_mask | ~other.repr_</code> 那一项保证了后端位永远保留，理由是后端是张量的身份而非处理方式，清掉会产生&quot;无家可归&quot;的张量。再说想换设备必须造新张量，<code>to(&quot;cpu&quot;)</code> 是一次真实的数据搬运。最后收边界：正因为后端不可清，<code>redispatch</code> 必须精确地只减一个功能键，减错了要么掉 fallback 要么死循环。</p>
+<p>常见错误答案：&quot;用 <code>x - DispatchKeySet(DispatchKey::CUDA)</code> 把 CUDA 键去掉就变成 CPU 张量了。&quot;——数据还在显存里，去掉标签只会让分派器找不到内核。</p>
+<p><strong>Q4：TLS 里的 dispatch key 是干什么的？<code>torch.no_grad()</code> 会修改张量吗？</strong></p>
+<p>答题骨架：先说分派时会合并&quot;张量自带的 keyset&quot;和&quot;线程局部的 keyset&quot;，所以改行为不必遍历所有张量。再说 <code>no_grad</code> 就是在 TLS 层面压掉 autograd 那一位，张量的 <code>repr_</code> 一个字节都没变。然后举 <code>torch/distributed/__init__.py</code> 里 <code>_DisableTorchDispatch</code> 的例子，说明这套机制也用于让调试代码绕开用户的 <code>__torch_dispatch__</code>。最后收边界：TLS 是线程局部的，跨线程行为可能不一致。</p>
+<p>常见错误答案：&quot;<code>no_grad</code> 会把张量的 <code>requires_grad</code> 改成 <code>False</code>。&quot;——不会，<code>requires_grad</code> 是 <code>TensorImpl</code> 上的独立字段，<code>no_grad</code> 只影响分派。</p>
+<p><strong>Q5：如果 PyTorch 要支持第 65 个运行时 key，会发生什么？</strong></p>
+<p>答题骨架：先说 <code>repr_</code> 是 <code>uint64_t</code>，功能位加后端位共享这 64 位，直接加会溢出。再说即使位集塞得下，<code>FunctionalityOffsetAndMask</code> 的 <code>offset</code> 是 <code>uint16_t</code>，<code>num_runtime_entries</code> 有 65536 的硬上限（<code>c10/core/DispatchKeySet.h:36</code> 的 <code>static_assert</code>）。然后指出真正的麻烦在于功能位的<strong>顺序</strong>：新 key 插在 enum 中间会改变所有已有 key 的相对优先级。最后收边界：所以 PyTorch 加 key 时非常保守，通常优先复用已有 key 或走 fallback。</p>
+<p>常见错误答案：&quot;改一下 <code>uint64_t</code> 为 <code>__int128</code> 就行了。&quot;——位宽只是第一层，有序语义和表索引宽度才是更难的部分。</p>
+<h2>下一章</h2>
+<p>现在你知道面单上贴了什么、优先级怎么定、减号为什么只清功能位。但还有一个关键角色没登场：<strong>是谁拿着面单去查那张表？</strong></p>
+<p><code>DispatchKeySet</code> 只是数据，它自己不会分派。真正做&quot;取并集 → 找最高位 → 查表 → 调内核 → 必要时重来&quot;这套流程的，是 <code>Dispatcher</code>——一个全局单例，维护着所有算子的运行时表，还要处理并发注册、fallback 链和 Python 侧的 <code>__torch_dispatch__</code> 拦截。</p>
+<p>下一章 <a href="03_dispatcher.html">Dispatcher</a>，我们去看那张表长什么样。</p>
+<nav class="bottom"><span><a href="01_tensor.html">← Tensor</a></span><span><a href="03_dispatcher.html">Dispatcher →</a></span></nav>
+</body>
+</html>

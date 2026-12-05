@@ -1,0 +1,503 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>库与框架结构 — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>库与框架结构 — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch13-libraries-frameworks</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：22 个（c10/core/AllocatorConfig.cpp, c10/core/AllocatorConfig.h, c10/core/QEngine.h, torch/_library/<strong>init</strong>.py, torchgen/api/<strong>init</strong>.py, torchgen/static_runtime/<strong>init</strong>.py, torchgen/static_runtime/config.py, aten/src/ATen/core/BackendSelectFallbackKernel.cpp…）</p>
+</blockquote>
+<h2>1. Map every module into the library's own tiers</h2>
+<h1>PyTorch 片段库的模块依赖地图与分层</h1>
+<blockquote>
+<p>行数按输入片段估算；被截断的文件标“约”。<code>A -&gt; B</code> 表示 <code>A</code> 直接 <code>#include</code> / <code>import</code> <code>B</code>。</p>
+</blockquote>
+<h2>依赖地图</h2>
+<table>
+<thead>
+<tr>
+<th>模块</th>
+<th>直接依赖</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>c10/core/AllocatorConfig.cpp</code></td>
+<td>输入内：<code>c10/core/AllocatorConfig.h</code>；输入外：<code>c10/util/Exception.h</code>、<code>c10/util/env.h</code>、<code>&lt;algorithm&gt;</code>、<code>&lt;array&gt;</code>、<code>&lt;bit&gt;</code>、<code>&lt;limits&gt;</code></td>
+</tr>
+<tr>
+<td><code>c10/core/AllocatorConfig.h</code></td>
+<td>输入外：<code>c10/core/DeviceType.h</code>、<code>c10/util/Exception.h</code>、<code>&lt;atomic&gt;</code>、<code>&lt;mutex&gt;</code>、<code>&lt;string&gt;</code>、<code>&lt;unordered_set&gt;</code>、<code>&lt;vector&gt;</code></td>
+</tr>
+<tr>
+<td><code>c10/core/QEngine.h</code></td>
+<td>输入外：<code>c10/util/Exception.h</code>、<code>&lt;cstdint&gt;</code>、<code>&lt;string&gt;</code></td>
+</tr>
+<tr>
+<td><code>torch/_library/__init__.py</code></td>
+<td>输入外：<code>torch._library.autograd</code>、<code>torch._library.fake_impl</code>、<code>torch._library.simple_registry</code>、<code>torch._library.utils</code>、<code>torch._library.fake_class_registry</code>、<code>torch._library.triton</code></td>
+</tr>
+<tr>
+<td><code>torchgen/api/__init__.py</code></td>
+<td>无</td>
+</tr>
+<tr>
+<td><code>torchgen/static_runtime/__init__.py</code></td>
+<td>无</td>
+</tr>
+<tr>
+<td><code>torchgen/static_runtime/config.py</code></td>
+<td>输入外：<code>torchgen.model</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/BackendSelectFallbackKernel.cpp</code></td>
+<td>输入外：<code>torch/library.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/MT19937RNGEngine.h</code></td>
+<td>输入外：<code>c10/util/irange.h</code>、<code>&lt;array&gt;</code>、<code>&lt;cmath&gt;</code>、<code>&lt;cstdint&gt;</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/MetaFallbackKernel.cpp</code></td>
+<td>输入外：<code>ATen/core/dispatch/Dispatcher.h</code>、<code>c10/core/impl/PyInterpreter.h</code>、<code>torch/library.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/PhiloxRNGEngine.h</code></td>
+<td>输入外：<code>c10/macros/Macros.h</code>、<code>&lt;array&gt;</code>、<code>&lt;cmath&gt;</code>、<code>&lt;cstdint&gt;</code>，可选 <code>cuda.h</code>、<code>&lt;math.h&gt;</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/PythonFallbackKernel.cpp</code></td>
+<td>输入内：<code>aten/src/ATen/core/PythonFallbackKernel.h</code>；输入外：<code>c10/core/impl/TorchDispatchModeTLS.h</code>、<code>c10/core/impl/PythonDispatcherTLS.h</code>、<code>ATen/record_function.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/PythonFallbackKernel.h</code></td>
+<td>输入外：<code>ATen/core/TorchDispatchUtils.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/VariableFallbackKernel.cpp</code></td>
+<td>输入外：<code>ATen/core/dispatch/Dispatcher.h</code>、<code>ATen/core/VariableHooksInterface.h</code>、<code>torch/library.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/BoxedKernel.h</code></td>
+<td>输入内：<code>aten/src/ATen/core/boxing/OperatorKernel.h</code>；输入外：<code>c10/core/DispatchKeySet.h</code>、<code>c10/util/intrusive_ptr.h</code>；底部包含 <code>BoxedKernel_impl.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/BoxedKernel_impl.h</code></td>
+<td>无直接 include；由 <code>BoxedKernel.h</code> 包含</td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/KernelFunction.cpp</code></td>
+<td>输入内：<code>aten/src/ATen/core/boxing/KernelFunction.h</code>；输入外：<code>ATen/core/dispatch/Dispatcher.h</code>、<code>&lt;sstream&gt;</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/KernelFunction.h</code></td>
+<td>输入内：<code>aten/src/ATen/core/boxing/BoxedKernel.h</code>；输入外：<code>ATen/core/ATen_fwd.h</code>、<code>ATen/core/stack.h</code>、<code>c10/core/DispatchKeySet.h</code>、<code>c10/util/TypeList.h</code>、<code>c10/util/intrusive_ptr.h</code>、<code>&lt;atomic&gt;</code>、<code>&lt;memory&gt;</code>、<code>&lt;type_traits&gt;</code>；底部包含 <code>KernelFunction_impl.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/KernelFunction_impl.h</code></td>
+<td>输入内：<code>aten/src/ATen/core/boxing/impl/WrapFunctionIntoRuntimeFunctor.h</code>；输入外：<code>WrapFunctionIntoFunctor.h</code>、<code>boxing.h</code>、<code>make_boxed_from_unboxed_functor.h</code>、<code>&lt;type_traits&gt;</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/KernelFunction_test.cpp</code></td>
+<td>输入内：<code>aten/src/ATen/core/boxing/KernelFunction.h</code>；输入外：<code>gtest</code>、<code>ATen/ATen.h</code>、<code>ATen/core/boxing/impl/test_helpers.h</code>、<code>ATen/core/op_registration/op_registration.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/OperatorKernel.h</code></td>
+<td>输入外：<code>c10/util/intrusive_ptr.h</code></td>
+</tr>
+<tr>
+<td><code>aten/src/ATen/core/boxing/impl/WrapFunctionIntoRuntimeFunctor.h</code></td>
+<td>输入外：<code>c10/util/TypeTraits.h</code></td>
+</tr>
+</tbody>
+</table>
+<hr />
+<h2>Tier 1 — 扩展作者直接接触的入口：公共 API、配置查询和引擎选择</h2>
+<p>用户或后端扩展通常只 <code>include/import</code> 这些名字；它们定义契约，不负责内部装配。</p>
+<p><code>torch/_library/__init__.py</code>（6 行）是 PyTorch 自定义 op/library 的 Python 包门面，把 autograd、fake impl、registry、triton 相关工具集中导出。设计点：它只做 re-export/聚合，不把实现塞进入口，避免导入顺序和循环依赖变复杂。</p>
+<p><code>c10/core/QEngine.h</code>（52 行）定义 <code>QEngine</code> 枚举和 <code>toString</code>，让用户或后端选择量化算子引擎，例如 <code>FBGEMM</code>、<code>QNNPACK</code>、<code>ONEDNN</code>。设计点：枚举值显式写死并保持与 Python 侧 <code>get_qengine_id()</code> 同步，跨语言 ABI 才稳定。</p>
+<p><code>c10/core/AllocatorConfig.h</code>（约 300 行，输入片段截断）声明 <code>AcceleratorAllocatorConfig</code> 和 <code>ConfigTokenizer</code>，提供 allocator 配置键、环境变量字符串解析接口和一组静态 getter。用户或后端通过它读取 large segment、split size、expandable segments、pinned 策略等。设计点：单例 + 静态 getter + 可注册 device parser hook，让 CUDA/XPU 等后端共享通用配置，又保留后端扩展点。</p>
+<p>列出本层文件：<code>ls torch/_library/__init__.py c10/core/QEngine.h c10/core/AllocatorConfig.h</code></p>
+<hr />
+<p><strong>Tier 2 — 内部运行时装配层：把公共配置和 dispatch key 接到真实执行路径。</strong> 上一层是“名字”，这一层是“接线”：它在首次调用、注册 fallback 或包初始化时让名字生效。</p>
+<p><code>c10/core/AllocatorConfig.cpp</code>（约 344 行）实现 allocator 配置单例；首次 <code>instance()</code> 时读 <code>PYTORCH_CUDA_ALLOC_CONF</code>、<code>PYTORCH_HIP_ALLOC_CONF</code>、<code>PYTORCH_ALLOC_CONF</code>，按 <code>key:value</code> 列表解析并设置 large segment、max split、GC threshold、roundup、expandable、pinned 等。设计点：使用 construct-on-first-use 单例并固定解析顺序，避免静态初始化顺序问题，也保证 <code>large_segment_size_mb</code> 先被读取。</p>
+<p><code>aten/src/ATen/core/BackendSelectFallbackKernel.cpp</code>（5 行）为 <code>BackendSelect</code> dispatch key 注册 fallthrough fallback，让没有专门 <code>BackendSelect</code> kernel 的 op 继续走后续 key。设计点：用一行 fallthrough 表达“继续下一条路由”，而不是写一个空实现。</p>
+<p><code>aten/src/ATen/core/MetaFallbackKernel.cpp</code>（30 行）为 <code>Meta</code> key 注册 boxed fallback；当 Meta/fake tensor 没有 fake impl 或 Meta kernel 时抛出带指引的错误。设计点：错误信息直接引导用户补 fake impl，服务 <code>torch.compile</code>/<code>torch.export</code> 的调试体验。</p>
+<p><code>aten/src/ATen/core/PythonFallbackKernel.cpp</code>（约 190 行）实现 <code>Python</code>、<code>PythonDispatcher</code>、<code>PythonTLSSnapshot</code>、<code>PreDispatch</code> 的 fallback；处理 TorchDispatchMode、Python tensor subclass、TLS 快照和 redispatch。设计点：用线程局部 <code>tls_on_entry</code> 加 guard 保证进入 Python 前 dispatch 状态为空，避免重入时状态污染。</p>
+<p><code>aten/src/ATen/core/PythonFallbackKernel.h</code>（34 行）声明 <code>RestorePythonTLSSnapshot</code> 和 <code>MaybeSetTLSOnEntryGuard</code> 两个 RAII guard。设计点：把 TLS 的保存和恢复封装成 RAII，异常路径也能自动恢复。</p>
+<p><code>aten/src/ATen/core/VariableFallbackKernel.cpp</code>（约 100 行）给 <code>Autograd*</code> 和 <code>ADInplaceOrView</code> 注册 fallback；没有 autograd kernel 的自定义 op 会 fallthrough，或走 <code>VariableHooksInterface</code> 的“未实现”提示。设计点：mobile 构建用 fallthrough 省二进制和开销，非 mobile 才走 autograd fallback。</p>
+<p><code>torchgen/api/__init__.py</code>（0 行）是 <code>torchgen.api</code> 的空包标记，让生成器代码有命名空间。设计点：空文件也是有意的包边界，不在这里做副作用 import。</p>
+<p><code>torchgen/static_runtime/__init__.py</code>（0 行）是 <code>torchgen.static_runtime</code> 的空包标记。设计点：同上，保持包导入轻量。</p>
+<p>列出本层文件：<code>ls c10/core/AllocatorConfig.cpp aten/src/ATen/core/BackendSelectFallbackKernel.cpp aten/src/ATen/core/MetaFallbackKernel.cpp aten/src/ATen/core/PythonFallbackKernel.cpp aten/src/ATen/core/PythonFallbackKernel.h aten/src/ATen/core/VariableFallbackKernel.cpp torchgen/api/__init__.py torchgen/static_runtime/__init__.py</code></p>
+<hr />
+<p><strong>Tier 3 — 无 I/O 的纯核心：dispatch 抽象、RNG 算法和代码生成配置，可被替代 runtime 或 fork 复用。</strong> 上一层的 fallback 依赖这些核心类型；这里不读环境变量、不注册 key、不碰 Python，只提供调用约定和纯逻辑。</p>
+<p><code>aten/src/ATen/core/MT19937RNGEngine.h</code>（约 165 行）实现 Mersenne Twister <code>mt19937_engine</code> 和 POD state，供 PyTorch 随机数状态保存/恢复和 CPU RNG 使用。设计点：自己实现而不是直接用 <code>std::mt19937</code>，因为要匹配既有随机序列和跨平台行为。</p>
+<p><code>aten/src/ATen/core/PhiloxRNGEngine.h</code>（约 220 行）实现 Philox 4x32 counter-based RNG，支持 seed、subsequence、offset 和 host/device 调用约定。设计点：counter-based 随机流可以按线程或 block 并行切分，适合 GPU/多线程；固定轮数保留兼容性。</p>
+<p><code>aten/src/ATen/core/boxing/OperatorKernel.h</code>（30 行）定义 <code>OperatorKernel</code> 基类，所有可被 dispatcher 持有的 kernel functor 都继承它。设计点：继承 <code>intrusive_ptr_target</code>，让 kernel 实例用 c10 的侵入式引用计数管理生命周期。</p>
+<p><code>aten/src/ATen/core/boxing/BoxedKernel.h</code>（约 170 行）声明 <code>BoxedKernel</code>，保存 boxed kernel 函数指针和可选 functor，并提供 <code>makeFromFunction</code>、<code>makeFromFunctor</code>、<code>makeFallthrough</code> 等工厂。设计点：把“函数指针 + functor”打包成值对象，dispatcher 可以复制、比较，并快速判断 fallthrough。</p>
+<p><code>aten/src/ATen/core/boxing/BoxedKernel_impl.h</code>（约 105 行）是 <code>BoxedKernel</code> 的内联实现，真正执行 <code>callBoxed</code> 和模板工厂。设计点：头文件内联减少热路径跳转；<code>isFallthrough</code> 直接比较函数指针。</p>
+<p><code>aten/src/ATen/core/boxing/KernelFunction.h</code>（约 245 行）声明 <code>KernelFunction</code>、<code>KernelToken</code>、<code>SafeKernelFunction</code>，同时支持 boxed 和 unboxed、SymInt 与非 SymInt 调用。设计点：一个对象里保存多个函数指针，优先走 unboxed 快路径，箱式调用只在必要时兜底。</p>
+<p><code>aten/src/ATen/core/boxing/KernelFunction_impl.h</code>（约 300 行，输入片段截断）实现 <code>KernelFunction::call</code> 的核心逻辑；根据参数是否含 SymInt、是否有 sym/unboxed 函数指针，选择直接调用还是走 <code>BoxedKernelWrapper</code>。设计点：用模板和 <code>if constexpr</code> 把 boxing/unboxing 决策编译期展开，保持热路径低开销。</p>
+<p><code>aten/src/ATen/core/boxing/KernelFunction.cpp</code>（55 行）实现 <code>fallthrough_kernel</code>、<code>ambiguous_autogradother_kernel</code> 以及 <code>KernelFunction::dumpState</code> 和相等性调试。设计点：fallthrough 是 dispatcher 特殊短路的标记，如果真的执行到这里，说明注册方式错了，所以直接断言。</p>
+<p><code>aten/src/ATen/core/boxing/impl/WrapFunctionIntoRuntimeFunctor.h</code>（约 55 行）把任意 runtime functor、lambda 或函数指针包装成继承 <code>OperatorKernel</code> 的 functor。设计点：用 traits 推导返回值和参数列表，让 dispatcher 可以统一持有不同类型 callable。</p>
+<p><code>torchgen/static_runtime/config.py</code>（约 280 行，输入片段截断）为 static runtime 代码生成维护“手写 op 名单”和逐 op 测试参数覆盖；<code>is_hand_written</code> 判断某个 native function/view group 是否应特殊处理。设计点：把 op 名单和测试数据放在纯 Python 配置里，生成器不碰运行时状态，容易审查和扩展。</p>
+<p>列出本层文件：<code>ls aten/src/ATen/core/MT19937RNGEngine.h aten/src/ATen/core/PhiloxRNGEngine.h aten/src/ATen/core/boxing/OperatorKernel.h aten/src/ATen/core/boxing/BoxedKernel.h aten/src/ATen/core/boxing/BoxedKernel_impl.h aten/src/ATen/core/boxing/KernelFunction.h aten/src/ATen/core/boxing/KernelFunction_impl.h aten/src/ATen/core/boxing/KernelFunction.cpp aten/src/ATen/core/boxing/impl/WrapFunctionIntoRuntimeFunctor.h torchgen/static_runtime/config.py</code></p>
+<hr />
+<p><strong>Tier 4 — 测试与外部依赖边界：验证 dispatch 行为，并标出库外输入。</strong> 上一层是运行时要复用的核心，这一层不进入主链，而是用测试固定核心行为，并列出真正的外部契约。</p>
+<p><code>aten/src/ATen/core/boxing/KernelFunction_test.cpp</code>（约 320 行，输入片段截断）用 gtest 覆盖 boxed/unboxed、带返回值/无返回值/多返回值、in-place/out-of-place kernel 的调用。设计点：测试直接构造 fake kernel 和 dummy <code>OperatorHandle</code>，不依赖真实算子，能快速定位 boxing 层回归。</p>
+<p>外部依赖边界包括：C++ 标准库（<code>&lt;algorithm&gt;</code>、<code>&lt;array&gt;</code>、<code>&lt;atomic&gt;</code>、<code>&lt;bit&gt;</code>、<code>&lt;cmath&gt;</code>、<code>&lt;cstdint&gt;</code>、<code>&lt;limits&gt;</code>、<code>&lt;memory&gt;</code>、<code>&lt;mutex&gt;</code>、<code>&lt;sstream&gt;</code>、<code>&lt;string&gt;</code>、<code>&lt;type_traits&gt;</code>、<code>&lt;unordered_set&gt;</code>、<code>&lt;vector&gt;</code>）；c10 工具（<code>c10/util/Exception.h</code>、<code>c10/util/env.h</code>、<code>c10/util/irange.h</code>、<code>c10/macros/Macros.h</code>、<code>c10/core/DispatchKeySet.h</code>、<code>c10/util/intrusive_ptr.h</code>、<code>c10/util/TypeList.h</code>、<code>c10/util/TypeTraits.h</code>、<code>c10/core/DeviceType.h</code>）；ATen 内部契约（<code>ATen/core/ATen_fwd.h</code>、<code>ATen/core/stack.h</code>、<code>ATen/core/dispatch/Dispatcher.h</code>、<code>ATen/core/VariableHooksInterface.h</code>、<code>ATen/record_function.h</code>、<code>c10/core/impl/TorchDispatchModeTLS.h</code>、<code>c10/core/impl/PythonDispatcherTLS.h</code>、<code>c10/core/impl/PyInterpreter.h</code>）；注册入口 <code>torch/library.h</code>；代码生成模型 <code>torchgen.model</code>；测试框架 <code>gtest</code>；可选 CUDA 头 <code>cuda.h</code>。设计点：这些不是输入里的实现模块，而是库必须遵守的外部契约。</p>
+<p>列出本层测试文件：<code>ls aten/src/ATen/core/boxing/KernelFunction_test.cpp</code>；列出外部 include 边界：<code>grep -Rh '^#include' c10/core aten/src/ATen/core torch/_library torchgen | sort -u</code></p>
+<hr />
+<h2>引擎点名</h2>
+<p>真正“调用进来就干活”的引擎在 dispatch 调用路径上，最值得先看两个模块：</p>
+<ol>
+<li><code>aten/src/ATen/core/boxing/KernelFunction_impl.h</code>：<code>KernelFunction::call</code> 在这里决定走 SymInt/unboxed 快路径还是退回 boxed 调用，是每次 kernel 调用的热路径。</li>
+<li><code>aten/src/ATen/core/boxing/BoxedKernel_impl.h</code>：<code>BoxedKernel::callBoxed</code> 在这里真正取出 functor 和函数指针并执行，是 fallback 和 boxed kernel 的兜底引擎。</li>
+</ol>
+<p>配置侧也有一个“首次使用即解析”的引擎 <code>c10/core/AllocatorConfig.cpp</code> 的 <code>instance()/parseArgs()</code>，但按“请求/调用进来后执行”的主引擎来看，dispatch 的这两个模块更核心。</p>
+<h2>2. Open each module and find the data structure it bets on</h2>
+<p>下面按“先调用主路径，再配置/核心算法，最后其余叶子模块”的顺序走。这里的“控制流”指一次用户请求在主路径上怎样被分派、转交和推进，不是任意 <code>if/for</code>。</p>
+<h2><strong><code>KernelFunction</code> / <code>BoxedKernel</code>：一次算子调用最后怎么落到具体 kernel</strong></h2>
+<p>你在 Python 里调用 <code>torch.add</code> 或自定义算子时，dispatcher 先选出一个 kernel，最后会进到这套 boxing 结构把它叫起来。<code>unboxed</code> 表示参数已经按 C++ 类型拆好；<code>boxed</code> 表示参数装在 <code>Stack</code>/<code>IValue</code> 里，需要时再自动装箱/拆箱。它押注的数据结构是 <code>BoxedKernel</code> 里的 <code>intrusive_ptr&lt;OperatorKernel&gt; functor_</code> 加一个函数指针，以及 <code>KernelFunction</code> 里保存的 unboxed 函数指针。可以把它想成电话总机：不管内线还是外线打进来，最后都接到同一个分机。</p>
+<pre><code class="language-cpp">// File: aten/src/ATen/core/boxing/BoxedKernel_impl.h:35-58
+inline void BoxedKernel::callBoxed(
+    const OperatorHandle&amp; opHandle,
+    DispatchKeySet dispatchKeySet,
+    Stack* stack) const {
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+      boxed_kernel_func_ != nullptr,
+      &quot;Tried to call BoxedKernel::callBoxed() on an uninitialized BoxedKernel.&quot;);
+  (*boxed_kernel_func_)(functor_.get(), opHandle, dispatchKeySet, stack);
+}
+
+template &lt;BoxedKernel::BoxedKernelFunction* func&gt;
+inline BoxedKernel BoxedKernel::makeFromFunction() {
+  return BoxedKernel(
+      nullptr, // no functor_ object
+      &amp;make_boxed_function&lt;func&gt;);
+}
+
+inline BoxedKernel BoxedKernel::makeFallthrough() {
+  return BoxedKernel(
+      nullptr, // no functor_ object
+      &amp;fallthrough_kernel);
+}
+</code></pre>
+<p>一句话：<code>callBoxed()</code> 就是取保存的函数指针并带上 <code>functor_</code> 调下去；<code>makeFallthrough()</code> 把“继续下一个 key”也编码成特殊函数指针。重点看 <code>KernelFunction_impl.h</code>、<code>BoxedKernel_impl.h</code>，辅助看 <code>OperatorKernel.h</code>。</p>
+<h2><strong><code>PythonFallbackKernel.cpp</code>：把算子调用交给 Python 世界</strong></h2>
+<p>上一张卡只解决“kernel 已经选出来后怎么调用”，这张卡解决“调用目标落在 Python 对象上时怎么转交”。当你使用 <code>__torch_dispatch__</code>、<code>TorchDispatchMode</code> 或带 Python 对象的 tensor 子类时，C++ dispatcher 会走到这个 fallback。它先看 TLS（线程本地存储，保存当前线程的 dispatch 状态）里有没有 mode；有就交给 mode 的 <code>PyInterpreter</code>，没有就找参数里第一个带 Python 对象的 Tensor 解释器。它押注的数据结构是 <code>thread_local std::optional&lt;LocalDispatchKeySet&gt;</code> 和 <code>PyInterpreter*</code>。这段代码还会把 Python key 从 keyset 里去掉后 redispatch，避免绕回自己。</p>
+<pre><code class="language-cpp">// File: aten/src/ATen/core/PythonFallbackKernel.cpp:38-78
+void pythonFallback(const c10::OperatorHandle&amp; op, c10::DispatchKeySet dispatch_keys, torch::jit::Stack* stack) {
+  at::impl::MaybeSetTLSOnEntryGuard tls_guard;
+  c10::impl::ExcludeDispatchKeyGuard exclude_guard(after_Python_keyset);
+
+  const auto&amp; schema = op.schema();
+  const auto num_arguments = schema.arguments().size();
+
+  const auto mode_stack_len = c10::impl::TorchDispatchModeTLS::stack_len();
+  if (mode_stack_len &gt; 0) {
+    RECORD_FUNCTION(&quot;PythonDispatchMode&quot;, torch::jit::last(*stack, num_arguments));
+    const auto&amp; cur_torch_dispatch_mode_state = c10::impl::TorchDispatchModeTLS::get_stack_at(mode_stack_len - 1);
+    cur_torch_dispatch_mode_state-&gt;pyinterpreter()-&gt;dispatch(op, stack);
+    return;
+  }
+
+  RECORD_FUNCTION(&quot;PythonSubclass&quot;, torch::jit::last(*stack, num_arguments));
+
+  bool tensors_with_python_key_present = false;
+  c10::impl::PyInterpreter* interpreter = nullptr;
+  for (const auto&amp; ivalue : torch::jit::last(*stack, num_arguments)) {
+    if (ivalue.isTensor()) {
+      auto* t = ivalue.unsafeToTensorImpl();
+      if (t-&gt;key_set().has(c10::DispatchKey::Python)) {
+        tensors_with_python_key_present = true;
+      }
+      if (!interpreter &amp;&amp; t-&gt;pyobj_slot()-&gt;load_pyobj()) {
+        interpreter = c10::impl::getGlobalPyInterpreter();
+      }
+    }
+</code></pre>
+<p>一句话：先 mode 后 subclass，最后按 interpreter 走 Python dispatch 或去掉 Python key 后 redispatch。重点看 <code>PythonFallbackKernel.cpp</code>、<code>PythonFallbackKernel.h</code>。</p>
+<h2><strong><code>VariableFallbackKernel.cpp</code>：autograd 没实现时怎么继续</strong></h2>
+<p>上一张卡处理 Python 侧的转交，这张卡处理 autograd 侧的兜底。当自定义算子没有注册 autograd kernel、但 tensor 又带 Autograd key 时，dispatcher 会进这个 fallback。它的策略不是做自动微分，而是要么走 <code>VariableHooks</code> 的“未实现”提示，要么在没编译 autograd 的构建里直接 fallthrough 到后面的 key。它押注的数据结构是 <code>DispatchKey</code> 到 fallback 的注册表，以及 <code>VariableHooksInterface</code> 这个间接层。移动端为了省体积和性能，直接把 fallback 设成 fallthrough。</p>
+<pre><code class="language-cpp">// File: aten/src/ATen/core/VariableFallbackKernel.cpp:36-60
+void autograd_fallback(
+    const c10::OperatorHandle&amp; op,
+    c10::DispatchKeySet dispatch_keys,
+    torch::jit::Stack* stack) {
+  if (!at::impl::HasVariableHooks()) {
+    op.redispatchBoxed(dispatch_keys &amp; c10::after_autograd_keyset, stack);
+    return;
+  }
+  at::impl::GetVariableHooks()-&gt;basic_autograd_not_implemented_fallback(
+      op, dispatch_keys, stack);
+}
+
+#define AUTOGRAD_FALLBACK torch::CppFunction::makeFromBoxedFunction&lt;&amp;autograd_fallback&gt;()
+#endif
+
+TORCH_LIBRARY_IMPL(_, AutogradOther, m) {
+  m.fallback(AUTOGRAD_FALLBACK);
+}
+
+TORCH_LIBRARY_IMPL(_, AutogradCPU, m) {
+  m.fallback(AUTOGRAD_FALLBACK);
+}
+
+TORCH_LIBRARY_IMPL(_, AutogradXPU, m) {
+  m.fallback(AUTOGRAD_FALLBACK);
+}
+</code></pre>
+<p>一句话：没有 autograd hooks 就 redispatch 到 <code>after_autograd_keyset</code>；有 hooks 就交给它报告未实现；多个 Autograd key 共用同一个 fallback。重点看 <code>VariableFallbackKernel.cpp</code> 和它引用的 <code>VariableHooksInterface.h</code>。</p>
+<h2><strong><code>AcceleratorAllocatorConfig</code>：启动时把环境变量变成 allocator 设置</strong></h2>
+<p>上一张卡是算子调用时的兜底，这张卡换成启动时的配置解析：用户设的环境变量怎么变成 allocator 的数值开关。你在启动 PyTorch 前设置 <code>PYTORCH_ALLOC_CONF</code> 这类环境变量时，最后会进到这个单例。它用 <code>ConfigTokenizer</code> 把 <code>key:value,key:[...]</code> 拆成字符串 token，再按 key 调用不同解析函数，填到 <code>large_segment_size_</code>、<code>max_split_size_</code>、<code>roundup_power2_divisions_</code> 等字段。它押注的数据结构是 <code>std::vector&lt;std::string&gt; config_</code>（token 列表）和一组配置字段；<code>roundup_power2_divisions_</code> 用 16 个桶对应 1MB 到 64GB 的 size 区间。可以把它想成“行李打包规则表”：先读规则，后面 allocator 每次分配都来查表。</p>
+<pre><code class="language-cpp">// File: c10/core/AllocatorConfig.cpp:260-300
+  ConfigTokenizer tokenizer(env);
+
+  for (size_t i = 0; i &lt; tokenizer.size(); ++i) {
+    const auto&amp; key = tokenizer[i];
+    if (key == &quot;large_segment_size_mb&quot;) {
+      i = parseLargeSegmentSize(tokenizer, i);
+    }
+  }
+  max_non_split_rounding_size_ = large_segment_size_.load();
+
+  bool max_round_threshold_set{false}, max_cached_size_set{false};
+  for (size_t i = 0; i &lt; tokenizer.size(); i++) {
+    const auto&amp; key = tokenizer[i];
+    if (key == &quot;large_segment_size_mb&quot;) {
+      i = tokenizer.skipKey(i); // handled previously
+    } else if (key == &quot;max_split_size_mb&quot;) {
+      i = parseMaxSplitSize(tokenizer, i);
+    } else if (key == &quot;max_non_split_rounding_mb&quot;) {
+      i = parseMaxNonSplitRoundingSize(tokenizer, i);
+    } else if (key == &quot;garbage_collection_threshold&quot;) {
+      i = parseGarbageCollectionThreshold(tokenizer, i);
+    } else if (key == &quot;roundup_power2_divisions&quot;) {
+      i = parseRoundUpPower2Divisions(tokenizer, i);
+    } else if (key == &quot;expandable_segments&quot;) {
+      i = parseExpandableSegments(tokenizer, i);
+    } else if (key == &quot;pinned_use_background_threads&quot;) {
+      i = parsePinnedUseBackgroundThreads(tokenizer, i);
+    } else if (key == &quot;pinned_max_round_threshold_mb&quot;) {
+      i = parsePinnedMaxRoundThreshold(tokenizer, i);
+      max_round_threshold_set = true;
+    } else if (key == &quot;pinned_max_cached_size_mb&quot;) {
+      i = parsePinnedMaxCachedSize(tokenizer, i);
+      max_cached_size_set = true;
+    } else {
+      if (getConfigParserHook()) { /* ... */ }
+      i = tokenizer.skipKey(i);
+    }
+    if (i + 1 &lt; tokenizer.size()) {
+      tokenizer.checkToken(++i, &quot;,&quot;);
+    }
+  }
+</code></pre>
+<p>一句话：先单独读 <code>large_segment_size_mb</code>，再从左到右扫 token，用 key 分派到具体解析函数；未识别 key 留给设备 hook 校验。重点看 <code>AllocatorConfig.cpp</code>、<code>AllocatorConfig.h</code>。</p>
+<h2><strong><code>MT19937RNGEngine</code> / <code>PhiloxRNGEngine</code>：随机数发生器的状态机</strong></h2>
+<p>上一张卡把配置读进字段，这张卡进入无 I/O 的计算核心：随机数怎么在固定大小状态上滚动。<code>torch.rand</code> 这类操作最终要一个确定性、可保存/恢复的随机数状态。MT19937 押注在 <code>std::array&lt;uint32_t, 624&gt;</code> 的 624 个状态字上，每次取数先 twist 整块状态，再做 tempering；Philox 押注在 <code>UINT4 counter_</code>、<code>UINT4 output_</code>、<code>UINT2 key_</code> 上，用计数器分组生成 4 个 32 位数。它们都是“无 I/O 核心”：不决定请求怎么路由，只负责把种子/偏移变成随机位流。注意 MT19937 为了性能和分布兼容性没有直接用 <code>std::mt19937</code>。</p>
+<pre><code class="language-cpp">// File: aten/src/ATen/core/MT19937RNGEngine.h:126-150
+  inline uint32_t operator()() {
+    if (--(data_.left_) == 0) {
+        next_state();
+    }
+    uint32_t y = *(data_.state_.data() + data_.next_++);
+    y ^= (y &gt;&gt; 11);
+    y ^= (y &lt;&lt; 7) &amp; 0x9d2c5680;
+    y ^= (y &lt;&lt; 15) &amp; 0xefc60000;
+    y ^= (y &gt;&gt; 18);
+
+    return y;
+  }
+
+private:
+  mt19937_data_pod data_;
+
+  inline void init_with_uint32(uint64_t seed) {
+    data_.seed_ = seed;
+    data_.seeded_ = true;
+    data_.state_[0] = seed &amp; 0xffffffff;
+    for (const auto j : c10::irange(1, MERSENNE_STATE_N)) {
+      data_.state_[j] = (1812433253 * (data_.state_[j-1] ^ (data_.state_[j-1] &gt;&gt; 30)) + j);
+    }
+    data_.left_ = 1;
+    data_.next_ = 0;
+  }
+</code></pre>
+<p>一句话：<code>operator()</code> 从 state 数组取一个字并 temper；<code>next_state()</code> 每次刷新 624 个状态字；Philox 的 <code>single_round</code> 用 counter/key 做同类固定状态变换。重点看 <code>MT19937RNGEngine.h</code>、<code>PhiloxRNGEngine.h</code>。</p>
+<h2><strong>其余模块：数据、配置、导入和叶子注册</strong></h2>
+<p>这些模块在本次“请求/调用路由”的意义上都不掌握控制流：要么是纯数据/枚举/导入/测试，要么只是 dispatcher 的叶子注册，不会决定一次算子调用怎样在多个阶段之间转交。</p>
+<ul>
+<li><code>c10/core/QEngine.h</code>：量化引擎的 <code>enum class QEngine</code> 和 <code>toString()</code>，纯数据与字符串转换。</li>
+<li><code>torch/_library/__init__.py</code>：自定义库辅助函数的导入面，本身不驱动调用。</li>
+<li><code>torchgen/api/__init__.py</code>、<code>torchgen/static_runtime/__init__.py</code>：空包标记文件。</li>
+<li><code>torchgen/static_runtime/config.py</code>：代码生成配置，押注在 <code>frozenset</code> 的 hand-written op 名单和测试参数覆盖表上；它只影响生成结果，不跑运行时请求。</li>
+<li><code>aten/src/ATen/core/BackendSelectFallbackKernel.cpp</code>：一行 <code>makeFallthrough()</code> 注册，让 BackendSelect key 继续走下一个 key。</li>
+<li><code>aten/src/ATen/core/MetaFallbackKernel.cpp</code>：Meta tensor 没有 fake impl/Meta kernel 时直接报错的叶子 fallback，不做路由。</li>
+<li><code>aten/src/ATen/core/PythonFallbackKernel.h</code>：Python TLS 恢复/守卫的声明，支撑 Python fallback 那张卡。</li>
+<li><code>aten/src/ATen/core/boxing/OperatorKernel.h</code>：kernel functor 的基类，只是可被 <code>intrusive_ptr</code> 管理的数据外壳。</li>
+<li><code>aten/src/ATen/core/boxing/impl/WrapFunctionIntoRuntimeFunctor.h</code>：把 lambda/函数指针包成 <code>OperatorKernel</code> 的适配器，属于 boxing 支撑件。</li>
+<li><code>aten/src/ATen/core/boxing/KernelFunction_test.cpp</code>：测试用的假 kernel 和断言，不是生产控制流。</li>
+</ul>
+<h2>3. Trace one real request through the modules</h2>
+<p>下面按给定文件内容计行号。我选择追踪<strong>一次带 <code>DispatchKey::Python</code> 的自定义算子调用</strong>：例如对 Tensor 子类或激活的 <code>TorchDispatchMode</code> 调用 <code>torch.ops.my::op(x)</code>。这是 PyTorch 库最核心的服务——<strong>dispatcher 把算子分派到正确 kernel</strong>；而 <code>PythonFallbackKernel</code> 是 C++ dispatcher 回到 Python <code>__torch_dispatch__</code> 的桥。最终返回的是写回 <code>torch::jit::Stack</code> 的 <code>IValue</code>（Tensor、标量等），不是逐字节拷贝 Tensor 存储。</p>
+<hr />
+<h2>1. 请求追踪</h2>
+<p><strong>1. 导入先把注册表和桥装好</strong><br />
+导入 <code>torch._library</code> 时，Python 入口先把 autograd、fake impl、simple registry、Triton 辅助等模块挂进进程。它不处理这次请求，但后续自定义算子要能找到注册规则和 Python 桥。</p>
+<pre><code class="language-python">import torch._library.autograd
+import torch._library.fake_impl
+import torch._library.simple_registry
+import torch._library.utils
+from torch._library.fake_class_registry import register_fake_class
+from torch._library.triton import capture_triton, triton_op, wrap_triton
+</code></pre>
+<p><code>torch/_library/__init__.py</code> L1-L6 · Tier: Python import/entry<br />
+说明：导入阶段完成“库能力装载”，真正的请求从下一步进入 C++ dispatcher。</p>
+<p><strong>2. 请求进入 dispatcher 的 boxed 入口</strong><br />
+导入完成后，Python 侧发起一次算子调用，跨进 C++ dispatcher 的 boxed 边界。boxed 表示参数已经打包成 <code>Stack</code>（<code>IValue</code> 的向量），<code>KernelFunction</code> 不需要知道具体 C++ 参数类型。</p>
+<pre><code class="language-cpp">inline void KernelFunction::callBoxed(
+    const OperatorHandle&amp; opHandle,
+    DispatchKeySet dispatchKeySet,
+    Stack* stack) const {
+  boxed_kernel_func_.callBoxed(opHandle, dispatchKeySet, stack);
+}
+</code></pre>
+<p><code>aten/src/ATen/core/boxing/KernelFunction_impl.h</code> L92-L96 · Tier: C++ dispatcher/boxing<br />
+说明：<code>KernelFunction</code> 把调用原样交给内部持有的 <code>BoxedKernel</code>。</p>
+<p><strong>3. <code>BoxedKernel</code> 调用注册好的函数指针</strong><br />
+这个入口不运行业务逻辑，它把调用交给真正持有函数指针的 <code>BoxedKernel</code>；函数指针可能指向普通 kernel，也可能指向 backend fallback。</p>
+<pre><code class="language-cpp">inline void BoxedKernel::callBoxed(
+    const OperatorHandle&amp; opHandle,
+    DispatchKeySet dispatchKeySet,
+    Stack* stack) const {
+  TORCH_INTERNAL_ASSERT_DEBUG_ONLY(
+      boxed_kernel_func_ != nullptr,
+      &quot;Tried to call BoxedKernel::callBoxed() on an uninitialized BoxedKernel.&quot;);
+  (*boxed_kernel_func_)(functor_.get(), opHandle, dispatchKeySet, stack);
+}
+</code></pre>
+<p><code>aten/src/ATen/core/boxing/BoxedKernel_impl.h</code> L41-L48 · Tier: kernel storage/boxing<br />
+说明：<code>boxed_kernel_func_</code> 是注册阶段存下的函数指针；这里通过它进入具体 fallback 或 kernel。</p>
+<p><strong>4. Python fallback 接住请求</strong><br />
+对带 <code>Python</code> key 的 Tensor，dispatch 表选中的不是普通 CPU kernel，而是 Python fallback。它先设置线程级 dispatch 状态 guard，然后优先检查是否有 <code>TorchDispatchMode</code>。</p>
+<pre><code class="language-cpp">void pythonFallback(const c10::OperatorHandle&amp; op, c10::DispatchKeySet dispatch_keys, torch::jit::Stack* stack) {
+  at::impl::MaybeSetTLSOnEntryGuard tls_guard;
+  c10::impl::ExcludeDispatchKeyGuard exclude_guard(after_Python_keyset);
+
+  const auto&amp; schema = op.schema();
+  const auto num_arguments = schema.arguments().size();
+
+  const auto mode_stack_len = c10::impl::TorchDispatchModeTLS::stack_len();
+  if (mode_stack_len &gt; 0) {
+    RECORD_FUNCTION(&quot;PythonDispatchMode&quot;, torch::jit::last(*stack, num_arguments));
+    const auto&amp; cur_torch_dispatch_mode_state = c10::impl::TorchDispatchModeTLS::get_stack_at(mode_stack_len - 1);
+    cur_torch_dispatch_mode_state-&gt;pyinterpreter()-&gt;dispatch(op, stack);
+    return;
+  }
+</code></pre>
+<p><code>aten/src/ATen/core/PythonFallbackKernel.cpp</code> L52-L68 · Tier: C++↔Python bridge<br />
+说明：如果存在 dispatch mode，mode 的 <code>PyInterpreter</code> 直接接管；否则继续扫描 Tensor 参数。</p>
+<p><strong>5. 扫描 <code>Stack</code> 找到 Python 解释器</strong><br />
+没有 mode 时，fallback 在参数 <code>Stack</code> 里找第一个带 Python 对象或 <code>Python</code> key 的 Tensor。<code>PyInterpreter</code> 是 C++ 侧调用 Python 的把手。</p>
+<pre><code class="language-cpp">for (const auto&amp; ivalue : torch::jit::last(*stack, num_arguments)) {
+  if (ivalue.isTensor()) {
+    auto* t = ivalue.unsafeToTensorImpl();
+    if (t-&gt;key_set().has(c10::DispatchKey::Python)) {
+      tensors_with_python_key_present = true;
+    }
+    if (!interpreter &amp;&amp; t-&gt;pyobj_slot()-&gt;load_pyobj()) {
+      interpreter = c10::impl::getGlobalPyInterpreter();
+    }
+</code></pre>
+<p><code>aten/src/ATen/core/PythonFallbackKernel.cpp</code> L81-L90 · Tier: Python interpreter bridge<br />
+说明：找到 <code>interpreter</code> 后，C++ 就能调用 Python 的 <code>__torch_dispatch__</code> 或 dispatch mode 实现。</p>
+<p><strong>6. 用户 Python 代码接管，或移除 Python key 继续下沉</strong><br />
+如果 Tensor 真有 <code>Python</code> key，就调用 <code>(*interpreter)-&gt;dispatch(op, stack)</code> 进入用户 Python 代码。如果只有 <code>pyobj</code> 而没有 <code>Python</code> key，或者用户显式 <code>redispatch</code>，就移除 <code>Python</code> key 后继续走 C++ 下游，避免无限回到同一个 fallback。</p>
+<pre><code class="language-cpp">c10::DispatchKeySet keyset = dispatch_keys.remove(c10::DispatchKey::Python);
+c10::impl::LocalDispatchKeySet local_keyset = c10::impl::tls_local_dispatch_key_set();
+c10::impl::ForceDispatchKeyGuard no_python_guard(
+  local_keyset.included_.remove(c10::DispatchKey::Python),
+  local_keyset.excluded_
+);
+op.redispatchBoxed(keyset, stack);
+</code></pre>
+<p><code>aten/src/ATen/core/PythonFallbackKernel.cpp</code> L118-L127 · Tier: redispatch guard<br />
+说明：<code>redispatchBoxed</code> 把同一个 <code>Stack</code> 交给下一个 dispatch key，常见下一步是 Autograd fallback 或后端 kernel。</p>
+<p><strong>7. Autograd fallback 继续下沉</strong><br />
+如果 Python 侧选择继续 redispatch，或者请求一开始就没有 Python key，下一棒可能是 Autograd fallback。自定义算子通常没有专门 Autograd kernel，这个 fallback 负责安全地跳过 Autograd key 或走 VariableHooks 的“未实现 autograd”路径。</p>
+<pre><code class="language-cpp">void autograd_fallback(
+    const c10::OperatorHandle&amp; op,
+    c10::DispatchKeySet dispatch_keys,
+    torch::jit::Stack* stack) {
+  if (!at::impl::HasVariableHooks()) {
+    op.redispatchBoxed(dispatch_keys &amp; c10::after_autograd_keyset, stack);
+    return;
+  }
+  at::impl::GetVariableHooks()-&gt;basic_autograd_not_implemented_fallback(op, dispatch_keys, stack);
+}
+</code></pre>
+<p><code>aten/src/ATen/core/VariableFallbackKernel.cpp</code> L44-L56 · Tier: Autograd fallback<br />
+说明：没有 VariableHooks 时直接 mask 掉 Autograd key 继续下沉；有 hooks 时交给 autograd 的通用未实现处理。</p>
+<p><strong>8. 后端 kernel 写回结果，最终以 <code>IValue</code> 返回</strong><br />
+请求最终落到注册的后端 kernel（例如 CPU 实现），它把输出写回 <code>Stack</code>。如果调用方是 unboxed C++ 路径，<code>BoxedKernelWrapper</code> 再把 <code>Stack</code> 里的输出解包成 <code>Return</code>；如果是 Python 调用方，binding 再把 <code>IValue</code> 转成 Python 对象。</p>
+<pre><code class="language-cpp">return impl::BoxedKernelWrapper&lt;Return(Args...)&gt;::call(
+    boxed_kernel_func_,
+    opHandle,
+    dispatchKeySet,
+    std::forward&lt;Args&gt;(args)...);
+</code></pre>
+<p><code>aten/src/ATen/core/boxing/KernelFunction_impl.h</code> L185-L189 · Tier: C++ boxing return<br />
+说明：返回时 <code>Stack</code> 已被输出 <code>IValue</code> 替换；Tensor 的数据字节仍在存储/分配器里，Python 拿到的是包装对象或标量值。</p>
+<hr />
+<h2>2. 变体请求</h2>
+<p><strong>变体 A：<code>TorchDispatchMode</code> 处于激活状态</strong><br />
+第 4 步改走 <code>TorchDispatchModeTLS::stack_len()</code> 分支，直接调用 mode 的 <code>pyinterpreter()-&gt;dispatch(op, stack)</code>；第 5、6 步的 Tensor 扫描和 redispatch 不再发生。原因是 mode 是线程级拦截，优先于逐个 Tensor 找 Python 子类。</p>
+<p><strong>变体 B：Tensor 只有 <code>pyobj</code>，没有 <code>Python</code> key，或用户显式 redispatch</strong><br />
+第 6 步走 <code>dispatch_keys.remove(c10::DispatchKey::Python)</code> + <code>op.redispatchBoxed</code>；第 7 步 Autograd fallback 和第 8 步返回照常。原因是移除 Python key 后，dispatcher 不会再次回到同一个 Python fallback。</p>
+<p><strong>变体 C：普通 CPU Tensor 上的 custom op，没有 Python key</strong><br />
+第 4、5、6 步不亮；第 3 步之后直接进入第 7 步 <code>autograd_fallback</code>，再下沉到 CPU kernel，最后第 8 步返回。原因是普通 Tensor 没有 Python 拦截，dispatcher 按 Autograd/CPU key 继续走。</p>
+<p><strong>变体 D：Meta tensor 且没有 fake impl / Meta kernel</strong><br />
+不会产生普通返回值，而是由 <code>metaFallback</code> 接管并抛 <code>TORCH_CHECK_NOT_IMPLEMENTED</code>。对应代码在 <code>aten/src/ATen/core/MetaFallbackKernel.cpp</code> L7-L20。原因是 <code>Meta</code> key 命中但没有实现，fallback 明确报错而不是继续计算。</p>
+<p><strong>变体 E：BackendSelect-only 或 factory op</strong><br />
+第 3 步之后可能先命中 <code>BackendSelectFallbackKernel.cpp</code> L3-L5 的 fallthrough，dispatcher 直接跳过这个 key，后续步骤不变。原因是 <code>BackendSelect</code> 只是“选择后端/继续跳转”的标记，本身没有业务逻辑。</p>
+<p><strong>变体 F：首次内存分配触发 <code>PYTORCH_ALLOC_CONF</code> 解析</strong><br />
+如果请求换成“首次分配器初始化”，则从 <code>AcceleratorAllocatorConfig::instance()</code>（<code>c10/core/AllocatorConfig.cpp</code> L44-L64）进入 <code>parseArgs</code>（同文件 L266）和 <code>ConfigTokenizer</code>；第 4-7 步完全不亮。原因是这是配置解析路径，不是算子 dispatch 路径。</p>
+
+</body>
+</html>

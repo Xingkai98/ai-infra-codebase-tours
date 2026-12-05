@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>异步队列、后台任务与事件 — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>异步队列、后台任务与事件 — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch11-queues-jobs-events</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：20 个（torch/csrc/profiler/kineto/libkineto/src/RocmStreamQueue.h, torch/_streambase.py, .github/ISSUE_TEMPLATE/disable-ci-jobs.md, .github/scripts/get_workflow_job_id.py, .github/workflows/job-filter.yml, .github/workflows/scheduled-rocm-mi200.yml, .github/workflows/scheduled-rocm-mi300.yml, c10/core/Event.h…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the async architecture</h2>
+<h2>1. 架构选择</h2>
+<p><strong>把异步下沉到 stream/event，而不是应用层队列。</strong> 这套代码没有 Redis/Celery 式的中心队列；host 只把 kernel、copy、free、event record 排进设备 stream，真正执行由 GPU 驱动和硬件队列决定。<code>c10::Stream</code> 把 CUDA/HIP/SYCL 统一成后端无关的值对象，当前 stream 按线程本地保存、每设备每优先级一个池子；只有 CI 的 ROCm 回归用 GitHub Actions cron 做真正的时间触发。</p>
+<h2>2. 五条异步 lane</h2>
+<p><strong>后台作业 — GPU stream 池，不是 Redis worker。</strong> 这里的“后台”指 host 调用返回后，GPU 仍在自己的队列里继续跑；用户看到的是算子/拷贝已经提交，但结果要等 stream 排到。stream 可以理解成 GPU 的一条传送带：同一条带上的任务按顺序执行，不同带可以并行。触发点是一次 kernel launch、memcpy 或 memset 被 enqueue 到当前 stream，真正干活的是设备驱动和硬件队列。代码用 <code>c10::Stream</code> 做后端无关的值对象，CUDA 侧 <code>CUDAStream::getStreamFromPool()</code> 从每个设备、每个优先级各 32 条 stream 的池子里轮询取一条，XPU 侧用 <code>XPUStream::getStreamFromPool()</code> 管 SYCL queue，当前 stream 按线程本地保存。教科书做法是每次操作后 <code>cudaDeviceSynchronize()</code>，或者起一个中心 CPU worker 队列；前者会把并行度压成串行，后者要多一套进程、部署和日志，而 stream 池把“创建/销毁原生句柄”的成本摊掉。ROCm/HIP 的 stream 还做了懒初始化，native stream 故意不销毁，避免 CUDA runtime 先退出导致析构崩溃。对应文件：<code>c10/core/Stream.h</code>、<code>c10/core/Stream.cpp</code>、<code>c10/cuda/CUDAStream.h</code>、<code>c10/cuda/CUDAStream.cpp</code>、<code>c10/xpu/XPUStream.h</code>、<code>c10/xpu/XPUStream.cpp</code>。</p>
+<p><strong>定时任务 — GitHub Actions cron。</strong> 从设备队列切到仓库基础设施，触发者从一次 kernel launch 变成时钟：ROCm MI200/MI300 的回归任务每 3 小时自动跑一次。这里用 GitHub Actions 原生的 <code>on.schedule.cron</code>（cron 就是定时器，如 <code>0 0,3,6,9,12,15,18,21 * * *</code>）和 <code>workflow_dispatch</code> 手动入口，然后通过 <code>uses: ./.github/workflows/...</code> 扇出到可复用的 ROCm 测试 workflow，并 <code>secrets: inherit</code> 传凭据。教科书替代是外部 Jenkins/cron 服务或自建调度器；这里没有采用，因为 GitHub 已经提供触发器、权限（<code>id-token</code>、<code>actions</code>）和运行记录，不需要再养一套调度基础设施。CI 里另有 <code>job-filter.yml</code> 做 <code>workflow_call</code> 的作业名过滤，<code>get_workflow_job_id.py</code> 做带退避的 GitHub API 查询，但它们是控制面辅助，不是 cron 本身。对应文件：<code>.github/workflows/scheduled-rocm-mi200.yml</code>、<code>.github/workflows/scheduled-rocm-mi300.yml</code>、<code>.github/workflows/job-filter.yml</code>、<code>.github/scripts/get_workflow_job_id.py</code>。</p>
+<p><strong>出站 webhook — 空；替代为 GPU 异步内存回收。</strong> 这个代码库里没有向第三方 URL 发 HTTP 通知的 webhook，所以按说明把最重且不属于其他 lane 的异步子系统放进来：<code>CUDAMallocAsyncAllocator</code>。它管的是“释放”这件事：<code>freeAsync()</code> 不一定要在 host 上同步等 <code>cudaFree</code>，而是把 <code>cudaFreeAsync</code> 排进创建该指针的 stream；如果这块内存被多个 stream 用过，就用 <code>sync_raw()</code> 建临时 event，把创建 stream 和所有 recorded stream 都汇到一个 dummy unifying free stream，再在那个 stream 上异步释放。教科书替代是直接同步 <code>cudaFree</code> 或只用默认 caching allocator；前者会阻塞 host 并打断流水线，后者在 graph capture 下很难安全处理跨 stream 释放。这里还专门处理 CUDA graph capture：未捕获的指针在 capture 期间不立即释放，记到 <code>ungraphed_ptrs_defer_free_until_no_capture</code>，等 capture 结束再处理；capture 中的 free stream 也要在结束前重新 join，避免悬空节点。代价是 <code>general_mutex</code>、<code>ptr_info</code> 和一堆 capture 状态要一起维护。对应文件：<code>c10/cuda/CUDAMallocAsyncAllocator.cpp</code>。</p>
+<p><strong>实时连接 — 空；替代为异步 trace 的 stream 对齐。</strong> 这里没有 WebSocket/SSE 这类长连接，只有 profiler 采完数据后做一次“事后对账”：把 async 行和 runtime 的 kernel/copy/memset 行按 correlation id 对上，补回逻辑 stream。<code>RocmStreamQueue.h</code> 里的 <code>backfillAsyncStreams()</code> 先建 <code>streamByCorrelation</code>，再对没有 correlation 的行用 HSA queue 做 fallback；queue 有歧义就跳过，最后把原始 HIP stream 指针重映射成每设备的小整数索引，避免 UI 把 64 位地址当成 tid 显示错。<code>classifyRuntimeInternalDispatches()</code> 还会把实现 HIP memset/memcpy 的 GPU dispatch 标成内部调用，并处理一次 copy/fill 被拆成多行的情况。教科书替代是在采集时就带上 stream id，或者把 trace 实时推给前端；这里没这么做，因为 runtime 记录有时缺 stream/queue，且 split/ambiguous 情况需要批量消歧，事后处理更稳。对应文件：<code>torch/csrc/profiler/kineto/libkineto/src/RocmStreamQueue.h</code>。</p>
+<p><strong>副作用级联 — 进程内 Event/stream 依赖。</strong> 最后从观测后处理切到依赖传播：一个 <code>record()</code> 把 event 放进 stream 的工作队列，别的 stream 调 <code>block()</code>/<code>wait()</code> 时就会停下来等这个 event，像是在 GPU 队列之间传递信号灯。<code>c10::Event</code> 是后端无关的可移动、不可拷贝、非线程安全事件；它按 CUDA/HIP 的语义做版本化：event 被重新 record 会产生新版本，早先的 wait 只等它调用时看到的那个旧版本，<code>query()</code> 只看最新版本。CUDA 侧 <code>CUDAEvent::record()</code> 走 <code>cudaEventRecordWithFlags</code>，<code>block()</code> 走 <code>cudaStreamWaitEvent</code>，还支持 <code>cudaEventExternal</code> 给 graph capture 用；XPU 侧 <code>XPUEvent</code> 用 SYCL event、<code>ext_oneapi_submit_barrier</code> 或 <code>enqueue_wait_event</code> 实现同样的等待。教科书替代是 host 端 <code>synchronize()</code> 或轮询，或者应用层 pub/sub 事件总线；host 阻塞会把 CPU 也拖住，pub/sub 又表达不了设备侧的顺序依赖，所以这里直接用 event 让设备自己排队。对应文件：<code>c10/core/Event.h</code>、<code>c10/core/Stream.h</code>、<code>c10/cuda/CUDAEvent.h</code>、<code>c10/xpu/XPUEvent.h</code>。</p>
+<h2>3. Mermaid 架构图</h2>
+<p>没有数据库和第三方 webhook/长连接；外部依赖换成 GPU runtime、CUDA memory pool、GitHub Actions 和 profiler 数据。</p>
+<pre class="mermaid">flowchart LR
+  subgraph P["PyTorch 异步层（进程内 lane 节点 + CI 控制面）"]
+    Req["请求入口<br/>launch / free / event"]
+    BG["Background jobs<br/>GPU stream pool"]
+    SCHED["Scheduled tasks<br/>CI cron"]
+    OUT["替代 outbound<br/>async 内存回收"]
+    RT["替代 real-time<br/>trace stream 对齐"]
+    EV["Side-effect<br/>Event record/block"]
+  end
+
+  GPU["GPU 驱动 / 硬件队列"]
+  GH["GitHub Actions"]
+  POOL["CUDA memory pool"]
+  PROF["ROCm / Kineto profiler 数据"]
+
+  Req --> BG
+  BG -->|submit| GPU
+  GH -->|cron| SCHED
+  Req --> OUT
+  OUT -->|cudaFreeAsync| POOL
+  PROF -->|rows| RT
+  Req --> EV
+  BG -->|record| EV
+  EV -->|wait/block| BG
+</pre>
+<h2>2. Read each background job as a state machine</h2>
+<p>下面只把“有独立触发、生命周期和恢复故事”的后台路径当作 job；纯库原语或默认同步路径不单列。顺序按状态数和失败路径从简单到复杂。</p>
+<p><strong>Job 1 — 定时跑 ROCm GPU 回归。</strong> 它让 AMD MI200/MI300 的默认、分布式和 Inductor 测试每 3 小时自动跑一遍，用户还没碰到问题前就能发现回归。代码在 <code>.github/workflows/scheduled-rocm-mi200.yml</code> 和结构相同的 <code>.github/workflows/scheduled-rocm-mi300.yml</code>，由 <code>cron</code> 和手动 <code>workflow_dispatch</code> 触发；父 workflow 只负责 fan-out 到三个 reusable workflow。<br />
+<strong>States:</strong> 定时触发 → 父 workflow 排队 → <code>default</code> / <code>distributed</code> / <code>inductor</code> 三个子 workflow 并行运行 → 成功或失败；没有额外状态。<br />
+<strong>Failure mode:</strong> 子 workflow 失败就把这次 scheduled run 标红，不自动重试；下一轮 3 小时后的 cron 覆盖。非 <code>pytorch</code> 仓库会被 <code>github.repository_owner == 'pytorch'</code> 直接跳过。</p>
+<pre><code class="language-yaml">on:
+  schedule:
+    - cron: 0 0,3,6,9,12,15,18,21 * * * # every 3 hours
+  workflow_dispatch:
+
+jobs:
+  default:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/rocm-mi200.yml
+    secrets: inherit
+
+  distributed:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/periodic-rocm-mi200.yml
+    secrets: inherit
+
+  inductor:
+    if: github.repository_owner == 'pytorch'
+    uses: ./.github/workflows/inductor-rocm-mi200.yml
+    secrets: inherit
+</code></pre>
+<p>这段只展示父 workflow 的 cron 入口和三个子 workflow 的 fan-out；真正的测试逻辑在 <code>uses:</code> 指向的 reusable workflow 里。</p>
+<p><strong>Job 2 — 给 CI 当前 job 找回 id 和名字。</strong> 它让 CI 页面和后续脚本知道“我现在跑的是哪个 job”，避免只有 <code>GITHUB_JOB</code> 这种不唯一的 yaml id。代码在 <code>.github/scripts/get_workflow_job_id.py</code>，由 CI step 内联调用，并通过 HTTP 访问 GitHub API。<br />
+<strong>States:</strong> 解析参数 → 有 <code>CHECK_RUN_ID</code> 就直接取 job → 取名字失败则退回 runner 搜索 → 分页拉 workflow run 的 jobs → 按 <code>started_at</code> 倒序 → 用 <code>RUNNER_NAME</code> 匹配 → 写 <code>GITHUB_OUTPUT</code>；异常时打印 fallback。<br />
+<strong>Failure mode:</strong> <code>fetch_url</code> 对 HTTP 错误做重试，403/429 会尊重 <code>Retry-After</code>；但 <code>X-RateLimit-Remaining: 0</code> 时不再重试，避免烧共享配额。最终 <code>main</code> 捕获异常并打印 <code>workflow-${run_id}</code>，step 不因拿不到 job name 而硬失败，代价是 CI 元数据不完整。</p>
+<pre><code class="language-python">def retry_delay(
+    status_code: int, response_headers: Message, backoff_timeout: float
+) -&gt; float:
+    if status_code not in (403, 429):
+        return backoff_timeout
+    retry_after = response_headers.get(&quot;Retry-After&quot;, &quot;&quot;).strip()
+    if retry_after.isdecimal():
+        return max(backoff_timeout, float(retry_after))
+    return backoff_timeout
+
+def find_job_id_name(args: Any) -&gt; tuple[str, str]:
+    ...
+    if check_run_id := os.environ.get(&quot;CHECK_RUN_ID&quot;):
+        try:
+            url = f&quot;{PYTORCH_GITHUB_API}/actions/jobs/{check_run_id}&quot;
+            job = fetch_url(url, headers=REQUEST_HEADERS, reader=json.load)
+            return (job[&quot;id&quot;], job[&quot;name&quot;])
+        except Exception as e:
+            print(f&quot;Failed to get job {check_run_id}: {e!r}&quot;, file=sys.stderr)
+
+    url = f&quot;{PYTORCH_GITHUB_API}/actions/runs/{args.workflow_run_id}/jobs?per_page=100&quot;
+    jobs = fetch_jobs(url, REQUEST_HEADERS)
+    jobs.sort(key=operator.itemgetter(&quot;started_at&quot;), reverse=True)
+    for job in jobs:
+        if job[&quot;runner_name&quot;] == args.runner_name:
+            return (job[&quot;id&quot;], job[&quot;name&quot;])
+    raise RuntimeError(f&quot;Can't find job id for runner {args.runner_name}&quot;)
+</code></pre>
+<p>这段是“先直取、再分页搜索、最后软着陆”的主路径；<code>retry_delay</code> 是它唯一的外部失败退避策略。</p>
+<p><strong>Job 3 — 给 ROCm profiler 的异步行补 stream。</strong> 它让 profiler 时间线把 kernel/copy/memset 这些异步操作放到正确的 stream 轨道上，并避免把 64 位 HIP stream 指针当 tid 显示成巨大数字。代码在 <code>torch/csrc/profiler/kineto/libkineto/src/RocmStreamQueue.h</code>，由 profiler 后处理内联/offload 调用，不是 cron。<br />
+<strong>States:</strong> 收集 runtime 行的 correlation→stream 映射 → 用 correlation 回填 async 行 → 用 HSA queue 做 fallback → 标记并跳过 ambiguous queue → 把 raw stream 或 queue key 重映射成小的 per-device index。<br />
+<strong>Failure mode:</strong> 这里基本不抛异常，而是降级：没有 correlation 就提前返回；同一 queue 映射到多个 stream 就标成 ambiguous 并跳过；仍无 stream 时用高位标记的 queue id 兜底，避免显示冲突。</p>
+<pre><code class="language-cpp">  std::unordered_map&lt;uint64_t, uint64_t&gt; streamByQueue;
+  std::unordered_set&lt;uint64_t&gt; ambiguousQueues;
+  for (const auto* item : rows) {
+    if (item-&gt;type != ROCTRACER_ACTIVITY_ASYNC) {
+      continue;
+    }
+    const auto* async = reinterpret_cast&lt;const rocprofAsyncRow*&gt;(item);
+    if (!isAsyncOp(*async) || async-&gt;stream == 0 || async-&gt;queue == 0) {
+      continue;
+    }
+    if (ambiguousQueues.count(async-&gt;queue) &gt; 0) {
+      continue;
+    }
+    const auto [it, inserted] =
+        streamByQueue.emplace(async-&gt;queue, async-&gt;stream);
+    if (!inserted &amp;&amp; it-&gt;second != async-&gt;stream) {
+      streamByQueue.erase(it);
+      ambiguousQueues.insert(async-&gt;queue);
+    }
+  }
+  for (auto* item : rows) {
+    if (item-&gt;type != ROCTRACER_ACTIVITY_ASYNC) {
+      continue;
+    }
+    auto* async = reinterpret_cast&lt;rocprofAsyncRow*&gt;(item);
+    if (!isAsyncOp(*async) || async-&gt;stream != 0) {
+      continue;
+    }
+    const auto it = streamByQueue.find(async-&gt;queue);
+    if (it != streamByQueue.end()) {
+      async-&gt;stream = it-&gt;second;
+    }
+  }
+</code></pre>
+<p>这段展示 queue fallback 的核心：先建立无歧义的 queue→stream 表，再只给仍然缺 stream 的 async 行补值。</p>
+<p><strong>Job 4 — 异步释放 CUDA 显存，并绕开 graph capture 的非法 free。</strong> 它让 tensor 析构时不阻塞主机，把 <code>cudaFreeAsync</code> 排到正确的 CUDA stream；多 stream 使用时用 dummy unifying stream 等到所有 usage stream 都完成；CUDA graph capture 期间则避免对未捕获分配直接 free。代码在 <code>c10/cuda/CUDAMallocAsyncAllocator.cpp</code>，由 allocator/tensor 析构内联调用，free 动作异步落到 CUDA stream，属于 offload。<br />
+<strong>States:</strong> 指针已跟踪 → <code>freeAsync</code> 拿 <code>general_mutex</code> → capture 中且未 captured 就警告并延迟 → 单 stream 直接在 creation stream 上 <code>cudaFreeAsync</code> → 多 stream 先让 dummy stream 等所有 recorded stream，再在 dummy stream 上 free → 减 <code>pytorch_used_bytes</code> → <code>ptr_info.erase</code>。<br />
+<strong>Failure mode:</strong> <code>C10_CUDA_CHECK</code> 会在 <code>cudaFreeAsync</code>、event record/wait 等失败时抛异常；<code>TORCH_INTERNAL_ASSERT</code> 会抓住“指针不在 <code>ptr_info</code>”的内部错误。graph capture 的恢复故事是延迟：按文件里的 Note，未捕获分配被记到 <code>ungraphed_ptrs_defer_free_until_no_capture</code>，等 <code>notifyCaptureEnded</code> 再清账；capture 期间用过的 free stream 也会被记下来，结束前重新 join，避免悬空 free 节点。</p>
+<pre><code class="language-cpp">inline void free_impl(PtrInfo::iterator&amp; it) {
+  const auto&amp; recorded_streams = it-&gt;second.recorded_streams;
+  const auto&amp; creation_stream = it-&gt;second.creation_stream;
+  CUDAGuard g(creation_stream.device);
+
+  if (recorded_streams.empty()) {
+    C10_CUDA_CHECK(cudaFreeAsync(it-&gt;first, creation_stream.stream));
+    if (capture_underway) [[unlikely]] {
+      capture_free_streams.insert(creation_stream);
+    }
+  } else {
+    auto dummy_unifying_free_stream =
+        dummy_unifying_free_streams[creation_stream.device];
+    sync_raw(creation_stream.stream, dummy_unifying_free_stream.stream);
+    for (const auto&amp; recorded_stream : recorded_streams) {
+      CUDAGuard g_usage(recorded_stream.device);
+      sync_raw(recorded_stream.stream, dummy_unifying_free_stream.stream);
+    }
+    C10_CUDA_CHECK(cudaFreeAsync(it-&gt;first, dummy_unifying_free_stream.stream));
+    if (capture_underway) [[unlikely]] {
+      capture_free_streams.emplace(
+          dummy_unifying_free_stream.stream, dummy_unifying_free_stream.device);
+    }
+  }
+
+  pytorch_used_bytes[creation_stream.device] -= it-&gt;second.size;
+  ptr_info.erase(it);
+}
+</code></pre>
+<p>这段是 worker body：单 stream 直接 free，多 stream 先用 dummy stream 建依赖再 free；<code>freeAsync</code> 在调用它之前已经拿锁并做完 capture 检查。</p>
+<p>未单列的 <code>CUDAStream</code> / <code>XPUStream</code> 池、<code>CUDAEvent</code> / <code>XPUEvent</code> 的 <code>record</code> / <code>block</code>、<code>IStreamAdapter</code> 等更像底层原语或默认同步路径，没有独立的调度-恢复生命周期，按题意当噪声跳过；<code>RocmStreamQueue.h</code> 里的 <code>classifyRuntimeInternalDispatches</code> 是同一个 profiler 后处理的另一个 pass，没有再拆成独立 job。</p>
+<h2>3. Trace one user action across the async lanes it fires</h2>
+<p>这份代码库里没有网店；最能体现「一次动作扇出到多条异步车道」的，是用户调用一个 GPU 算子（例如 <code>x.add_(1)</code>）——Python 侧几微秒就返回，真正的执行、依赖、回收和归并都发生在后面几条车道上。</p>
+<ul>
+<li>
+<p><strong>t = +0 ms — 派发与当前流解析</strong>（<code>c10/cuda/CUDAStream.cpp</code> L239–L280、L300–L360）。用户的 <code>x.add_(1)</code> 进入 ATen 后立刻返回，CPU 不等 GPU；运行时做的第一件事是把 <code>c10::Stream</code> 翻译成原生 <code>cudaStream_t</code>。若是进程内第一次调用，<code>initCUDAStreamsOnce()</code> 会惰性建立 thread-local 的 current-stream 表和全局流池状态。</p>
+</li>
+<li>
+<p><strong>t = +1 ms — 流池取号</strong>（<code>c10/cuda/CUDAStream.cpp</code> L380–L430）。如果这次调用被放在用户显式指定的 side stream 上，<code>getStreamFromPool()</code> 以 round-robin 从 32 个槽位里取一条；第 33 次请求会复用第 1 条，因此两者的 kernel 只能串行。在 ROCm 上 <code>initSingleStream()</code> 由 <code>call_once</code> 包住，原生 HIP 流要到第一次被真正使用时才创建。</p>
+</li>
+<li>
+<p><strong>t = +2 ms — 事件记录</strong>（<code>c10/cuda/CUDAEvent.h</code> L150–L205）。<code>torch.cuda.Event.record()</code> 会把事件版本号加一，并向流里插入一条 <code>cudaEventRecordWithFlags</code>——它只是一个标记，不是屏障。同时 <code>trace_gpu_event_record</code> 钩子被触发，让 Python 侧的追踪器看到同一条边。</p>
+</li>
+<li>
+<p><strong>t = +3 ms — 跨流等待</strong>（<code>c10/cuda/CUDAEvent.h</code> L207–L245）。另一条流调用 <code>wait_event</code> 时只执行 <code>cudaStreamWaitEvent</code> 就返回，CPU 不阻塞；GPU 真正走到这个标记处才会停下。整个模型里，<code>record</code>/<code>block</code> 这一对是唯一能让两条流产生先后关系的机制。</p>
+</li>
+<li>
+<p><strong>t = +4 ms — 异步分配器回收临时张量</strong>（<code>c10/cuda/CUDAMallocAsyncAllocator.cpp</code> L160–L300）。这次调用产生的临时 tensor 开始析构时，<code>freeAsync()</code>/<code>free_impl()</code> 调用 <code>cudaFreeAsync</code> 把内存还给池子。若该指针被多条流用过，<code>free_impl</code> 会用 <code>sync_raw()</code>（内部是 event 的 create/record/wait/destroy）把各条流接到一条 dummy 的「统一释放流」上，再在那里释放，从而避免一条流误等另一条流。</p>
+</li>
+<li>
+<p><strong>t = +50 ms — 主机侧完成查询</strong>（<code>c10/core/Stream.cpp</code> L8–L22）。主机唯一能知道 GPU 是否干完的方式是轮询 <code>query()</code> 或阻塞 <code>synchronize()</code>；<code>CUDAStream::query()</code> 把 <code>cudaErrorNotReady</code> 映射成 <code>false</code>，所以轮询很便宜、也不会抛错。绝大多数用户代码根本不会走到这里，这也是「异步」在体验上的含义：操作符返回时，工作可能还没开始。</p>
+</li>
+<li>
+<p><strong>t = +2 s — 事后归并 / profiler</strong>（<code>torch/csrc/profiler/kineto/libkineto/src/RocmStreamQueue.h</code> L50–L150、L200–L270）。profiler 收到的是两张互不相干的表：HIP runtime API 行和 async GPU 行；<code>backfillAsyncStreams</code> 用 correlation id 把 runtime 行的流 id 抄到 kernel/copy/memset 行上，找不到时退回 HSA queue id，最后再重映射成小的 per-device 索引以便显示。<code>classifyRuntimeInternalDispatches</code> 则把内部 fill/copy kernel 重新标记成用户实际调用的 <code>memset</code>/<code>memcpy</code>，与 CUPTI 语义对齐。</p>
+</li>
+</ul>
+<p><strong>这条 trace 揭示了什么。</strong> 整条链上没有任何一步是 CPU 在等 GPU：每个函数都只是把一条命令塞进某个队列后立刻返回，真正让两条流产生先后的只有 event 的 record/block 这一对。更关键的是，事后还原因果的 profiler 和负责回收的 allocator 用的是同一招——用 correlation id 或 event 把两张互不相干的表拼起来，这和 CI 里用空格分隔的字符串把 dispatch 和具体 job 对上，是同一种「携带标识的异步」。换句话说，这个代码库把异步拆成了三件独立的事：排队（stream）、占位（event、allocator pool）、事后对账（profiler、CI outputs），任何一环丢了标识，整条链就断了。</p>
+<p><strong>变体一：定时任务自己醒来。</strong> 凌晨三点，没人点任何按钮，CI 替团队跑 ROCm 回归。<code>scheduled-rocm-mi200.yml</code> 的 <code>on.schedule.cron</code> 每三小时触发一次，把 <code>default</code>/<code>distributed</code>/<code>inductor</code> 三个 job 交给 reusable workflow；<code>job-filter.yml</code> 再把 <code>jobs-to-include</code> 加工成两侧带空格的字符串，供下游 <code>contains()</code> 做子串匹配。runner 上的 <code>get_workflow_job_id.py</code> 用 <code>RUNNER_NAME</code> 反查 job id，遇到 403/429 会读 <code>Retry-After</code> 再退避重试。</p>
+<p><strong>变体二：用户主动开一条 side stream 做 fork/join。</strong> 用户想要「拷贝和计算重叠」，于是 <code>with torch.cuda.stream(s):</code> 从池里取一条流，让主流的 event 被 <code>record</code>、<code>s</code> 去 <code>block</code>，两条流在 GPU 上汇合。对用户来说，这只是几毫秒的重叠；对运行时来说，这是 event 机制最典型的一次跨流握手。</p>
+<p><strong>变体三：用户把一整段执行录成 CUDA graph。</strong> 用户想要重放时几乎零 CPU 开销，于是 <code>with torch.cuda.graph(g):</code> 开始捕获；此时 <code>capture_underway</code> 为真，<code>CUDAMallocAsyncAllocator</code> 会把未捕获指针的 <code>cudaFreeAsync</code> 推迟到 <code>notifyCaptureEnded</code>，event 也切到 <code>cudaEventRecordExternal</code>/<code>cudaEventWaitExternal</code>（ROCm 7.0+）。捕获窗口把「流」这个异步边界替换成了「图」这个更大的边界。</p>
+<p><strong>变体四：外部库把一条已存在的队列递进来。</strong> 用户接入自定义通信库时，<code>getStreamFromExternal</code> 要求传入的 <code>sycl::queue*</code> 是 in-order、且与本进程同 context，然后把指针本身直接塞进 <code>StreamId</code>（末位为 0 表示 external）。之后 <code>XPUStream::queue()</code> 用 <code>reinterpret_cast</code> 把指针取回来——异步的「所有权」在这里从 PyTorch 让渡给了外部库。</p>
+
+</body>
+</html>

@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>目录结构与分层 — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>目录结构与分层 — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch17-folder-structure</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：15 个（cmake/Modules/README.md, cmake/Modules_CUDA_fix/README.md, cmake/bolt_profiles/README.md, tools/setup_helpers/<strong>init</strong>.py, android/pytorch_android/src/main/cpp/cmake_macros.h, cmake/Modules_CUDA_fix/upstream/README.md, torch/ao/quantization/backend_config/README.md, torch/ao/quantization/backend_config/<strong>init</strong>.py…）</p>
+</blockquote>
+<h2>1. Read the root: Deduce the layout pattern</h2>
+<p>{
+&quot;folders&quot;: [
+{&quot;name&quot;: &quot;.agents&quot;, &quot;role&quot;: &quot;OTHER&quot;, &quot;desc&quot;: &quot;给 AI 编码助手使用的技能说明和操作手册。&quot;},
+{&quot;name&quot;: &quot;.ci&quot;, &quot;role&quot;: &quot;BUILD&quot;, &quot;desc&quot;: &quot;持续集成脚本、Docker 镜像配方和各类构建流水线。&quot;},
+{&quot;name&quot;: &quot;.claude&quot;, &quot;role&quot;: &quot;OTHER&quot;, &quot;desc&quot;: &quot;Claude 编码助手的钩子和可复用技能配置。&quot;},
+{&quot;name&quot;: &quot;.ctags.d&quot;, &quot;role&quot;: &quot;CFG&quot;, &quot;desc&quot;: &quot;ctags 代码索引工具的配置片段。&quot;},
+{&quot;name&quot;: &quot;.devcontainer&quot;, &quot;role&quot;: &quot;CFG&quot;, &quot;desc&quot;: &quot;开发容器的环境定义和启动脚本。&quot;},
+{&quot;name&quot;: &quot;.github&quot;, &quot;role&quot;: &quot;CFG&quot;, &quot;desc&quot;: &quot;GitHub 的 issue 模板、actions、workflows 和仓库自动化配置。&quot;},
+{&quot;name&quot;: &quot;.spin&quot;, &quot;role&quot;: &quot;CFG&quot;, &quot;desc&quot;: &quot;Spin 构建或开发工具的配置文件。&quot;},
+{&quot;name&quot;: &quot;.vscode&quot;, &quot;role&quot;: &quot;CFG&quot;, &quot;desc&quot;: &quot;VS Code 编辑器的项目级设置。&quot;},
+{&quot;name&quot;: &quot;android&quot;, &quot;role&quot;: &quot;OTHER&quot;, &quot;desc&quot;: &quot;Android 平台的 Gradle 工程、Java 封装和移动端示例代码。&quot;},
+{&quot;name&quot;: &quot;aten&quot;, &quot;role&quot;: &quot;MODEL&quot;, &quot;desc&quot;: &quot;ATen 张量库的核心 C++ 实现和算子定义。&quot;},
+{&quot;name&quot;: &quot;benchmarks&quot;, &quot;role&quot;: &quot;TEST&quot;, &quot;desc&quot;: &quot;性能基准、微基准和实验性测量脚本。&quot;},
+{&quot;name&quot;: &quot;binaries&quot;, &quot;role&quot;: &quot;OTHER&quot;, &quot;desc&quot;: &quot;可执行程序和示例工具的源码入口。&quot;},
+{&quot;name&quot;: &quot;c10&quot;, &quot;role&quot;: &quot;MODEL&quot;, &quot;desc&quot;: &quot;PyTorch 的底层 C++ 核心抽象、工具和跨平台基础库。&quot;},
+{&quot;name&quot;: &quot;caffe2&quot;, &quot;role&quot;: &quot;MODEL&quot;, &quot;desc&quot;: &quot;遗留的 Caffe2 运行时、序列化和算子代码。&quot;},
+{&quot;name&quot;: &quot;cmake&quot;, &quot;role&quot;: &quot;BUILD&quot;, &quot;desc&quot;: &quot;CMake 构建模块、依赖查找规则和打包配置。&quot;},
+{&quot;name&quot;: &quot;docs&quot;, &quot;role&quot;: &quot;DOCS&quot;, &quot;desc&quot;: &quot;用户文档、教程、API 参考和文档站点的源文件。&quot;}
+],
+&quot;pattern&quot;: &quot;LAYER&quot;,
+&quot;reasoning&quot;: &quot;顶层文件夹按技术职责和子系统划分，例如核心库、构建、文档、基准和平台封装，而不是按产品功能命名。&quot;,
+&quot;first_file&quot;: &quot;README.md&quot;
+}</p>
+<h2>2. Open each folder: Contract or junk drawer?</h2>
+<p>下面按“先心脏、再构建配置、再开发工具、最后平台适配”走；仓库根目录的文件是总入口，不单独算文件夹卡片。</p>
+<p><strong>torch/ — 心脏：用户直接 import 的那个包。</strong></p>
+<ul>
+<li>Purpose: 装着 PyTorch 的 Python 门面与高级功能；示例里的 <code>ao/quantization/backend_config</code> 把不同量化后端的规则写成配置，而不是散落的 <code>if/else</code>。</li>
+<li>Contract: 这是 Python 包/安装契约，不只是名字。<code>__init__.py</code> 让子目录可导入；<code>pyproject.toml</code> 的 <code>install-dir = &quot;torch&quot;</code> 和 CMake 安装规则要求 C++ 库落到 <code>torch/lib</code>、头文件落到 <code>torch/include</code>，否则 <code>import torch</code> 或扩展加载会出问题。</li>
+<li>Open first: <code>torch/ao/quantization/backend_config/README.md</code>。它用 fbgemm 示例解释“后端支持什么 dtype、怎么融合、怎么换参考模块”，新人从目录名猜不到量化后端是一张可配置的能力表。</li>
+</ul>
+<p>离开用户直接 import 的 Python 包，下一站看把这些 C++/CUDA 代码真正装配起来的构建配置。</p>
+<p><strong>cmake/ — 构建的配线间。</strong></p>
+<ul>
+<li>Purpose: 放自定义 CMake 模块、环境变量转发、CUDA 兼容补丁和 BOLT 优化配置；它决定找哪个库、开哪个加速后端、用什么编译/链接选项。</li>
+<li>Contract: 一半是工具契约，一半是团队约定。<code>Find&lt;Package&gt;.cmake</code> 是 CMake 的模块命名约定，根 <code>CMakeLists.txt</code> 通过 <code>include(cmake/...)</code> 明确引用；<code>cmake/</code> 这个目录名本身不会自动生效，得靠 <code>CMAKE_MODULE_PATH</code> 或显式 include。<code>bolt_profiles</code> 则是 <code>USE_LLVM_BOLT=ON</code> 时被构建读取的数据。</li>
+<li>Open first: <code>cmake/EnvVarForwarding.cmake</code>。根 <code>CMakeLists.txt</code> 说它是环境变量的参考表；先看它，就知道 <code>USE_CUDA</code>、<code>MAX_JOBS</code> 这类开关从哪来、哪些会变成 CMake cache 变量。</li>
+</ul>
+<p>构建配置告诉你“怎么编”，接下来看开发者手动调用、把源码变成可编辑产物的脚本。</p>
+<p><strong>tools/ — 开发者的工具箱。</strong></p>
+<ul>
+<li>Purpose: 放构建辅助、代码生成、nightly 安装、libtorch 构建、版本/依赖元数据等脚本；它不是运行时库，而是让开发和发布流程少踩坑的工具。</li>
+<li>Contract: 多数是团队标签，不是自动发现。脚本被 <code>CMakeLists.txt</code>、<code>pyproject.toml</code>、<code>Makefile</code> 或人显式调用；只有 <code>tools/setup_helpers/__init__.py</code> 这类文件让子目录成为 Python 包，遵守 Python 导入规则。<code>tools/metadata</code> 被 <code>pyproject.toml</code> 的动态元数据 provider 明确指向。</li>
+<li>Open first: <code>tools/setup_helpers/generate_code.py</code>。根 <code>CMakeLists.txt</code> 说它生成 autograd 和 Python 绑定源码；先看它能明白为什么 PyTorch 构建前要先“生成代码”，而不是直接编译。</li>
+</ul>
+<p>通用构建和开发脚本之后，最后看一个具体平台：怎么把同一套 C++ 核心接到 Android 应用里。</p>
+<p><strong>android/ — 手机端的适配层。</strong></p>
+<ul>
+<li>Purpose: 放 Android 绑定、JNI 和原生构建胶水；示例里的 <code>cmake_macros.h</code> 是编译期开关（如 <code>TRACE_ENABLED</code>）的落点，不是手机 UI 代码。</li>
+<li>Contract: 部分遵循 Android/Gradle 的工程约定：<code>src/main/cpp</code> 是 Android 模块放原生源码的常规位置，Gradle 的 externalNativeBuild 会按这个布局找 CMake 工程；<code>android/</code> 这个顶层名字是团队标签。<code>cmake_macros.h</code> 由 CMake 配置生成/填充，内容决定编译开关。</li>
+<li>Open first: <code>android/pytorch_android/src/main/cpp/cmake_macros.h</code>。它只有几行，却能看出这个目录的关键：平台构建会先注入宏，<code>#undef TRACE_ENABLED</code> 表示追踪默认关闭；新人从 <code>android/</code> 这个名字猜不到真正的入口是 C++ 编译配置。</li>
+</ul>
+<h2>3. Trace one ticket across every layer it touches</h2>
+<h2>选的 ticket</h2>
+<p><strong>为 fbgemm 量化后端加入 dtype / 量化范围约束，并在 FX graph mode quantization 的 prepare 阶段生效。</strong><br />
+用户或后端作者可以声明“这个 pattern 只支持 <code>quint8</code> 的 0..255、<code>qint8</code> 的 -128..127、scale 不能低于某个值”等限制；如果 QConfig 不满足，prepare 就跳过该 pattern，而不是继续插入 observer 后产出错误模型。</p>
+<h2>文件顺序：入口 → 处理 → 业务逻辑 → 数据 → 文档 → 测试</h2>
+<ol>
+<li><code>torch/ao/quantization/backend_config/__init__.py</code> — <strong>入口/公开 API</strong>：导出 <code>DTypeConfig</code>、<code>DTypeWithConstraints</code>，让后端作者从稳定命名空间导入约束类型。</li>
+<li><code>torch/ao/quantization/backend_config/backend_config.py</code> — <strong>API/数据模型</strong>：定义 <code>DTypeWithConstraints</code> 的 quant/scale 上下界字段、校验逻辑和比较辅助函数。</li>
+<li><code>torch/ao/quantization/fx/prepare.py</code> — <strong>业务逻辑</strong>：匹配 pattern 时读取 QConfig 的 observer 参数，与 <code>DTypeConfig</code> 约束比较，不满足就跳过该 pattern。</li>
+<li><code>torch/ao/quantization/backend_config/fbgemm.py</code> — <strong>后端数据</strong>：在 fbgemm 对应 pattern 的 <code>DTypeConfig</code> 里填入 dtype、<code>quant_min</code>/<code>quant_max</code> 和 scale 下界。</li>
+<li><code>torch/ao/quantization/backend_config/README.md</code> — <strong>文档/输出</strong>：说明约束 API、匹配规则和“跳过而非报错”的行为。</li>
+<li><code>test/quantization/core/test_backend_config.py</code> — <strong>单元测试</strong>：验证约束对象构造、边界校验和 dtype 匹配。</li>
+<li><code>test/quantization/fx/test_quantize_fx.py</code> — <strong>集成测试</strong>：验证 in-range QConfig 正常量化、out-of-range QConfig 被跳过。</li>
+</ol>
+<p>补充：<code>torch/ao/quantization/fx/convert.py</code> 和 <code>torch/ao/quantization/observer.py</code> 在本次 ticket 中只读复用——是否量化已经在 prepare 阶段决定，convert 继续使用现有 BackendConfig 映射即可。</p>
+
+</body>
+</html>

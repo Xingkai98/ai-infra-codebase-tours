@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据与 ML Pipeline — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>数据与 ML Pipeline — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch14-ml-pipelines</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：22 个（.ci/docker/common/cache_vision_models.sh, aten/src/ATen/native/cpu/FlashAttentionKernel.cpp, aten/src/ATen/native/cpu/GridSamplerKernel.cpp, aten/src/ATen/native/cpu/GridSamplerKernel.h, aten/src/ATen/native/cpu/WeightNormKernel.cpp, aten/src/ATen/native/cpu/WeightNormKernel.h, aten/src/ATen/native/mps/kernels/Attention.h, aten/src/ATen/native/mps/kernels/DecodeAttention.h…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the six stages</h2>
+<h2>一页地图：模型字节 → 图 → 融合算子 → 输出张量</h2>
+<p>先说人话：这份源码不是“用户上传图片/文本 → 返回答案”的完整应用，而是 PyTorch 内部零件：模型装载器 + 各后端高性能算子内核 + 一个 CI 缓存 torchvision 模型的脚本。因此最诚实的主链止于<strong>输出张量或缓存权重</strong>，不是人类可读答案。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>Stage</th>
+<th>In → Out</th>
+<th>Net or glue</th>
+<th>What the team picked</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>Input loading（NNAPI 模型字节）</td>
+<td><code>serialized_model: bytes[model_length]</code> + <code>buffer_ptrs/buffer_sizes</code> → <code>SerializedModel*</code> 及 operand/value/operation 数组视图</td>
+<td>GLUE</td>
+<td>自定义 v1 二进制格式，4 字节对齐并手工做边界检查；不是 ONNX/FlatBuffers/protobuf。</td>
+</tr>
+<tr>
+<td>2</td>
+<td>Preprocessing / graph assembly（模型图与权重装配）</td>
+<td><code>SerializedOperand[] + SerializedValue[] + SerializedOperation[] + model_inputs/outputs</code> → 填好的 <code>ANeuralNetworksModel*</code></td>
+<td>GLUE</td>
+<td>逐项调用 <code>Model_addOperand</code>、<code>Model_setOperandValue</code>、<code>Model_addOperation</code> 装配图，权重作为 operand value 灌入；没有图像 resize 或 tokenization。</td>
+</tr>
+<tr>
+<td>3</td>
+<td>Encoder / compute（融合 attention）</td>
+<td><code>Q[B,H,Lq,D] + K[B,H_kv,Lkv,D] + V[B,H_kv,Lkv,Dv]</code> → <code>O[B,H,Lq,Dv]</code>，可选 <code>LSE[B,H,Lq]</code></td>
+<td>THE NEURAL NET</td>
+<td>用 flash/memory-efficient attention 融合 <code>QK^T</code>、mask、softmax、<code>PV</code>；不先物化完整 <code>Lq×Lkv</code> attention 矩阵。</td>
+</tr>
+<tr>
+<td>4</td>
+<td>Output write（epilogue，只写张量）</td>
+<td>kernel 内 accumulator/threadgroup/shared memory → 输出 tensor <code>O</code> 和可选 <code>LSE</code></td>
+<td>GLUE</td>
+<td>在 kernel 内直接写 <code>out</code>/<code>logsumexp</code>，省掉单独后处理 kernel；但这不是分类头。</td>
+</tr>
+</tbody>
+</table>
+<h2>六阶段清单对照</h2>
+<ol>
+<li><strong>Input loading</strong>：有，但入口是 NNAPI 的<strong>模型字节</strong>，不是用户样本。</li>
+<li><strong>Preprocessing</strong>：有“模型图/权重装配”，没有应用层数据预处理。</li>
+<li><strong>Encoder</strong>：有 attention 计算内核；<code>GridSamplerKernel.cpp</code>、<code>WeightNormKernel.cpp</code>、quantized <code>IndexKernel.h</code> 是旁路算子，不是这条链的前后阶段。</li>
+<li><strong>Decoder/head</strong>：缺失。源码没有执行分类/回归头；<code>cache_vision_models.sh</code> 只实例化 <code>mobilenet_v2(pretrained=True)</code> / <code>mobilenet_v3_large(pretrained=True)</code> 并缓存权重，没有 forward。</li>
+<li><strong>Tokenizer/label map</strong>：缺失。没有 tokenizer，也没有 ImageNet label map。</li>
+<li><strong>Decoding strategy</strong>：缺失。没有 greedy/beam/argmax 循环；<code>DecodeAttention.h</code> 的 “decode” 是短 Q 序列的 attention 计算，不是文本解码。</li>
+</ol>
+<h2>Checkpoint（旁挂，不算阶段）</h2>
+<ul>
+<li><code>cache_vision_models.sh</code>：<code>torchvision.models.mobilenet_v2(pretrained=True)</code> / <code>mobilenet_v3_large(pretrained=True)</code> → 把权重缓存到 <code>~/.cache/torch/hub/</code>。</li>
+<li>NNAPI 路径：权重通过 <code>Model_setOperandValue</code> 写进 operand；它是参数，不是输入阶段。</li>
+</ul>
+<h2>另一条旁路：CI 缓存链</h2>
+<p><code>cache_vision_models.sh</code> 本身是一条 CI 缓存链：<code>pip_install</code> 安装 nightly <code>torch</code>/<code>torchvision</code> → 生成 <code>/tmp/torchvision_import_script.py</code> → 实例化 MobileNet v2/v3 触发权重下载 → 清理并卸载包。最终产物是缓存权重，不是推理答案。</p>
+<h2>2. Open each stage and read the code inside it</h2>
+<p>阅读结论：这批源码不是一条端到端产品推理流水线，而是 PyTorch 的算子/加载器切片。能串成“数据进到答案出”的只有 attention/SDPA 这条小流水线；<code>GridSampler</code> 是另一条空间采样预处理支线，<code>cache_vision_models.sh</code> 是 CI 检查点预热，<code>NNAPI</code> 是模型装载器。下面按槽位只给有代码证据的卡片，缺失槽位在末尾标出；行号按爬取片段起点估算，可能随版本偏移。</p>
+<p><strong>Card 1（输入加载）：<code>gemm_kernel_utils.h</code> 的 <code>DISPATCH_TYPES</code> 只放行 fp32/f16/bf16，<code>nnapi_model_loader.cpp</code> 用 <code>version==1</code> 限定模型二进制格式。</strong> 对 attention 路径，用户不会把原始字节直接送进模型，先要过 tensor 校验：CUDA 输入必须是 dense 且 contiguous，或最后一维 contiguous；MPS kernel 则按 stride 读 Q/K/V；NNAPI 路径接受的是序列化模型，先读 <code>SerializedModel</code> 头，再逐段恢复 operand/value/operation。Q/K/V 进入时通常是 <code>[B,H,L,D]</code> 或 <code>[B,K,H,D]</code> 的四维张量，输出是已验证的指针/stride，或一个 <code>ANeuralNetworksModel</code>，还不是答案。硬编码包括 <code>DISPATCH_TYPES</code> 的三种 dtype、<code>CHECK_NOSPARSE_CONTIGUOUS_CUDA</code> 的连续性要求、NNAPI 的 <code>version == 1</code>、计数 <code>&lt; 1&lt;&lt;24</code>，以及 <code>SOURCE_IMMEDIATE=0 / SOURCE_NUMBERED_BUFFER=2 / SOURCE_NUMBERED_MEMORY=3</code>，后者未实现。证据：<code>gemm_kernel_utils.h:16</code>、<code>:50</code>、<code>:55</code>；<code>nnapi_model_loader.cpp:32</code>、<code>:128</code>、<code>:140</code>。</p>
+<p><strong>Card 2（预处理）：<code>GridSamplerKernel.cpp</code> 用 <code>ComputeLocationBase</code> 把 <code>[-1,1]</code> 的网格坐标变成输入图上的插值坐标，<code>align_corners</code> 决定缩放常数。</strong> 它接受输入 <code>[N,C,Hin,Win]</code> 和网格 <code>[N,Hout,Wout,2]</code>，对每个输出位置先做 unnormalize：<code>(in+1)*((size-1)/2)</code>，再按 padding mode clip/reflect，最后插值成 <code>[N,C,Hout,Wout]</code>。所以这是图像 warp/ROI 采样的形状变换，不是把图片缩成正方形分类输入。硬编码包括 <code>max_val=size-1</code>、<code>scaling_factor=(size-1)/2</code>、<code>twice_span=(size-1)*2</code>、<code>empty=size&lt;=1</code>，以及 Bilinear/Nearest/Bicubic 和 Zeros/Border/Reflection 枚举。MPS 侧 <code>GridSamplerParams</code> 还把 size-one 维度的 stride 强制为 0，并用 <code>safe_conv</code> 把尺寸/stride 收进 <code>idx_t</code>。证据：<code>GridSamplerKernel.cpp:147</code>、<code>:154</code>、<code>:171</code>；<code>GridSampler.h:6</code>、<code>:12</code>、<code>:37</code>。</p>
+<p><strong>Card 3（编码器）：<code>FlashAttentionKernel.cpp</code>、<code>DecodeAttention.h</code> 和 <code>kernel_forward.h</code> 把 Q/K/V 压成每行 query 的 softmax 加权摘要。</strong> Q/K/V 以 <code>[B,H,Q,D]</code>、<code>[B,H,K,D]</code> 进来，CPU flash 会转成 <code>[B,Q,H,D]</code>；mask 可能是 2D 或 4D，并会被 <code>reshape_attn_mask_to_4d</code> 扩到 <code>[B,H,qSize,kvSize]</code>。编码器先算 <code>score = Q·K * scale</code>，再沿 key 维做 online softmax；概念上的分数矩阵是 <code>[B,H,Q,K]</code>，但 flash 实现不把它完整落盘。硬编码/模板常数包括 CPU 的 <code>q_split_size</code>/<code>kv_split_size</code>、<code>sdp::calculate_scale(query, scale)</code>，MPS 的 <code>kDecodeMaxQueries=8</code>、<code>kDecodeSimdgroups=32</code>、<code>kDecodeBlocks=32</code>、<code>kTwoPassMinKeys=1024</code>、<code>kDecode2PassSimdgroups=8</code> 和 <code>kDecodeTiles={32,64,96,128,256,512}</code>，CUDA 的 <code>kAlignLSE=32</code> 与 <code>kQueriesPerBlock/kKeysPerBlock/kMaxK</code> 模板。证据：<code>FlashAttentionKernel.cpp:230</code>、<code>:360</code>；<code>Attention.h:13</code>、<code>:16</code>、<code>:35</code>；<code>DecodeAttention.h:14</code>；<code>kernel_forward.h:85</code>、<code>:120</code>。</p>
+<p><strong>Card 4（输出头）：<code>DecodeAttention.h</code> 的 <code>sdpa_vector</code> 把 softmax 权重乘回 V，写出 <code>[B,H,Q,Dv]</code> 和 <code>lse</code>；这里没有自回归 token decoder。</strong> 编码器留下的是每个 query 的 max/sum 与输出累加器，输出头做 <code>o = Σ exp(score-max) * V / Σ exp(score-max)</code>，并在 MPS 里用 <code>threadgroup outputs</code> 跨 simdgroup 求和、除以 <code>safe_sum</code> 后写 <code>out</code>。形状上 Q 的 batch/head/query 保留，最后一维变成 V 的 <code>Dv</code>，同时 <code>lse</code> 是 <code>[B,H,Q]</code>；CUDA 路径写 <code>output_ptr</code> 与 <code>logsumexp_ptr</code>，CPU flash 用 fused 的 <code>_exp_reduce_sum_fusion_kernel</code> / <code>_mul_reduce_max_fusion_kernel</code>。硬编码保护包括全 mask 行 <code>safe_sum = 1e-6f</code>、<code>prefill_lse</code> 对全 mask 返回 <code>+inf</code>、<code>mask_log2e</code> 把有限负哨兵饱和到 <code>-FLT_MAX</code>，以及 <code>kAlignLSE=32</code> 的 LSE 对齐。证据：<code>DecodeAttention.h:11</code>、<code>:160</code>；<code>Attention.h:95</code>、<code>:104</code>；<code>kernel_forward.h:120</code>；<code>epilogue_pipelined.h:50</code> 的 <code>ApplyEpilogueOp</code> 把 <code>row_id</code> 传给 OutputOp。</p>
+<p><strong>Card 6（检查点）：<code>cache_vision_models.sh</code> 是 18 行 CI 脚本，用 nightly CPU torchvision 触发 <code>mobilenet_v2</code>/<code>mobilenet_v3_large</code> 预训练权重缓存。</strong> 它不把权重加载进某个推理服务，而是在 CI 里先把 <code>torchvision.models.mobilenet_v2(pretrained=True)</code> 和 <code>mobilenet_v3_large(pretrained=True)</code> 跑一遍，让权重落到 <code>~/.cache/torch/hub/</code>，然后卸载 <code>torch</code>/<code>torchvision</code> 清理环境。输入是 CI 的 Python 环境，输出是磁盘上的缓存权重和干净的 pip 环境；没有 batch/sequence 形状，也没有 label map。硬编码包括两个 MobileNet 变体、<code>--pre</code>、<code>--index-url https://download.pytorch.org/whl/nightly/cpu</code> 和临时脚本 <code>/tmp/torchvision_import_script.py</code>。证据：<code>cache_vision_models.sh:8</code>、<code>:9</code>、<code>:11</code>、<code>:14</code>、<code>:17</code>。</p>
+<p>缺失槽位：<strong>5 Tokenizer/label map 不存在</strong>，源码里没有 vocabulary、label map、detokenize 或类别名映射，NNAPI 只处理数值 operand；<strong>7 Decoding strategy 不存在</strong>，<code>DecodeAttention.h</code> 的 “decode” 是短 query 的 attention 计算，不是 beam search、temperature、threshold 或 fallback。独立的用户原始输入清洗、产品级 checkpoint loader、自回归 decoder 也没有出现。<code>WeightNormKernel.cpp</code> 是训练期权重参数化（按行求 L2 norm，再算 <code>w = v * g/norm</code>），<code>IndexKernel.h</code> 是量化 index/masked_fill 分发，它们不在这条 attention 数据流上，因此不单独占槽位。</p>
+<h2>3. Trace one clip through the code</h2>
+<p>这份抓取是 PyTorch 库内核切片，不是完整 App；同一批文件里能看到 attention、<code>grid_sample</code>、<code>weight_norm</code>、NNAPI loader 等多条路径。出现最多、最能代表 LLM 推理数据路径的是 attention，所以我选一次 decode step 的一条 query token：<code>B=1, H=8, Q=1, D=128, V=128, N=256, H_kv=2, gqa_factor=4</code>。原始 bytes 先由框架装进 Metal buffer，下面从 kernel 入口开始追踪。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>步骤</th>
+<th>阶段</th>
+<th>发生了什么（形状/值）</th>
+<th>位置</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>接收 raw buffer 和 strides</td>
+<td>input</td>
+<td><code>queries (1,8,1,128)</code>、<code>keys/values (1,2,256,128)</code> 以 <code>const device T*</code> 和步长参数进入 kernel；<code>out (1,8,1,128)</code>、<code>lse (1,8,1)</code> 是写出口。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:24-41</code></td>
+</tr>
+<tr>
+<td>2</td>
+<td>把 GPU 线程网格定位到一条 query</td>
+<td>input</td>
+<td><code>tid/tpg</code> 被拆成 <code>batch_idx=0</code>、<code>head_idx=0..7</code>、<code>q_seq_idx=0</code>、<code>kv_head_idx=head_idx/4</code>，并算出 <code>o_offset</code> 指向 <code>out</code> 的对应 token。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:82-92</code></td>
+</tr>
+<tr>
+<td>3</td>
+<td>加载并缩放 query，清零输出累加器</td>
+<td>preprocess</td>
+<td>每个 lane 只拿 <code>qk_per_thread=D/32=4</code> 个 float：<code>q[4] = scale * queries[...]</code>；同时 <code>o[4]=0</code> 作为 <code>V=128</code> 的局部输出和。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:100-106</code></td>
+</tr>
+<tr>
+<td>4</td>
+<td>逐 key 算点积分数</td>
+<td>encoder</td>
+<td>对 <code>N=256</code> 个 key 循环：每个 lane 读 <code>k[4]</code>，算 <code>q[0..3]*k[0..3]</code> 的部分和，再用 <code>simd_sum</code> 合成一个标量 <code>score</code>。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:112-130</code></td>
+</tr>
+<tr>
+<td>5</td>
+<td>加 mask 并做在线 softmax</td>
+<td>encoder</td>
+<td>一个 key 的 <code>score</code> 更新 running <code>max_score</code> 和 <code>sum_exp_score</code>；<code>factor</code> 与 <code>exp_score</code> 都是标量，代表当前 key 的归一化权重。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:132-149</code></td>
+</tr>
+<tr>
+<td>6</td>
+<td>用 exp 权重累加 value</td>
+<td>decoder/head</td>
+<td>每个 lane 用 <code>o[4] = o[4]*factor + exp_score*values[0..3]</code> 把 <code>values (1,2,256,128)</code> 加权汇入局部输出向量。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:151-154</code></td>
+</tr>
+<tr>
+<td>7</td>
+<td>跨 simdgroup 合并 max/sum 并写 LSE</td>
+<td>decoder/head</td>
+<td>32 个 simdgroup 的 partial <code>max_score/sum_exp_score</code> 先写入 <code>max_scores[32]</code>、<code>sum_exp_scores[32]</code>，再 <code>simd_max</code>/<code>simd_sum</code> 合成一个标量；<code>lse[o_offset]</code> 写回。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:167-179</code></td>
+</tr>
+<tr>
+<td>8</td>
+<td>归一化并写回一条输出 token</td>
+<td>decoding</td>
+<td>32 路输出部分和在 <code>outputs[32*32]</code> 中交叉合并，除以 <code>safe_sum</code> 后每个 lane 写 <code>out[i]</code>；最终 caller 得到 <code>out (1,8,1,128)</code> 的一条 attention 向量。</td>
+<td><code>aten/src/ATen/native/mps/kernels/DecodeAttention.h:181-195</code></td>
+</tr>
+</tbody>
+</table>
+<p>这条 trace 显示 ML 推理的“答案”在底层只是形状受控的 float tensor：<code>queries/keys/values</code> 经过点积、softmax、加权和，最后变成 <code>out</code> 和一个可选的 <code>lse</code>。真正让 pipeline 可替换的是 shape、stride、mask 这些接口契约，而不是某个大模型类；同一个 kernel 靠模板参数 <code>D/V/HAS_MASK/PADDED</code> 复用到不同 head dim 和 mask。工程上最关键的 plumbing 是两处 reduction（32 lane 的点积求和、32 simdgroup 的 softmax/output 合并），它们决定了数值稳定性和并行效率。</p>
+
+</body>
+</html>

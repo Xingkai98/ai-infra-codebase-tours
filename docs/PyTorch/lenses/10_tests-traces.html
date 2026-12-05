@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>测试与 Trace — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>测试与 Trace — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch16-tests-traces</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：24 个（benchmarks/fastrnns/conftest.py, pytest.ini, test/conftest.py, test/pytest_shard_custom.py, test/test_compile_benchmark_util.py, test/test_dynamic_spec_make_fx.py, test/test_functional_autograd_benchmark.py, test/test_gpu_trace.py…）</p>
+</blockquote>
+<h2>1. Identify the runner, lifecycle, and fixtures</h2>
+<pre><code class="language-json">{
+  &quot;runner&quot;: &quot;pytest 负责发现和调度测试；大量用例写成 `unittest.TestCase`，`run_tests()` 支持单文件直跑。选它是为了接入 PyTorch 已有的 device/dtype/op 参数化、CI 分片和 JUnit 报告插件。&quot;,
+  &quot;test_data&quot;: &quot;张量和算子用例由 `torch.testing._internal` 生成：`@ops`、`@dtypes`、`@dtypesIfCPU`、`instantiate_device_type_tests`、`make_tensor`、`spectral_funcs`；简单模型和输入多数直接内联构造。FastRNN benchmark 则通过 fixture 构建模型。&quot;,
+  &quot;fixtures&quot;: &quot;`benchmarks/fastrnns/test_bench.py` 的 `modeldef` fixture（`scope='class'`）用 `net_name` 构建 RNN；`benchmarks/fastrnns/conftest.py` 的 `pytest_generate_tests` 参数化 `net_name`。主 `test/` 树更常用 `unittest.TestCase.setUp` / `tearDown`。&quot;,
+  &quot;assertion_helpers&quot;: &quot;PyTorch `TestCase` 提供 `assertEqual`、`assertExpectedInline`、`assertRaisesRegex`，数值比较常用 `torch.testing.assert_close`；`pytest.ini` 设置 `--assert=plain`，避免 pytest 断言重写在 CI 导入差异下出问题。&quot;,
+  &quot;mocking&quot;: &quot;`unittest.mock` 用来替换 import、subprocess、GPU trace 回调等外部副作用；这里不是网络拦截。&quot;,
+  &quot;sharding&quot;: &quot;自定义 `PytestShardPlugin` 在 `test/pytest_shard_custom.py`，按 nodeid 的 sha256 分片；CI 通过 `--shard-id` / `--num-shards` 拆并行任务。&quot;,
+  &quot;reporting&quot;: &quot;`test/conftest.py` 的 `LogXMLReruns` 输出带 rerun 信息的 JUnit XML（`--junit-xml-reruns`）；终端用 `pytest.ini` 的 `-rEfX` 汇总错误、失败和预期失败。&quot;,
+  &quot;lifecycle&quot;: [
+    &quot;读取 `pytest.ini`：设置 `testpaths=test`、`addopts`、markers、`xfail_strict` 等。&quot;,
+    &quot;pytest 启动并加载 `test/conftest.py`：`parse_cmd_line_args()` 和 `pytest_configure()` 注册 JUnit rerun、stepcurrent、shard、nodeid、硬件分类、serial 报告、multigpu 过滤等插件。&quot;,
+    &quot;收集 `test/` 下的测试：`unittest.TestCase` 类、`instantiate_device_type_tests`、`@ops` / `@dtypes` 生成设备、dtype、算子变体；benchmark 子树用 `pytest_generate_tests` 参数化 `net_name`。&quot;,
+    &quot;对收集结果过滤或分片：`pytest_collection_modifyitems` 处理 `--hw-classification`、`--nodeid-file`、`-m serial` / `-m multigpu`，并由 `PytestShardPlugin` 分配给当前 shard。&quot;,
+    &quot;建立测试上下文：pytest fixture（如 `modeldef`）和 `unittest.TestCase.setUp` 创建模型、mock、设备状态。&quot;,
+    &quot;执行测试方法和断言。&quot;,
+    &quot;清理现场：`unittest.TestCase.tearDown` 或 fixture finalizer 释放资源；serial 报告插件记录数量。&quot;,
+    &quot;输出报告：JUnit XML（含 rerun 信息）和终端 pass/fail 汇总。&quot;
+  ],
+  &quot;shared_setup&quot;: &quot;`test/conftest.py` — 全局 pytest 插件、CLI 选项、收集过滤和 JUnit rerun 配置；多数用例还继承 `torch.testing._internal.common_utils.TestCase` 并用 `instantiate_device_type_tests` 生成设备变体。`benchmarks/fastrnns/conftest.py` 与 `benchmarks/fastrnns/test_bench.py` 为 benchmark 子树提供 `net_name` 参数化和 `modeldef` fixture。&quot;
+}
+</code></pre>
+<h2>2. Map what's tested, and what isn't</h2>
+<p>按爬取内容统计：<code>def test_*</code> 和 C++ <code>TEST(...)</code> 各算 1 个测试；pytest 参数化未展开；被截断文件只计可见部分。</p>
+<pre><code class="language-json">{
+  &quot;pairs&quot;: [
+    {
+      &quot;source&quot;: &quot;torch/utils/benchmark/utils&quot;,
+      &quot;test&quot;: &quot;test/test_compile_benchmark_util.py&quot;,
+      &quot;count&quot;: 1,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/fx/experimental&quot;,
+      &quot;test&quot;: &quot;test/test_dynamic_spec_make_fx.py&quot;,
+      &quot;count&quot;: 13,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;benchmarks/functional_autograd_benchmark&quot;,
+      &quot;test&quot;: &quot;test/test_functional_autograd_benchmark.py&quot;,
+      &quot;count&quot;: 2,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/cuda + torch/xpu&quot;,
+      &quot;test&quot;: &quot;test/test_gpu_trace.py&quot;,
+      &quot;count&quot;: 13,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/utils (_inspect.py)&quot;,
+      &quot;test&quot;: &quot;test/test_inspect_utils.py&quot;,
+      &quot;count&quot;: 11,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/fft&quot;,
+      &quot;test&quot;: &quot;test/test_spectral_ops.py&quot;,
+      &quot;count&quot;: 6,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/utils/ThroughputBenchmark&quot;,
+      &quot;test&quot;: &quot;test/test_throughput_benchmark.py&quot;,
+      &quot;count&quot;: 3,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;.github/scripts/pytest_caching_utils.py&quot;,
+      &quot;test&quot;: &quot;.github/scripts/test_pytest_caching_utils.py&quot;,
+      &quot;count&quot;: 4,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;benchmarks/dynamo&quot;,
+      &quot;test&quot;: &quot;benchmarks/dynamo/test.py&quot;,
+      &quot;count&quot;: 7,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;benchmarks/fastrnns&quot;,
+      &quot;test&quot;: &quot;benchmarks/fastrnns/test.py + benchmarks/fastrnns/test_bench.py&quot;,
+      &quot;count&quot;: 4,
+      &quot;tier&quot;: &quot;COOL&quot;
+    },
+    {
+      &quot;source&quot;: &quot;torch/csrc/jit/runtime/static&quot;,
+      &quot;test&quot;: &quot;benchmarks/static_runtime&quot;,
+      &quot;count&quot;: 15,
+      &quot;tier&quot;: &quot;COOL&quot;
+    }
+  ],
+  &quot;unpaired&quot;: [
+    {
+      &quot;folder&quot;: &quot;benchmarks/operator_benchmark&quot;,
+      &quot;tests&quot;: &quot;算子 benchmark harness：导入大量 pt/*_test.py 基准，测量算子性能，不对应单一 source 文件夹。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;benchmarks/sparse&quot;,
+      &quot;tests&quot;: &quot;shell benchmark：在 USE_MKL=1/0 下对比 sparse SpMM/SpMV 性能，不对应单一 source 文件夹。&quot;
+    },
+    {
+      &quot;folder&quot;: &quot;test 基础设施（test/conftest.py、test/pytest_shard_custom.py、pytest.ini）&quot;,
+      &quot;tests&quot;: &quot;pytest 分片、rerun XML、硬件分类过滤和测试选择等测试运行器基础设施，不是产品行为。&quot;
+    }
+  ],
+  &quot;untested&quot;: []
+}
+</code></pre>
+<h2>3. Read one real test by its arrange-act-assert shape</h2>
+<pre><code class="language-json">[
+  {
+    &quot;idiom&quot;: &quot;unit test&quot;,
+    &quot;location&quot;: &quot;test/test_inspect_utils.py:37&quot;,
+    &quot;code&quot;: &quot;    def test_positional_or_keyword_and_defaults(self):\n        def f(a, b=1, c=2):\n            pass\n\n        sig = inspect.signature(f)\n        self._assert_fast_bind_matches_sig_bind(sig, (10,), {\&quot;c\&quot;: 3})\n        self._assert_fast_bind_matches_sig_bind(sig, (10, 20), {})\n        self._assert_fast_bind_matches_sig_bind(sig, (), {\&quot;a\&quot;: 1})&quot;,
+    &quot;orientation&quot;: &quot;先构造一个带默认值的普通函数并取出它的签名，再用三组不同参数分别调用 `_fast_bind`，最后通过共享断言助手确认它和 Python 自带的 `Signature.bind` 结果一致。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;integration test&quot;,
+    &quot;location&quot;: &quot;test/test_gpu_trace.py:34&quot;,
+    &quot;code&quot;: &quot;    def test_event_creation_callback(self, device):\n        self.gpu_trace.register_callback_for_event_creation(self.mock)\n\n        event = torch.get_device_module(device).Event()\n        event.record()\n        self.mock.assert_called_once_with(event._as_parameter_.value)&quot;,
+    &quot;orientation&quot;: &quot;先把一个 mock（替身对象）注册成 GPU 事件创建回调，再真的创建一个设备事件并记录它，最后断言回调收到的是该事件的底层句柄。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;end-to-end test&quot;,
+    &quot;location&quot;: &quot;test/test_functional_autograd_benchmark.py:63&quot;,
+    &quot;code&quot;: &quot;    def test_fast_tasks(self, device):\n        fast_tasks = [\n            \&quot;resnet18\&quot;,\n            \&quot;ppl_simple_reg\&quot;,\n            \&quot;ppl_robust_reg\&quot;,\n            \&quot;wav2letter\&quot;,\n            \&quot;transformer\&quot;,\n            \&quot;multiheadattn\&quot;,\n        ]\n\n        benchmark_device = torch.device(device)\n        gpu = -1 if benchmark_device.type == \&quot;cpu\&quot; else benchmark_device.index or 0\n        for task in fast_tasks:\n            self._test_runner(task, gpu)&quot;,
+    &quot;orientation&quot;: &quot;先列出几个快速基准模型，再按当前设备决定 GPU 编号，然后逐个调用 `_test_runner` 启动外部基准脚本并检查它成功退出且写出了结果文件。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;test-data factory&quot;,
+    &quot;location&quot;: &quot;benchmarks/fastrnns/conftest.py:6&quot;,
+    &quot;code&quot;: &quot;default_rnns = [\&quot;cudnn\&quot;, \&quot;aten\&quot;, \&quot;py\&quot;]\ndefault_cnns = [\&quot;resnet18\&quot;, \&quot;resnet50\&quot;]\nall_nets = default_rnns + default_cnns\n\n\ndef pytest_generate_tests(metafunc):\n    if metafunc.cls.__name__ == \&quot;TestBenchNetwork\&quot;:\n        metafunc.parametrize(\&quot;net_name\&quot;, all_nets, scope=\&quot;class\&quot;)&quot;,
+    &quot;orientation&quot;: &quot;先把 RNN 和 CNN 名称合并成测试数据集合，再在 pytest 收集测试时只给 `TestBenchNetwork` 按类参数化 `net_name`；这样同一组测试会自动跑遍每个网络名。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;shared-setup&quot;,
+    &quot;location&quot;: &quot;test/test_dynamic_spec_make_fx.py:70&quot;,
+    &quot;code&quot;: &quot;    def setUp(self):\n        super().setUp()\n        _reset_uid_counter()\n\n    def test_no_params_spec_short_circuits(self):\n        def f(x):\n            return x + 1\n\n        gm = make_fx(\n            f,\n            tracing_mode=\&quot;fake\&quot;,\n            dynamic_shapes=ShapesSpec(),\n        )(torch.randn(4, 5))\n\n        # No ShapeVars declared -&gt; dims remain static.\n        shape = _first_tensor_placeholder_shape(gm)\n        self.assertEqual(int(shape[0]), 4)\n        self.assertEqual(int(shape[1]), 5)&quot;,
+    &quot;orientation&quot;: &quot;`setUp` 在每个测试前重置全局 `IntVar` uid 计数器，避免测试互相污染；测试本身用空 `ShapesSpec()` 追踪一个函数，最后断言没有声明动态维度时形状保持静态。&quot;
+  },
+  {
+    &quot;idiom&quot;: &quot;module test&quot;,
+    &quot;location&quot;: &quot;.github/scripts/test_pytest_caching_utils.py:7&quot;,
+    &quot;code&quot;: &quot;    def test_merged_lastfailed_content_with_overlap(self) -&gt; None:\n        last_failed_source = {\n            \&quot;tools/tests/test_foo.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_foo.py::test_num2\&quot;: True,\n            \&quot;tools/tests/test_bar.py::test_num1\&quot;: True,\n        }\n        last_failed_dest = {\n            \&quot;tools/tests/test_foo.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_car.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_car.py::test_num2\&quot;: True,\n        }\n        last_failed_merged = {\n            \&quot;tools/tests/test_foo.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_foo.py::test_num2\&quot;: True,\n            \&quot;tools/tests/test_bar.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_car.py::test_num1\&quot;: True,\n            \&quot;tools/tests/test_car.py::test_num2\&quot;: True,\n        }\n\n        merged = _merged_lastfailed_content(last_failed_source, last_failed_dest)\n        self.assertEqual(merged, last_failed_merged)&quot;,
+    &quot;orientation&quot;: &quot;先准备两份有重叠项的 `lastfailed` 字典，再调用缓存合并函数，最后断言重叠项只保留一份、两份里的其他失败项都进入合并结果。&quot;
+  }
+]
+</code></pre>
+
+</body>
+</html>

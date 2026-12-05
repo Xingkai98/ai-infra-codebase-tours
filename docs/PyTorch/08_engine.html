@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Engine</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 8: Engine</h1>
+<h2>一行 <code>loss.backward()</code> 之后的静默</h2>
+<p>第 7 章我们把 <a href="07_dataloader.html">DataLoader</a> 拆到了底：它负责把第 17 页到第 80 页装订成一批，按新的顺序、用几个进程同时备菜。训练循环于是能顺畅地跑到第二行：</p>
+<pre><code class="language-python">for x, y in loader:
+    pred = model(x)
+    loss = criterion(pred, y)
+    loss.backward()          # ← 就是这一行
+    optimizer.step()
+    optimizer.zero_grad()
+</code></pre>
+<p>现在请把目光停在这一行上。它没有返回值，没有参数说明&quot;对谁求导&quot;，也没有打印任何东西。可只要它执行完，模型里三层 <code>Linear</code> 的 <code>weight</code> 和 <code>bias</code>，一共六个张量，它们的 <code>.grad</code> 就都填好了正确的数值。</p>
+<p>这中间发生了什么？换句话说：</p>
+<ol>
+<li><code>loss</code> 只是一个标量张量，它凭什么知道自己是经由哪些运算、从哪些权重算出来的？</li>
+<li>知道了之后，是谁在图上走？按什么顺序走？</li>
+<li>同一个权重被用了两次，为什么梯度是相加而不是覆盖？</li>
+</ol>
+<p>第 1 章我们说 <a href="01_tensor.html">Tensor</a> 是一张能参与运算的电子表格。这一章要补上它背面那一层：<strong>每张表在参与运算时，还顺手记了一张&quot;我是怎么被算出来的&quot;的路线单</strong>。而负责沿着这张路线单把包裹送回去的，就是 <code>Engine</code>。</p>
+<p>先垫一句：<strong><code>Engine</code> 像一支物流回程车队。前向的时候，货车把货物从仓库（叶子张量）一站站送到客户手里（<code>loss</code>）；反向的时候，车队沿着同一条路线倒着开，把&quot;误差包裹&quot;从客户那里一站站送回每个仓库，同一个仓库收到几个包裹就全部堆进收货口（<code>.grad</code>）。</strong></p>
+<h2>路线单是前向时就写好的</h2>
+<p>很多人以为反向传播时 Engine 才去&quot;分析图&quot;。不是。图在 forward 的那一刻就已经长出来了。</p>
+<p>看这段代码：</p>
+<pre><code class="language-python">w = torch.randn(3, requires_grad=True)
+x = torch.randn(3)
+y = (w * x).sum()
+</code></pre>
+<p><code>w * x</code> 执行时，<a href="03_dispatcher.html">Dispatcher</a> 按 <a href="02_dispatchkeyset.html">DispatchKeySet</a> 找到一个 <code>AutogradCPU</code> 的包装 kernel。这个 kernel 做两件事：先用真正的 CPU kernel 算出数值结果，然后新建一个反向节点（C++ 里叫 <code>Node</code>，Python 里你看到的是 <code>grad_fn</code>），把&quot;我的输入是 <code>w</code> 和 <code>x</code>&quot;记在它的 <code>next_edges()</code> 上，最后把这个节点挂到结果张量的 <code>TensorImpl</code> 上。</p>
+<p>所以 <code>y.grad_fn</code> 不为空，<code>y.grad_fn.next_functions</code> 指向 <code>mul</code> 和 <code>sum</code> 的节点，一层层往回指到 <code>w</code>。这就是计算图——它不是一个显式构造的数据结构，而是<strong>一堆张量通过 <code>grad_fn</code> 指针互相牵着形成的一张有向无环图</strong>。</p>
+<p><code>torch/csrc/autograd/engine.h:5</code> 的注释把 Engine 的职责写得很直白：</p>
+<blockquote>
+<p>Engine implements backpropagation from output variables and their gradients to &quot;root&quot; variables (variables created by the user with requires_grad=True).</p>
+</blockquote>
+<p>注意 &quot;and their gradients&quot; 这半句。Engine 的输入不只是&quot;哪个张量&quot;，还有&quot;这个张量上的初始梯度是多少&quot;。这就是为什么 <code>backward()</code> 对非标量张量会要求你传 <code>grad_tensors</code>——它需要那个起点。对 <code>loss</code> 这种标量，<code>torch/autograd/__init__.py</code> 里的 <code>_make_grads</code> 会悄悄补上一个 <code>torch.ones_like(loss)</code>，相当于&quot;最终误差对自身求导等于 1&quot;。</p>
+<h2>三个数据结构，撑起一次反向</h2>
+<p>Engine 的代码不长，但里面有三样东西必须分清，否则后面全乱。</p>
+<p><strong>第一个是 <code>Node</code>。</strong> 它就是前向时挂上去的反向节点，一个节点对应一个算子（<code>mul</code>、<code>sum</code>、<code>relu</code>、<code>linear</code>……）。节点知道自己的 <code>next_edges()</code>——也就是&quot;我的梯度该往哪几个上游送&quot;。</p>
+<p><strong>第二个是 <code>GraphTask</code>。</strong> 它代表<strong>一次 <code>backward()</code> 调用</strong>的全局状态。你可以把它想成本次配送任务的调度板：上面记着每个节点&quot;还差几个包裹才凑齐&quot;，还记着这次要不要保留图、要不要建高阶图。<code>torch/csrc/autograd/engine.h:157</code> 附近的 <code>execute</code> 系列函数，做的就是创建并驱动一个 <code>GraphTask</code>。</p>
+<p><strong>第三个是 <code>NodeTask</code>。</strong> 它才是真正在队列里流动的东西：</p>
+<pre><code class="language-cpp">struct NodeTask {
+  std::weak_ptr&lt;GraphTask&gt; base_;
+  c10::intrusive_ptr&lt;Node&gt; fn_;
+  InputBuffer inputs_;
+  bool isShutdownTask_;
+};
+</code></pre>
+<p><code>torch/csrc/autograd/engine.h:62</code></p>
+<p>一个 <code>NodeTask</code> = &quot;请对 <code>fn_</code> 这个节点执行反向，它的输入梯度已经攒在 <code>inputs_</code> 里了&quot;。<code>inputs_</code> 的类型是 <code>InputBuffer</code>，这个类型很关键，下一节专门说。</p>
+<h2><code>InputBuffer</code>：梯度相加就发生在这一格</h2>
+<p>先回答开场第三个问题：<code>y = w * w</code>（同一个张量用两次），为什么 <code>w.grad</code> 是 <code>2w</code>？</p>
+<p>因为 Engine 从来不是&quot;算出一个梯度就立刻写进 <code>.grad</code>&quot;。它先把梯度<strong>送到目标节点的输入缓冲区</strong>，攒着。一个节点有两条边指向它，就有两个 <code>NodeTask</code> 往同一个 <code>InputBuffer</code> 里塞东西；第二个塞进来时，发现这一格已经有值，就执行加法（准确说是 <code>+=</code>，走的是 <code>Tensor</code> 的加法算子）。</p>
+<p>等这个节点的所有输入都到齐了（靠 <code>GraphTask</code> 里的依赖计数判断），才把它打包成一个新的 <code>NodeTask</code> 推进队列。所以：</p>
+<ul>
+<li><strong>相加发生在 <code>InputBuffer</code> 里</strong>，不在 <code>.grad</code> 里；</li>
+<li><code>.grad</code> 只在叶子节点上被写一次（可能多次累加，如果你不 <code>zero_grad</code> 的话）；</li>
+<li>&quot;到齐才执行&quot;保证了每个节点只被算一次，不会重复计算。</li>
+</ul>
+<p>这就像物流站点的收货口：同一个仓库今天收到三批货，不是每来一批就入库一次，而是三批都到齐、点清件数后一次性入库。</p>
+<h2><code>ReadyQueue</code>：不是先进先出，是&quot;最急的先走&quot;</h2>
+<p>队列听起来应该是 FIFO。但 <code>ReadyQueue</code> 是一个 <code>std::priority_queue</code>，用的是自定义比较器：</p>
+<pre><code class="language-cpp">if (t2.isShutdownTask_) return true;
+else if (!t1.fn_ || t1.isShutdownTask_) return false;
+else if (!t2.fn_) return true;
+else if (t1.getReentrantDepth() == t2.getReentrantDepth())
+  return t1.fn_-&gt;sequence_nr() &lt; t2.fn_-&gt;sequence_nr();
+else return t1.getReentrantDepth() &lt; t2.getReentrantDepth();
+</code></pre>
+<p><code>torch/csrc/autograd/engine.h:100</code> 附近</p>
+<p>三个优先级从高到低：</p>
+<ol>
+<li><strong>shutdown 任务最优先</strong>——Engine 要退出了，先把队列清空。</li>
+<li><strong>重入深度小的优先</strong>。重入（reentrant）指的是你在一个反向节点里又调了一次 <code>backward()</code>，比如 <code>gradgradcheck</code>、或者自定义 <code>Function</code> 里手动求二阶导。深度小的先跑，避免把线程栈撑爆。</li>
+<li><strong>同深度下，<code>sequence_nr</code> 大的优先</strong>。这个数字是节点创建时分配的单调递增序号，前向越晚创建的越大。反向时越靠后的节点应该越先执行——所以按序号<strong>降序</strong>出队。</li>
+</ol>
+<p>这一条就是&quot;反向传播必须按拓扑序&quot;的落地方式。Engine 不需要事先做拓扑排序，它靠&quot;依赖计数 + 优先级队列&quot;在运行时自然得到正确的顺序。</p>
+<h2>一次完整的配送</h2>
+<p>把上面几块拼起来，一次 <code>loss.backward()</code> 的路径是这样的：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User Code
+    participant E as Engine
+    participant G as GraphTask
+    participant Q as ReadyQueue
+    participant N as Node
+
+    U->>E: call backward on loss
+    E->>G: count dependencies from root
+    G->>Q: push root node task
+    Q->>E: pop highest priority task
+    E->>N: evaluate with accumulated input buffer
+    N->>Q: push next edges that are ready
+    Q->>E: pop next task
+    E->>U: return when queue is empty
+</pre>
+<p>逐格看：</p>
+<p><strong>第一步，<code>compute_dependencies</code>。</strong> 从一个或多个 root 节点出发做一次 DFS，统计图里每个节点被多少条边依赖。这一步只数数，不算梯度。为什么需要？因为后面靠&quot;计数减到 0&quot;来判断&quot;包裹到齐了&quot;。</p>
+<p><strong>第二步，塞入起始梯度。</strong> 对 <code>loss</code> 而言，起始梯度是 <code>ones_like(loss)</code>。这个 <code>NodeTask</code> 被推进 root 对应的 ready queue。</p>
+<p><strong>第三步，主循环。</strong> 线程从队列里 <code>pop()</code> 出一个 <code>NodeTask</code>，调 <code>evaluate_function</code>。里面会调 <code>fn_-&gt;apply(inputs)</code>，拿到 <code>variable_list</code> 形式的输出梯度，然后按 <code>fn_-&gt;next_edges()</code> 分发出去，同时把目标节点的依赖计数减一。减到 0 的，打包成新的 <code>NodeTask</code> 入队。</p>
+<p><strong>第四步，写 <code>.grad</code>。</strong> 当目标节点是叶子（没有 <code>grad_fn</code>，也就是用户用 <code>requires_grad=True</code> 直接创建的张量，或者 <code>nn.Parameter</code>），<code>evaluate_function</code> 会把梯度累加到它的 <code>.grad</code> 上，而不是继续往前送。这就是 <code>accumulate_grad</code> 那条路径。</p>
+<p><strong>第五步，收尾。</strong> 队列空了、<code>outstanding_tasks_</code> 归零，<code>execute</code> 返回。此时所有该填的 <code>.grad</code> 都填好了。</p>
+<h2>为什么要有多个队列</h2>
+<p><code>Engine</code> 里有个成员：</p>
+<pre><code class="language-cpp">std::vector&lt;std::shared_ptr&lt;ReadyQueue&gt;&gt; device_ready_queues_;
+</code></pre>
+<p><code>torch/csrc/autograd/engine.h:230</code> 附近</p>
+<p>注意是&quot;队列们&quot;。每个 device 一个，CPU 还有自己的一份线程本地队列。原因是反向 kernel 也得分设备执行：一个节点的梯度如果在 CUDA 上算，那就必须回到 CUDA 的线程上跑，不能随便丢给 CPU 线程池。这跟第 4 章 <a href="04_dispatchstub.html">DispatchStub</a> 里的&quot;同一个菜单、不同灶具&quot;是同一个道理，只是这里分的是<strong>执行线程的归属</strong>，不是指令集。</p>
+<p>所以 Engine 在启动时会为每个 device 起一组 worker 线程（<code>thread_main</code>），每个线程死循环地从自己的 <code>ReadyQueue</code> 里 <code>pop()</code>。CPU 侧则是用调用 <code>backward()</code> 的那个线程，加上重入时临时起的新线程。</p>
+<p>这里有个很实际的设计细节：<code>torch/csrc/autograd/engine.h:41</code> 定义了</p>
+<pre><code class="language-cpp">static constexpr int MAX_DEPTH = 60;
+</code></pre>
+<p>意思是重入反向最多嵌套 60 层，超过就切换到新线程，避免一次持有太多锁被 TSAN 判死锁。这是个用&quot;换栈&quot;换&quot;安全&quot;的典型妥协——60 这个数字不是数学推导出来的，是踩过坑之后拍的。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么用&quot;依赖计数 + 就绪队列&quot;，而不是一次性拓扑排序？</strong></p>
+<p>拓扑排序需要先把整个图遍历一遍、算出一个线性顺序，然后严格按顺序执行。问题是：PyTorch 的图是可以被 <code>create_graph=True</code> 动态扩展的（高阶导），而且反向过程中用户可能通过 hook 插入新节点。一次静态排序根本不成立。依赖计数是增量的：节点什么时候凑齐什么时候跑，图变了也不影响。代价是每次分发都要做一次原子减一和一次哈希查找，这部分开销在 GPU 上被 kernel 时间淹没，但在小算子上确实可见。</p>
+<p><strong>为什么 <code>InputBuffer</code> 用可变缓冲而不是函数式拼接？</strong></p>
+<p>函数式拼接（每次 <code>torch.cat</code>）会生成一堆中间张量，内存瞬间翻倍。可变缓冲直接在原地 <code>+=</code>，峰值内存只跟最大 fan-in 有关。代价是它不可重入：如果两个线程同时往同一个 buffer 里写，需要加锁。Engine 用&quot;依赖计数保证只有一个线程能触发该节点&quot;绕开了这个问题，但这要求计数逻辑绝对正确，一旦有 bug 就变成数据竞争。</p>
+<p><strong>为什么 <code>.grad</code> 是累加而不是覆盖？</strong></p>
+<p>因为梯度下降在数学上就是&quot;所有路径的贡献求和&quot;。这一层语义交给了 Engine 而不是 <a href="09_optimizer.html">Optimizer</a>，所以用户如果忘记 <code>zero_grad()</code>，第二步就会拿到 <code>g1 + g2</code>，训练直接跑偏。这是个<strong>故意不做得太贴心</strong>的选择：把累加暴露出来，让&quot;梯度累积&quot;这个技巧（小 batch 攒大 batch）成为可能。代价是新手最常犯的错就是忘了清零。</p>
+<p><strong>多线程的代价是什么？</strong></p>
+<p>每个 device 一组线程，意味着 Engine 是个长期存活的对象（<code>get_default_engine()</code> 返回进程级单例），<code>stop()</code> 必须显式调用。另外 <code>ReadyQueue</code> 的 <code>pop()</code> 里有一把 <code>std::mutex</code> 和条件变量，图中节点很多时队列本身会成为热点。实践中大多数模型的反向时间是 GPU-bound，队列争用被掩盖了；但如果你在 CPU 上跑一个几千个 elementwise 小算子的图，这部分开销就浮出水面了。</p>
+<p><strong><code>retain_graph</code> 到底保留了什么？</strong></p>
+<p>保留的是那张由 <code>grad_fn</code> 指针串起来的图结构，以及各个节点里 <code>SavedVariable</code> 缓存的中间激活值。默认 <code>retain_graph=False</code>，是因为这些缓存往往跟激活值一样大——不释放的话，第二个 epoch 就开始 OOM。这也是为什么&quot;第二次 <code>backward()</code> 报错&quot;其实是个保护，而不是 bug。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>loss.backward()</code> 没有参数，怎么知道该对谁求导？</strong></p>
+<p>答：图在前向时就建好了，<code>loss.grad_fn</code> 指向产生它的节点，顺着 <code>next_edges()</code> 一路能走到所有 <code>requires_grad=True</code> 的叶子。<code>backward()</code> 做的事情只是：以 <code>loss</code> 为 root 遍历这张图，找到所有叶子，把梯度沿边送回去。对非标量输出，PyTorch 要求你显式给 <code>grad_tensors</code>，因为&quot;雅可比矩阵&quot;没法隐式定成一个标量起点；标量则默认用 <code>ones_like</code> 补上。</p>
+<p>常见误区：以为 <code>backward()</code> 会&quot;搜索&quot;哪些张量需要梯度。实际上它只沿着图的边找，没有建图的张量（比如在 <code>torch.no_grad()</code> 里算出来的）根本不在图上，永远拿不到梯度。</p>
+<p><strong>Q2：<code>y = w * w</code>，为什么 <code>w.grad</code> 是 <code>2w</code>？</strong></p>
+<p>答：反向时 <code>mul</code> 节点会向两条边都发梯度。两条边都指向同一个 <code>w</code> 的叶子节点，于是两个 <code>NodeTask</code> 会往同一个 <code>InputBuffer</code> 里塞；第二份到达时执行 <code>+=</code>，得到 <code>w + w</code>。关键点是累加发生在缓冲区，不是 <code>.grad</code>。</p>
+<p>常见误区：答成&quot;PyTorch 检测到重复就特殊处理&quot;。没有特殊路径，就是普通的加法，只不过发生得很早。</p>
+<p><strong>Q3：<code>retain_graph=False</code> 之后，第二次 <code>backward()</code> 为什么报错？</strong></p>
+<p>答：图结构其实还在（节点对象没那么快被回收），被释放的是节点里 <code>SavedVariable</code> 缓存的中间激活值——那些值在反向计算里是必需的。第二次跑时 <code>unpack()</code> 会抛 &quot;Trying to backward through the graph a second time&quot;。如果要多次反向（比如 GAN 里），必须 <code>retain_graph=True</code>，并且自己承担内存代价。</p>
+<p>常见误区：以为 <code>retain_graph=False</code> 会把整个计算图对象删掉。删的是缓存，不是结构。</p>
+<p><strong>Q4：反向传播为什么要多线程？<code>device_ready_queues_</code> 解决什么问题？</strong></p>
+<p>答：反向 kernel 有设备归属。CUDA 上的 kernel 必须在 CUDA 流里执行，而 CPU 线程不能直接调度 GPU 流。Engine 为每个 device 起一组 worker 线程和一条 <code>ReadyQueue</code>，节点被分派到对应设备的队列里。这样多个设备的反向可以并行推进，也避免了一条全局队列上所有线程互相抢锁。</p>
+<p>常见误区：以为多线程是为了&quot;并行计算同一个节点&quot;。不是，同一个节点永远只被算一次，多线程是为了让不同设备的节点能同时跑。</p>
+<p><strong>Q5：<code>create_graph=True</code> 时 Engine 有什么不一样？</strong></p>
+<p>答：反向过程中产生的每一步运算本身就是可微的算子，所以它们会再建一层图（二阶图），写进 <code>.grad</code> 的梯度上带 <code>grad_fn</code>。Engine 里对应的是 <code>reentrant</code> 路径——反向节点内部又调 <code>backward()</code>。这也是 <code>MAX_DEPTH = 60</code> 和&quot;重入时另起线程&quot;存在的理由：栈会一层层加深，需要兜底。代价是内存和编译时间都上一个量级，所以 <code>gradgradcheck</code> 只在测试里跑。</p>
+<p>常见误区：把 <code>create_graph=True</code> 跟 <code>retain_graph=True</code> 混为一谈。前者是&quot;反向的产物也要能再求导&quot;，后者是&quot;这次反向用到的缓存别释放&quot;，两个开关正交。</p>
+<h2>下一站：谁来用这些梯度</h2>
+<p>到这里，六个张量的 <code>.grad</code> 都已经写好了。Engine 的任务结束了——它只负责把包裹送到仓库门口，不负责卸货。真正拿着这些梯度去改权重的是下一个角色：它要知道学习率、动量、权重衰减，还要知道怎么把几百个参数分组批量更新。</p>
+<p>下一章 <a href="09_optimizer.html">Optimizer</a>，我们接着看这场训练的最后一环。</p>
+<nav class="bottom"><span><a href="07_dataloader.html">← DataLoader</a></span><span><a href="09_optimizer.html">Optimizer →</a></span></nav>
+</body>
+</html>

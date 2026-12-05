@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>基础设施与部署 — PyTorch</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../../index.html">← 源码巡览总览</a><a href="../index.html">← 目录</a></nav>
+<h1>基础设施与部署 — PyTorch</h1>
+<blockquote>
+<p>Lens：<code>ch15-infrastructure</code> · 模型 <code>deepseek-flash</code> · 2026-12-06
+选读文件：24 个（.ci/docker/build.sh, .ci/pytorch/docker-build-test.sh, .github/workflows/docker-builds-experimental.yml, .github/workflows/docker-builds.yml, .ci/docker/almalinux/build.sh, .ci/docker/manywheel/build.sh, .ci/docker/manywheel/s390_scripts/build.sh, .ci/docker/manywheel/s390_scripts/build_utils.sh…）</p>
+</blockquote>
+<h2>1. Ask the LLM to map the five files, read two ways</h2>
+<p>先给结论：这批文件不是“部署一个 Web 应用”的仓库，而是 <strong>PyTorch 的 CI / 构建基础设施</strong>。<br />
+(A) 侧有完整的 GitHub Actions + Docker 镜像构建/发布链；(B) 侧没有应用部署代码，最接近的是“构建 PyTorch 二进制包 / 第三方包并上传制品”的脚本。</p>
+<table>
+<thead>
+<tr>
+<th>#</th>
+<th>问题</th>
+<th>文件</th>
+<th>最显眼的数量</th>
+<th>读数</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>1</td>
+<td>什么在跑？</td>
+<td><code>.github/workflows/docker-builds.yml</code>；<code>.github/workflows/docker-builds-experimental.yml</code></td>
+<td>2 个 workflow；主 matrix 有 39 个镜像组合（33 个 x86 + 6 个 arm64），实验 workflow 有 1 个 riscv64 交叉镜像</td>
+<td><strong>(A) 跑平台本身</strong>：没有常驻服务，跑的是 CI jobs 和 remote BuildKit</td>
+</tr>
+<tr>
+<td>2</td>
+<td>镜像 / 构建？</td>
+<td><code>.ci/docker/build.sh</code></td>
+<td>1 个镜像构建分发脚本；6 类 Dockerfile 路径：<code>ubuntu</code>、<code>ubuntu-rocm</code>、<code>ubuntu-xpu</code>、<code>linter-cuda</code>、<code>linter</code>、<code>ubuntu-cross-riscv</code>；多个硬编码镜像 tag 分支</td>
+<td><strong>(A) 构建平台自己的 CI 镜像</strong>；不是部署应用</td>
+</tr>
+<tr>
+<td>3</td>
+<td>CI？</td>
+<td><code>.github/workflows/docker-builds.yml</code>；<code>.github/scripts/generate_ci_workflows.py</code> + <code>.github/templates/*.j2</code></td>
+<td>2 个手写 Docker workflow；1 个生成器从 3 个 Jinja 模板生成 6 个 binary workflow</td>
+<td><strong>(A) 平台自身的构建/检查/发布流水线</strong></td>
+</tr>
+<tr>
+<td>4</td>
+<td>部署？</td>
+<td>没有应用部署文件；最接近的是 <code>.github/workflows/docker-builds.yml</code> 推 ECR/GHCR，和 <code>.github/scripts/upload_aws_ossci.sh</code> 上传 S3</td>
+<td>2 个镜像仓库：ECR、GHCR；1 个 S3 上传脚本，默认 <code>dry-run</code></td>
+<td><strong>(A) 发布 CI 镜像/制品；B 为空</strong>，因为没有应用服务要滚动发布</td>
+</tr>
+<tr>
+<td>5</td>
+<td>配置 &amp; 密钥？</td>
+<td><code>.github/workflows/docker-builds.yml</code> 的 <code>env:</code> / <code>secrets:</code> / <code>permissions:</code>；<code>.github/scripts/s390x-ci/self-hosted-builder/helpers/app_token.sh</code></td>
+<td>4 个 registry/AWS 环境变量；OIDC role；<code>GHCR_PAT</code> / <code>GITHUB_TOKEN</code>；GitHub App 的 <code>APP_ID</code> / <code>INSTALL_ID</code> / <code>APP_PRIVATE_KEY</code></td>
+<td><strong>(A) 平台配置与认证</strong></td>
+</tr>
+</tbody>
+</table>
+<h2>两个真正要回答的问题</h2>
+<h3>1. 配置在哪？</h3>
+<p>主要在：</p>
+<ul>
+<li><code>.github/workflows/*.yml</code>：GitHub Actions 的入口配置。</li>
+<li><code>.github/templates/*.j2</code> + <code>.github/scripts/generate_ci_workflows.py</code>：二进制构建 workflow 是模板生成的。</li>
+<li><code>.ci/docker/build.sh</code> 的 <code>case</code> 分支：镜像名本身就编码了很多配置，例如 <code>cuda13.2</code>、<code>py3.12</code>、<code>gcc11</code>、<code>rocm</code>、<code>xpu</code>、<code>aarch64</code>。</li>
+<li>构建脚本里的环境变量：如 <code>BUILD_ENVIRONMENT</code>、<code>DESIRED_CUDA</code>、<code>PACKAGE_TYPE</code>、<code>DOCKER_IMAGE</code>。</li>
+</ul>
+<p>密钥不在 <code>.env</code> 里，而在 GitHub Actions 的 <code>secrets</code>、<code>docker-build</code> environment、AWS OIDC role，以及 GitHub App token 脚本里。</p>
+<h3>2. 部署逻辑在哪跑？</h3>
+<p>在 GitHub Actions runner 上编排，真正构建在 <strong>remote BuildKit</strong> 上：</p>
+<ul>
+<li><code>.ci/docker/build.sh</code> 调 <code>docker buildx build</code>。</li>
+<li>带 <code>REMOTE_BUILDKIT</code> / <code>WITH_PUSH</code> 时直接 <code>--push</code> 到 ECR。</li>
+<li>再用 <code>docker buildx imagetools create</code> 镜像到 GHCR。</li>
+<li>二进制包由 <code>.github/scripts/upload_aws_ossci.sh</code> 上传 S3。</li>
+</ul>
+<p>没有 Kubernetes、Terraform、Ansible、Compose、Procfile、systemd 这些应用部署执行层。</p>
+<h2>两读法归纳</h2>
+<h3>(A) 跑平台本身的配置</h3>
+<ul>
+<li>控制面：<code>.github/workflows/docker-builds.yml</code>、<code>.github/workflows/docker-builds-experimental.yml</code></li>
+<li>镜像工厂：<code>.ci/docker/build.sh</code>、<code>.ci/docker/almalinux/build.sh</code>、<code>.ci/docker/manywheel/build.sh</code></li>
+<li>远程构建重试：<code>.github/scripts/build_with_remote_buildkit.sh</code></li>
+<li>认证：<code>.github/scripts/s390x-ci/self-hosted-builder/helpers/app_token.sh</code>、<code>gh_token_generator.sh</code>、<code>gh_cat_token.sh</code></li>
+<li>配置生成：<code>.github/scripts/generate_ci_workflows.py</code> + <code>.github/templates/linux_binary_build_workflow.yml.j2</code></li>
+</ul>
+<h3>(B) 平台跑的东西</h3>
+<p>严格说，<strong>B 侧为空</strong>：没有“部署一个应用”的代码。<br />
+最接近的是构建产物：</p>
+<ul>
+<li><code>.ci/pytorch/build.sh</code>：构建 PyTorch 二进制。</li>
+<li><code>.ci/pytorch/binary_windows_build.sh</code>、<code>.ci/pytorch/macos-build.sh</code>、<code>.ci/pytorch/win-build.sh</code>：各平台构建入口。</li>
+<li><code>.ci/flash-attention/build.sh</code>、<code>.ci/magma/build_magma.sh</code>：构建第三方 wheel / conda 包。</li>
+<li><code>.ci/docker/manywheel/s390_scripts/build.sh</code> + <code>build_utils.sh</code>：在镜像构建过程中编译 Python、OpenSSL、curl、patchelf、auditwheel。</li>
+</ul>
+<p>这些是“构建/发布制品”，不是“启动线上服务”。</p>
+<h2>缺失项说明</h2>
+<p>没有 <code>docker-compose.yml</code>、Kubernetes manifests、<code>Procfile</code>、systemd unit、Terraform、Ansible、<code>.env</code>。<br />
+这说明该仓库不负责运行线上服务；这里的“部署”更准确地说是<strong>发布 CI 镜像和 PyTorch 构建产物</strong>。</p>
+<p>注意：输入里只有调用 Dockerfile 的 <code>build.sh</code>，没有 Dockerfile 正文；所以能看清构建入口和产物，但不能逐层审查镜像内容。</p>
+<h2>2. Open each of the five files, in boot order</h2>
+<p>下面按“启动/构建/发布/上传/环境”五段来读；这个仓库不是常驻 Web 服务，所以部分问题用 CI/制品发布术语回答。</p>
+<p><strong>1（What runs）：没有 Compose/k8s/Procfile；真正“跑起来”的是 <code>.github/workflows/docker-builds.yml</code> 里的 39 个镜像构建作业。</strong>
+给出的文件里没有长期运行的服务定义，所以这个仓库更像“镜像工厂”的流水线，而不是一个上线后一直跑着的网站。<code>docker-builds.yml</code> 在 push 到 <code>main</code>/<code>release/*</code>、<code>ciflow/docker/*</code> 标签、手动触发和每周三 <code>1 3 * * 3</code> 时运行（<code>.github/workflows/docker-builds.yml:4</code>、<code>:16</code>）；<code>check-ci</code> 先做门禁，随后 <code>docker-build</code> 用 33 个基础镜像名加 6 个 ARM64 include 条目展开矩阵（<code>:34</code>、<code>:38</code>、<code>:54</code>、<code>:91</code>）。它说明团队维护的是大量 PyTorch CI 镜像组合，覆盖 CUDA、ROCm、XPU、linter、TPU 等，而不是一个通用应用镜像。没有 Compose/k8s 的缺席也意味着：这里没有生产服务的滚动发布/回滚，只有 CI 构建产物。</p>
+<p><strong>2（Image/build）：<code>.ci/docker/build.sh</code> 用 35 个命名 case 分支把镜像名翻译成 Dockerfile 和版本变量。</strong>
+下一张卡转到“每个镜像到底怎么构建”的问题，这个文件负责选 Dockerfile 和 build-arg 的原材料。它先从镜像名解析 Ubuntu 版本，默认 <code>DOCKERFILE=&quot;${OS}/Dockerfile&quot;</code>，遇到 rocm/xpu/linter/riscv 时改指到 <code>ubuntu-rocm/Dockerfile</code>、<code>ubuntu-xpu/Dockerfile</code>、<code>linter/Dockerfile</code> 等（<code>.ci/docker/build.sh:70</code>、<code>:72</code>、<code>:77</code>、<code>:83</code>）。例如 <code>pytorch-linux-jammy-cuda12.6-cudnn9-py3.11-gcc11</code> 会设置 <code>CUDA_VERSION=12.6.3</code>、<code>ANACONDA_PYTHON_VERSION=3.11</code>、<code>GCC_VERSION=11</code>（<code>:96</code>），而 <code>pytorch-linux-noble-rocm-preview-py3.11</code> 会从 <code>rocm-preview.txt</code> 读取 ROCm 版本并打开 <code>MORI</code>（<code>:224</code>）。这说明团队把“硬件/OS/Python/编译器组合”当成一等配置，靠显式 case 而不是隐式约定来保持可审计。</p>
+<p><strong>3（What builds and publishes）：<code>.github/workflows/docker-builds.yml</code> 负责把镜像发到 2 个 registry：ECR 与 GHCR。</strong>
+上一张卡讲的是“怎么构建”，这张卡讲“构建完怎么发布”：工作流在 <code>env</code> 里固定 <code>ECR_REGISTRY=308535385114.dkr.ecr.us-east-1.amazonaws.com</code>、<code>ECR_REPOSITORY=pytorch/ci-image</code>、<code>GHCR_REPOSITORY=ghcr.io/pytorch/ci-image</code>（<code>.github/workflows/docker-builds.yml:24</code>、<code>:25</code>、<code>:26</code>）。登录 ECR 用 OIDC 角色 <code>arn:aws:iam::308535385114:role/arc</code>，登录 GHCR 用 <code>secrets.GHCR_PAT</code> 或 <code>secrets.GITHUB_TOKEN</code>（<code>:122</code>、<code>:125</code>、<code>:133</code>、<code>:142</code>）。<code>Build and push to ECR</code> 调用 <code>./build.sh</code>，<code>Mirror image to GHCR</code> 再用 <code>docker buildx imagetools create</code> 做服务端跨 registry 复制（<code>:199</code>、<code>:211</code>）。标签来自 <code>git rev-parse HEAD:.ci/docker</code>，并且已有镜像会被跳过，避免 cron 或回滚时悄悄覆盖正在用的镜像（<code>:163</code>、<code>:176</code>）；这说明团队把可复现性看得比“总是重建最新包”更重。</p>
+<p><strong>4（What runs on a deploy）：仓库没有应用部署/回滚脚本；最接近发布的是 <code>.github/scripts/upload_aws_ossci.sh</code>，它默认 dry-run，只有 <code>DRY_RUN=disabled</code> 才真的写 S3。</strong>
+上一张卡是“镜像发 registry”，这张卡转到“二进制包怎么出货”，也就是发布制品的最后一步。脚本默认 <code>TARGET_OS=linux</code>、<code>UPLOAD_BUCKET=s3://ossci-${TARGET_OS}</code>、<code>PKG_DIR=/tmp/workspace/artifacts</code>，并且只找 <code>*.tar.bz2</code>（<code>.github/scripts/upload_aws_ossci.sh:8</code>、<code>:9</code>、<code>:13</code>、<code>:17</code>）。安全阀在 <code>DRY_RUN=${DRY_RUN:-enabled}</code>：默认命令是 <code>aws s3 cp --dryrun</code>，只有显式 <code>disabled</code> 才切成真上传（<code>:21</code>、<code>:23</code>、<code>:25</code>）。真正上传时用 <code>--acl public-read</code> 和 <code>--recursive</code> 把匹配文件推到桶里（<code>:41</code>）；没有部署脚本这件事说明“上线”在这里是发布不可变包，不是重启服务器，回滚也更像重发上一个包/镜像。</p>
+<p><strong>5（What glues it together）：<code>.ci/pytorch/binary_populate_env.sh</code> 生成 1 个 <code>/tmp/env</code> 环境文件，把包版本、Triton 约束和并行度注入二进制构建。</strong>
+最后一张卡转向“配置怎么粘住构建”：它不部署服务，而是给后续 Docker 容器准备环境变量。文件默认写 <code>envfile=${BINARY_ENV_FILE:-/tmp/env}</code>，用 <code>tagged_version()</code> 在 git tag 上把 <code>PIP_UPLOAD_FOLDER</code> 从 <code>nightly/</code> 切到 <code>test/</code>（<code>.ci/pytorch/binary_populate_env.sh:19</code>、<code>:51</code>、<code>:63</code>、<code>:65</code>）。它把 <code>PACKAGE_TYPE</code>、<code>DESIRED_CUDA</code>、<code>PYTORCH_BUILD_VERSION</code>、<code>PYTORCH_EXTRA_INSTALL_REQUIREMENTS</code> 等写进 heredoc（<code>:185</code>、<code>:207</code>、<code>:210</code>）；遇到 <code>rocmpreview</code> 还会把 <code>.ci/docker/ci_commit_pins/rocm-preview.txt</code> 的 pin 塞进版本号和依赖（<code>:77</code>）。构建并行度也在这里限流，例如 <code>MAX_JOBS</code> 和 <code>FLASH_ATTENTION_MAX_JOBS</code>（<code>:244</code>）；secrets 不在这个文件里，工作流通过 <code>secrets.GHCR_PAT</code>、<code>secrets.GITHUB_TOKEN</code> 和 OIDC 角色注入（<code>.github/workflows/docker-builds.yml:133</code>、<code>:142</code>），这样配置文件本身可以安全地留在仓库里。</p>
+<h2>3. Trace one git push through eight deploy stages</h2>
+<p>我选这个 repo 里最常见的一条发布路径：向 <code>main</code> 推送改动 <code>.ci/docker/**</code>，触发 <code>docker-builds</code>，构建并发布 CI 容器镜像到 ECR/GHCR。它不是把 Web 应用上线，而是把“CI 运行环境”当成制品发布；后续 CI 作业按浮动 tag 拉取新镜像，旧 digest 不再被这个 tag 指向，就相当于退休。下面按实际代码走成 8 个 hop。</p>
+<ul>
+<li>
+<p><strong>Hop 1（触发推送）</strong>：对下游 CI 来说，只有 <code>.ci/docker/**</code> 的改动才应该重建运行环境；这个 hop 就是判断这次 push 是否值得叫醒流水线。<code>on.push.branches: [main, release/*]</code> 且 <code>paths: .ci/docker/**</code>（<code>.github/workflows/docker-builds.yml:6-13</code>，touches <code>CI</code>）。</p>
+</li>
+<li>
+<p><strong>Hop 2（CI 门禁）</strong>：触发器只负责叫醒流水线；这个 hop 的新责任是决定这次推送是否允许进入真正的构建。<code>check-ci</code> 调用 <code>./.github/workflows/_check-ci.yml</code>，而 <code>docker-build</code> 通过 <code>needs: check-ci</code> 等它放行（<code>.github/workflows/docker-builds.yml:34-39</code>，touches <code>CI</code>）。</p>
+</li>
+<li>
+<p><strong>Hop 3（选镜像并登录仓库）</strong>：门禁放行后，这个 hop 的新责任是把这次发布绑定到具体镜像并拿到仓库凭证。矩阵里选一个代表镜像 <code>pytorch-linux-jammy-cuda13.2-cudnn9-py3-gcc11</code>，用 <code>pytorch/pytorch/.github/actions/ecr-login@main</code> 登录 ECR，并用 <code>docker/login-action</code> 登录 GHCR（<code>.github/workflows/docker-builds.yml:56,122-133</code>，touches <code>CI</code>）。</p>
+</li>
+<li>
+<p><strong>Hop 4（注册远程 BuildKit）</strong>：拿到凭证后，这个 hop 的新责任是把构建从 GitHub runner 本机搬到远程构建池。执行 <code>docker buildx create --name remote-buildkit --driver remote --use &quot;${{ matrix.buildkit_addr }}&quot;</code>，其中 amd64 地址是 <code>tcp://buildkitd-amd64.buildkit:1234</code>（<code>.github/workflows/docker-builds.yml:145-156</code>，touches <code>CI</code>）。</p>
+</li>
+<li>
+<p><strong>Hop 5（计算内容寻址 tag）</strong>：构建池就绪后，这个 hop 的新责任是给产物一个可复现的身份。执行 <code>DOCKER_TAG=$(git rev-parse HEAD:.ci/docker)</code>，再拼出 <code>ECR_REGISTRY/pytorch/ci-image:&lt;镜像名&gt;-&lt;.ci/docker 树哈希&gt;</code>（<code>.github/workflows/docker-builds.yml:158-166</code>，touches <code>image</code>）。这里的哈希就是 <code>.ci/docker</code> 目录内容的指纹：配置变了，tag 就变。</p>
+</li>
+<li>
+<p><strong>Hop 6（检查镜像是否已存在）</strong>：身份确定后，这个 hop 的新责任是在发布前检查这个身份是否已经存在，避免覆盖正在被使用的镜像。执行 <code>docker buildx imagetools inspect &quot;${DOCKER_IMAGE}&quot;</code>；存在则写 <code>exists=true</code> 并跳过构建，只有明确的 <code>not found</code> / <code>manifest unknown</code> 才继续（<code>.github/workflows/docker-builds.yml:176-197</code>，touches <code>deploy</code>）。如果 tag 已存在，这次不会产生新版本；我们跟踪的是“不存在、需要发布”的那次。</p>
+</li>
+<li>
+<p><strong>Hop 7（构建并推送到 ECR）</strong>：确认需要发布后，这个 hop 的新责任是真正生产镜像并推进到 ECR。工作目录 <code>.ci/docker</code> 下执行 <code>./build.sh &quot;${{ matrix.docker-image-name }}&quot; -t &quot;${DOCKER_IMAGE}&quot;</code>，并设置 <code>REMOTE_BUILDKIT=1</code>、<code>CI=1</code>（<code>.github/workflows/docker-builds.yml:199-209</code>，touches <code>image</code>）。脚本按镜像名选 <code>Dockerfile</code>，例如 <code>DOCKERFILE=&quot;${OS}/Dockerfile&quot;</code>（<code>.ci/docker/build.sh:70</code>），并在远程 BuildKit 下把输出切成 <code>output_flag=&quot;--push --provenance=false&quot;</code>（<code>.ci/docker/build.sh:427</code>），直接把新镜像推到 ECR。</p>
+</li>
+<li>
+<p><strong>Hop 8（镜像提升到 GHCR 并移动浮动 tag）</strong>：镜像进入 ECR 后，这个 hop 的新责任是把新版本提升为下游默认拉取的版本，并让旧 digest 退出浮动标签。执行 <code>docker buildx imagetools create</code>，为 GHCR 打上内容寻址 tag <code>ghcr.io/pytorch/ci-image:&lt;镜像名&gt;-&lt;哈希&gt;</code>；在 branch push 时额外打上浮动 tag <code>ghcr.io/pytorch/ci-image:&lt;镜像名&gt;</code>（<code>.github/workflows/docker-builds.yml:211-226</code>，touches <code>deploy</code>）。从这一刻起，后续 CI 作业拉取浮动 tag 会拿到新 digest；旧 digest 不再被这个浮动 tag 指向，等于“退休”，但通常不会被立即删除，而是留给 registry 生命周期或 GC 清理。</p>
+</li>
+</ul>
+<p><strong>这条 trace 揭示了什么</strong>：它把“部署”实现成了镜像仓库里的指针切换，而不是服务器重启：内容寻址 tag 保证同一份 <code>.ci/docker</code> 配置得到同一个不可变身份，浮动 tag 才是下游实际消费的“当前版本”。远程 BuildKit 把构建能力从 runner 解耦出来，发布前的存在性检查又让重跑和 cron 不会悄悄覆盖正在被使用的镜像。旧版本不是被删除，而是被新 digest 从浮动 tag 上替换下来，这也是容器制品发布里很典型的“先共存、再退出引用”的模式。</p>
+
+</body>
+</html>

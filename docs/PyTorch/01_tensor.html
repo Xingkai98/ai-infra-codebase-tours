@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tensor</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--bg:#fff;--soft:#f6f8fa;--accent:#0969da;--rule:#d0d7de}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:940px;padding:24px 22px 64px;color:var(--fg);background:var(--bg);
+font:16px/1.75 -apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans CJK SC","PingFang SC","Microsoft YaHei",sans-serif}
+h1{font-size:2em;line-height:1.3;margin:.2em 0 .5em}
+h2{font-size:1.4em;margin:2em 0 .5em;padding-bottom:.2em;border-bottom:1px solid var(--rule)}
+h3{font-size:1.12em;margin:1.5em 0 .4em}
+p,li,td,th{color:var(--fg)} a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
+code{font:.88em ui-monospace,"SF Mono",Consolas,monospace;background:var(--soft);padding:2px 5px;border-radius:4px}
+pre{background:var(--soft);padding:14px 16px;border-radius:8px;overflow-x:auto;line-height:1.5}
+pre code{background:none;padding:0;font-size:.88em}
+pre.mermaid{background:var(--soft);padding:18px;text-align:center;border-radius:8px}
+blockquote{border-left:4px solid var(--rule);margin:1em 0;padding:.2em 1em;color:var(--muted);background:var(--soft)}
+table{border-collapse:collapse;width:100%;margin:1.2em 0;font-size:.94em}
+th,td{border:1px solid var(--rule);padding:8px 10px;text-align:left;vertical-align:top}
+th{background:var(--soft)}
+nav.top{font-size:.9em;color:var(--muted);margin-bottom:1.6em;display:flex;gap:1.2em;flex-wrap:wrap}
+nav.bottom{margin-top:3em;padding-top:1em;border-top:1px solid var(--rule);display:flex;justify-content:space-between;gap:1em;font-size:.95em}
+.meta{color:var(--muted);font-size:.9em}
+.hero{border:1px solid var(--rule);border-radius:10px;padding:18px 20px;background:var(--soft);margin:1.2em 0 2em}
+.hero h1{margin:0 0 .3em}
+.tag{display:inline-block;padding:1px 8px;border:1px solid var(--rule);border-radius:999px;font-size:.8em;color:var(--muted);background:#fff}
+@media (max-width:640px){body{padding:18px 14px 48px}h1{font-size:1.6em}table{font-size:.86em}}
+</style>
+
+<script src="https://cdn.jsdelivr.net/npm/mermaid/dist/mermaid.min.js"></script>
+<script>mermaid.initialize({startOnLoad:true,theme:'neutral'});</script>
+
+</head>
+<body>
+<nav class="top"><a href="../index.html">← 源码巡览总览</a><a href="index.html">← 目录</a></nav>
+<h1>Chapter 1: Tensor</h1>
+<h2>先看一个让人困惑的现象</h2>
+<p>假设你刚写完人生第一个训练循环：</p>
+<pre><code class="language-python">for x, y in loader:
+    pred = model(x)
+    loss = criterion(pred, y)
+    loss.backward()
+    optimizer.step()
+    optimizer.zero_grad()
+</code></pre>
+<p>你大概会盯着 <code>loss.backward()</code> 这一行发愣：它没有返回值，也没有告诉你“对谁求导”，可下一行 <code>optimizer.step()</code> 就能从每个参数的 <code>.grad</code> 里读到正确的梯度。这中间到底发生了什么？</p>
+<p>把这个问题拆开，其实是三个更小的问题：</p>
+<ol>
+<li><code>x</code>、<code>pred</code>、<code>loss</code> 这些对象里究竟存了什么，让它们能互相做运算？</li>
+<li><code>loss</code> 怎么知道自己是经由哪些运算、从 <code>model</code> 的哪些权重算出来的？</li>
+<li>梯度算完之后，为什么落到 <code>.grad</code> 里，而不是别的地方？</li>
+</ol>
+<p>这三个问题的答案都指向同一个东西：<code>Tensor</code>。它是 PyTorch 里最小的“可参与运算的单位”，同时又是最大的一块地基——后面所有的 <a href="05_module.html">Module</a>、<a href="09_optimizer.html">Optimizer</a>、<a href="08_engine.html">Engine</a> 都建立在它之上。这一章我们把它拆开，看清楚它到底由几层东西叠起来。</p>
+<p>一句话先垫底：<strong>Tensor 像一张能参与运算的电子表格</strong>。它既存数，也记形状，还记得自己“该怎么被求导”。</p>
+<h2>第一层：Tensor 是个句柄，不是数据本身</h2>
+<p>新手最容易有的错觉是：<code>x = torch.randn(1000, 1000)</code> 之后，<code>x</code> 这个变量里就装着那 400 万个浮点数。不是的。</p>
+<p><code>x</code> 只是一个很小的句柄（handle），真正的数据在另一块堆内存里。C++ 侧的结构大致是：</p>
+<pre><code class="language-text">at::Tensor  ──►  TensorImpl  ──►  Storage  ──►  连续的一维内存
+                 （元数据）        （引用计数）      （真正的数字）
+</code></pre>
+<p><code>TensorImpl</code> 里装的是“怎么解释这块内存”：形状、步长、数据类型、设备、以及“我是不是需要梯度”。数据本身在 <code>Storage</code> 里，<code>Storage</code> 带引用计数，可以被多个 Tensor 共享。</p>
+<p>这个设计带来一个非常关键的推论：<strong>拷贝一个 Tensor 对象很便宜</strong>。传参、返回、放进容器，拷贝的都只是那个句柄，底层几 MB 的数据一动不动。这也是为什么 PyTorch 里到处传 <code>Tensor</code> 却不怕性能问题。</p>
+<p>引用计数怎么管？看 <code>aten/src/ATen/core/Tensor.h:54</code> 的注释：<code>TensorRef</code> 存在的目的是把一个可能未定义的 <code>TensorBase</code> 转成 <code>at::Tensor</code>，<strong>同时不增加引用计数</strong>（“without bumping refcount”）。对应的构造函数在 <code>aten/src/ATen/core/Tensor.h:62</code>，它用的是 <code>Tensor::unsafe_borrow_t{}</code> 这个显式的“我只借用、不拥有”标记。</p>
+<p>为什么要这么抠？因为反向传播过程中会构造海量临时 Tensor。如果每一个临时对象都要对引用计数做一次原子加、一次原子减，这个开销在热点路径上会非常显眼。于是有了借用语义：我知道这个对象的生命周期被我外面那个东西管着，我就不掺和了。代价是——用错了就是悬垂指针。</p>
+<p>析构时的动作在 <code>aten/src/ATen/core/Tensor.h:13</code>：<code>ref_.unsafeReleaseTensorImpl()</code>。名字里的 <code>unsafe</code> 提示了它绕过常规的所有权检查，也是同一个取舍的另一面。</p>
+<h2>第二层：形状和步长，是电子表格上的“选框”</h2>
+<p>既然数据是一维连续的，那“二维矩阵”从哪来？答案是元数据。</p>
+<ul>
+<li><code>sizes</code>：每一维有多长，比如 <code>[3, 4]</code>。</li>
+<li><code>strides</code>：沿着每一维走一步，在底层一维内存里要跨多少个元素。</li>
+</ul>
+<p><code>torch.arange(12).view(3, 4)</code> 并没有复制数据，它只是把同一块 12 个元素的内存重新解释成 <code>sizes=[3,4], strides=[4,1]</code>。而 <code>.t()</code> 连内存都不碰，只把 <code>sizes</code> 和 <code>strides</code> 对调成 <code>[4,3]</code> 和 <code>[1,4]</code>。</p>
+<p>这就像一张电子表格：数据永远是那张铺开的大表，而你眼前的“视图”只是用鼠标框出来的一个矩形选区。换个框法，看到的形状就变了，但单元格还是那些单元格。</p>
+<p>代价立刻出现——共享会导致别名（aliasing）：</p>
+<pre><code class="language-python">x = torch.arange(12)
+v = x.view(3, 4)
+t = v.t()
+x[0] = 999          # t[0][0] 也变成 999 了
+</code></pre>
+<p>三个 Tensor 句柄，一份内存。原地修改任何一个，其他两个都会“莫名其妙”地跟着变。这也是为什么 PyTorch 需要一整套版本计数器（version counter）来检测“这个 Tensor 在别处被原地改过没有”，否则反向传播拿到的梯度就是错的。</p>
+<p>顺带一提：<code>.view()</code> 要求内存布局连续，<code>.reshape()</code> 在必要时会悄悄复制一份。区别就在这里——前者永远共享，后者可能不共享。</p>
+<h2>第三层：每个 Tensor 自带一张“路由标签”</h2>
+<p>数据有了，形状有了，可还有一个问题：同一个 <code>add</code>，在 CPU 上和在 CUDA 上跑的是完全不同的代码。框架怎么知道该走哪条路？</p>
+<p>答案藏在 <code>c10/core/DispatchKeySet.h:51</code> 的注释里：<strong>每个 tensor 都持有自己的 <code>DispatchKeySet</code></strong>，Dispatcher 通过收集所有输入 tensor 的键集、做并集、再分发到具体的功能实现。</p>
+<p><code>c10/core/DispatchKeySet.h:62</code> 进一步说明：一个 tensor 可以有多个类型 id，比如一个 Variable tensor 同时也是一个 CPU tensor，<code>DispatchKeySet</code> 记录的就是“哪些 id 生效”。</p>
+<p>用快递打比方：包裹上不是贴一张标签，而是贴一组标签——“易碎”“冷链”“同城”。分拣中心按优先级挑出最具体的那条处理流程。张量也一样，一个需要求导的 CPU 张量身上至少挂着：</p>
+<ul>
+<li><code>AutogradCPU</code>（我要记图）</li>
+<li><code>CPU</code>（我在 CPU 上）</li>
+<li><code>Dense</code>（我是稠密布局）</li>
+</ul>
+<p>优先级最高的是 <code>Autograd</code>。所以当你在 <code>requires_grad=True</code> 的张量上调用 <code>add</code> 时，最先落到的不是做加法的内核，而是 autograd 的包装内核——它先把“这次运算”记进图里，然后 redispatch 到真正做加法的 CPU 内核。</p>
+<p>这套机制本身值得单独一章，细节见 <a href="02_dispatchkeyset.html">DispatchKeySet</a> 与 <a href="03_dispatcher.html">Dispatcher</a>。这里你只需要记住一句：<strong>Tensor 自带路由信息，运算符不关心你在哪台设备上</strong>。</p>
+<h2>第四层：requires_grad 与 grad_fn，把运算串成一张图</h2>
+<p>回到开头那个谜题：<code>loss.backward()</code> 凭什么知道该对谁求导？</p>
+<p>因为每个 Tensor 除了数据、形状、路由标签之外，还多带两个字段：</p>
+<ul>
+<li><code>requires_grad</code>：一个布尔值，表示“我这个张量需不需要梯度”。用户创建的叶子张量由你自己设；运算结果的这个值由输入推导而来。</li>
+<li><code>grad_fn</code>：一个指向“产生我的那个运算”的指针。叶子张量这里是 <code>None</code>。</li>
+</ul>
+<p>一次 <code>y = x * 2 + b</code>，会生成两个中间 Tensor，每个都带着自己的 <code>grad_fn</code>（<code>MulBackward0</code>、<code>AddBackward0</code>）。这些 <code>grad_fn</code> 互相引用，就织成了一张有向无环图，方向是“从输出指向输入”。</p>
+<p>于是 <code>loss.backward()</code> 只需做一件事：从 <code>loss</code> 出发，沿着 <code>grad_fn</code> 反向走一遍，每到一个节点就调用它的反向公式，把算出来的梯度累加到更上游的 <code>.grad</code> 上。</p>
+<p>真正干活的是 autograd 引擎，<code>torch/csrc/autograd/engine.h:3</code> 的开头注释把它说得很直白：从输出变量和它们的梯度出发，反向传播到“根”变量，也就是那些由用户用 <code>requires_grad=True</code> 创建的变量。</p>
+<p>还有个细节值得一提：<code>torch/csrc/autograd/engine.h:38</code> 定义了 <code>MAX_DEPTH = 60</code>。反向传播如果在某个节点里又触发了一次反向（reentrant backward，比如梯度惩罚、二阶导数），深度超过 60 就会切换到一个新线程去执行，避免单线程持锁过多导致 TSAN 报死锁。这是一个非常工程化的补丁式设计——它不优雅，但它让“在 backward 里再 backward”这种写法能跑起来。</p>
+<p>另外，不是所有 dtype 都能求导。<code>torch/autograd/__init__.py:7</code> 明确写了：目前只支持浮点类型（half、float、double、bfloat16）和复数类型（cfloat、cdouble）。整数张量的 <code>requires_grad</code> 会被直接拒绝——因为整数域上导数没有意义。</p>
+<p>如果你想在 C++ 侧插一脚，<code>aten/src/ATen/core/Tensor.h:77</code> 的 <code>Tensor::register_hook</code> 就是入口：它接受一个回调，在梯度回传到这个张量时被调用，还能返回一个新的梯度替换掉原来的。很多“梯度裁剪”“梯度可视化”的工具就是挂在这上面的。</p>
+<h2>一次前向加反向的完整时序</h2>
+<p>把上面四层合起来看，一次 <code>c = a + b</code> 再 <code>c.backward()</code> 大致是这样流动的：</p>
+<pre class="mermaid">sequenceDiagram
+    participant U as User
+    participant A as Tensor a
+    participant B as Tensor b
+    participant R as Result c
+    participant E as Engine
+    U->>A: Build left operand with grad enabled
+    U->>B: Build right operand with grad enabled
+    A->>R: Produce result and record grad function
+    B->>R: Produce result and record grad function
+    U->>R: Call backward on the scalar result
+    R->>E: Hand over the recorded graph
+    E->>A: Accumulate gradient into leaf
+    E->>B: Accumulate gradient into leaf
+</pre>
+<p>注意两个容易忽略的点。</p>
+<p>第一，<code>c</code> 里并不存 <code>a</code> 和 <code>b</code> 的值，存的只是一个 <code>AddBackward0</code> 节点，这个节点里保存了反向所需的最少信息（对加法来说，什么都不用存；对 <code>exp</code> 来说，要存输出值本身）。这是显存占用的主要来源——你训练时的每一层激活值，只要反向还没走到，就一直挂在显存里。</p>
+<p>第二，梯度是<strong>累加</strong>的，不是覆盖的。<code>E-&gt;&gt;A: Accumulate gradient</code> 里那个动词很关键。这也是为什么训练循环里必须写 <code>optimizer.zero_grad()</code>：不清理的话，第二次迭代的梯度会叠在第一次上面。很多人第一次见这个 API 会觉得多余，理解了这个语义之后就会发现它是必然的。</p>
+<h2>把镜头拉远</h2>
+<p>现在可以回答开头那三个问题了：</p>
+<ul>
+<li><strong>存了什么？</strong> 一个句柄，指向 <code>TensorImpl</code>，<code>TensorImpl</code> 指向带引用计数的 <code>Storage</code>。</li>
+<li><strong>怎么知道从哪来？</strong> <code>grad_fn</code> 把每次运算串成一张反向 DAG，《<a href="08_engine.html">Engine</a>》负责遍历它。</li>
+<li><strong>梯度落到哪？</strong> 引擎沿着 DAG 走完，把结果累加到每个叶子的 <code>.grad</code> 上（<code>.grad</code> 本身也是一个 Tensor）。</li>
+</ul>
+<p>在真实模型里，这张网会大得多。一个 <code>nn.Conv2d</code> 的 <code>self.weight</code> 是一个 <code>Parameter</code>（<code>Tensor</code> 的子类，默认 <code>requires_grad=True</code>），前向时它会和输入做卷积，产生一个带 <code>Conv2dBackward</code> 的输出；这个输出继续往下走，经过几十层，最后变成 <code>loss</code>。反向时，<code>Conv2dBackward</code> 要同时算出“对输入的梯度”（继续往上传）和“对权重的梯度”（写进 <code>weight.grad</code>）。下一轮 <code>optimizer.step()</code> 就是读 <code>weight.grad</code> 去更新 <code>weight</code>——而且这一步必须在 <code>torch.no_grad()</code> 里做，否则“更新权重”这个动作本身又会被记进图里，越滚越大。</p>
+<h2>设计取舍</h2>
+<p><strong>为什么不把数据内联在 Tensor 里？</strong> 因为句柄语义让“传参”和“返回”变成零拷贝，也让多设备、多布局能用同一个类型表示。代价是多一次指针跳转，以及必须手工管理生命周期——<code>unsafe_borrow_t</code> 这样的东西就是代价的具体体现。</p>
+<p><strong>为什么路由用位集而不是虚函数？</strong> 虚函数一个对象只能表达“我是谁”，表达不了“我同时是 AutogradCPU、CPU、Dense，请按优先级挑最具体的那个”。位集还让“取交集、取并集、判断优先级”退化成几个 64 位整数运算，快到几乎免费。代价是 64 位的上限，以及混合设备输入的语义变得受限——文档里明说，目前只有“CUDA kernel 接收一个标量 CPU 张量”这一类场景被优雅支持。</p>
+<p><strong>引用计数为什么允许绕过？</strong> 反向传播路径上临时对象太多，每次 <code>shared_ptr</code> 的原子操作都会变成可观的开销。借用语义换来了性能，代价是必须靠注释和 <code>unsafe_</code> 前缀提醒使用者“这里出问题不会有人替你兜底”。</p>
+<p><strong>视图共享内存带来什么？</strong> 省内存、省拷贝，但让别名分析变难，也让“原地修改”变成一个必须被追踪的危险动作。版本计数器是补丁，不是根治。</p>
+<p><strong>反向图的内存成本。</strong> 每个中间张量都要活到反向结束。这就是为什么 batch size 一大就 OOM，也是为什么 <code>torch.no_grad()</code> 在推理时效果那么明显——不是算得更快，而是根本不建图。</p>
+<h2>面试视角</h2>
+<p><strong>Q1：<code>torch.Tensor</code> 和 <code>Storage</code> 是什么关系？</strong></p>
+<p>答题骨架：Tensor 是句柄，Storage 是真正的一维内存块，中间夹着 TensorImpl 记录形状、步长、dtype、device。多个 Tensor 可以共享一个 Storage（这就是 view 的实现基础）。拷贝 Tensor 对象不复制数据。边界：共享意味着别名，原地修改会互相影响，需要版本计数器兜底。</p>
+<p>常见错误答案：“Tensor 就是多维数组，Storage 就是它的 flatten 版本，两者一一对应。”——错在一一对应，<code>t()</code> 之后两个 Tensor 共享同一份 Storage。</p>
+<p><strong>Q2：<code>.view()</code> 和 <code>.reshape()</code> 有什么区别？</strong></p>
+<p>答题骨架：<code>view</code> 要求内存布局能直接重解释，做不到就报错；<code>reshape</code> 在做不到时会复制一份新的。所以 <code>view</code> 保证共享，<code>reshape</code> 不保证。想看一个张量是否连续，用 <code>.is_contiguous()</code>。</p>
+<p>常见错误答案：“两者完全一样，只是名字不同。”——在非连续张量上，<code>view</code> 会直接抛异常，而 <code>reshape</code> 会默默复制，这在性能敏感的代码里是两回事。</p>
+<p><strong>Q3：为什么 <code>requires_grad</code> 只对浮点和复数类型有效？</strong></p>
+<p>答题骨架：梯度是连续域上的导数，整数域上没有有意义的导数概念。<code>torch/autograd/__init__.py:7</code> 明确列出了支持的类型集合。边界：<code>bool</code> 张量同样不支持；如果你需要对整数做可微处理，通常要先 cast 成 float。</p>
+<p>常见错误答案：“因为整数运算没有反向公式。”——不准确，真正的原因是数学上无定义，框架是在防呆而不是在偷懒。</p>
+<p><strong>Q4：为什么 <code>.grad</code> 是累加而不是覆盖？</strong></p>
+<p>答题骨架：一个张量可能在图里被用到多次（比如残差连接里 <code>x</code> 既走主路又走捷径），每条路径都会贡献一份梯度，引擎没法在算第一份时就覆盖掉。累加是唯一正确的语义。推论：必须手动 <code>zero_grad()</code>。边界：可以用 <code>set_to_none=True</code> 让 <code>.grad</code> 变成 <code>None</code> 而不是全零张量，省一次写显存。</p>
+<p>常见错误答案：“因为 PyTorch 想让你能手动叠加多个 loss 的梯度。”——那是用法，不是原因，原因是多路径贡献。</p>
+<p><strong>Q5：Tensor 怎么知道该调到 CPU 内核还是 CUDA 内核？</strong></p>
+<p>答题骨架：每个 Tensor 带一个 <code>DispatchKeySet</code>（<code>c10/core/DispatchKeySet.h:51</code>），Dispatcher 把所有输入张量的键集做并集，取优先级最高的功能位，去算子表里找对应的内核。找不到就走 fallback。这套机制让运算符本身完全设备无关。</p>
+<p>常见错误答案：“因为调用了 <code>x.cuda()</code> 之后 Tensor 类型变了。”——类型没变，变的只是元数据和键集。设备信息是 TensorImpl 的字段，不是 C++ 的类型。</p>
+<h2>下一章</h2>
+<p>Tensor 说“我身上挂着 <code>AutogradCPU</code> 和 <code>CPU</code> 两个标签，请按优先级挑一个”。可这两个标签具体长什么样？它们怎么被表示、怎么被比较、怎么在几十个功能位和十几个后端位之间快速做集合运算？</p>
+<p>答案是一个 64 位的位集，以及一套精心设计过的编码规则。那就是下一章：<a href="02_dispatchkeyset.html">DispatchKeySet</a>。</p>
+<nav class="bottom"><span></span><span><a href="02_dispatchkeyset.html">DispatchKeySet →</a></span></nav>
+</body>
+</html>
